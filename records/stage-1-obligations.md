@@ -1390,7 +1390,7 @@ Source operator task
 - Simulator, a named checker: in <K>/challenges/exposure/test, w = world_N.World(world_N.make_quarter(seed, **keywords it defines), world_N.Http(url), N); w.play(); world_N.audit(w).
 ````
 
-Proof. Run world_1 with a documented generated seed and parameters, then record the audit, loss and timings.
+Proof. Run world_1 with a documented seed for both the default and largest supplied profiles. Use the default make_quarter arguments for one and world_1.largest() as the keyword arguments for the other. Record each audit, loss and timing.
 
 ### O1.127 · Examiner · W1.3
 
