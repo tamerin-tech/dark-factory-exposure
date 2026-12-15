@@ -146,15 +146,21 @@ class Handler(BaseHTTPRequestHandler):
             return 200, encode(result)
 
         body = decode(self.read_body())
-        validate_request(route.operation, body)
         keys = self.headers.get_all("Idempotency-Key", [])
-        if len(keys) != 1 or not 1 <= len(keys[0]) <= 200:
-            raise invalid("Idempotency-Key must have 1 to 200 characters.")
         with repository.lock:
             # Reset or token rotation can occur while the request body is being read.
             state = repository.state
             caller = state.authenticate(authorization)
             state.authorize(route, caller, resource_id)
+            validate_request(
+                route.operation,
+                body,
+                advisory_ecosystem=state.advisories[resource_id].package[0]
+                if route.operation == "amend"
+                else None,
+            )
+            if len(keys) != 1 or not 1 <= len(keys[0]) <= 200:
+                raise invalid("Idempotency-Key must have 1 to 200 characters.")
             result = repository.mutate(
                 caller, keys[0], path, route.operation, resource_id, body
             )

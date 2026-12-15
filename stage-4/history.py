@@ -3,8 +3,41 @@
 from bisect import bisect_right
 from dataclasses import dataclass
 from operator import itemgetter
+from typing import NamedTuple
 
-from contract import array, integer, invalid
+from contract import Package, array, integer, invalid, version_order
+
+
+class Scan(NamedTuple):
+    day: int
+    sequence: int
+    packages: dict[Package, str]
+
+
+def scan_changes(previous, current):
+    return {
+        package
+        for package in previous.keys() | current.keys()
+        if previous.get(package) != current.get(package)
+    }
+
+
+def remember_version(timeline, day, sequence, package, version):
+    key = version_order(package[0], version) if version is not None else None
+    if not timeline or timeline[-1][2] != key:
+        timeline.append((day, sequence, key))
+
+
+def package_timeline(scans, package, *, stop_before=None, day=None):
+    timeline: list[tuple[int, int, object]] = []
+    for scan in scans:
+        if day is not None and scan.day > day:
+            break
+        if stop_before is None or scan.sequence < stop_before:
+            remember_version(
+                timeline, scan.day, scan.sequence, package, scan.packages.get(package)
+            )
+    return timeline
 
 
 def timeline_index(entries, day):
