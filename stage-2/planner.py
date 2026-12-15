@@ -65,7 +65,9 @@ def _eligible_groups(day, deployments, exposures):
         for deployment_id, deployment in deployments.items()
         if not deployment["frozen"] and weekday in deployment["windows"]
     }
-    groups = defaultdict(lambda: defaultdict(list))
+    groups: dict[tuple[str, str], dict[str, list[dict]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
     for exposure in exposures:
         deployment_id = exposure["deployment_id"]
         if deployment_id in eligible_deployments:
@@ -123,7 +125,7 @@ def select_baseline_upgrades(*, day, slots, deployments, releases, exposures):
     )
     upgrades = []
     upgraded = set()
-    shared_targets = defaultdict(list)
+    shared_targets: dict[tuple[str, str], list[int]] = defaultdict(list)
     for exposure in ranked:
         package = (exposure["ecosystem"], exposure["package"])
         deployment_id = exposure["deployment_id"]
