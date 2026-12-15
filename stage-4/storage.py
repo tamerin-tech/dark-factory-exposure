@@ -638,6 +638,7 @@ class Repository:
         self.cached_export = None
         self.last_import = None
         self.pending_refusals: dict[tuple[str, str], PendingRefusal] = {}
+        self.cached_plan: tuple[str, str, tuple[str, bytes, int, bytes]] | None = None
 
     def close(self):
         with self.lock:
@@ -654,6 +655,7 @@ class Repository:
                 replace_seed(self.database, seed)
             self.state = state
             self.archive = JournalArchive(seed)
+            self.cached_plan = None
             self.generation += 1
 
     def mutate(self, caller, key, path, operation, resource_id, body):
@@ -665,48 +667,50 @@ class Repository:
                 error = key_reuse()
                 return DeferredResponse(pending, error.status, encode(error.body))
             return DeferredResponse(pending, pending.status, pending.body)
-        prior = self.database.execute(
-            "SELECT path, request, status, response FROM events WHERE caller = ? AND idem = ?",
-            (caller.identity, key),
-        ).fetchone()
+        cached = self.cached_plan
+        if cached is not None and cached[:2] == (caller.identity, key):
+            prior = cached[2]
+        else:
+            prior = self.database.execute(
+                "SELECT path, request, status, response FROM events WHERE caller = ? AND idem = ?",
+                (caller.identity, key),
+            ).fetchone()
         if prior is not None:
             prior_path, prior_request, status, response = prior
             if path != prior_path or request != prior_request:
                 raise key_reuse()
+            if operation == "plan" and status == 201:
+                self.cached_plan = (caller.identity, key, prior)
             return status, response
-        accepted = None
-        with transaction(self.database):
-            try:
-                accepted = self.state.prepare(
-                    operation, resource_id, body, self.select_upgrades, caller
-                )
-            except APIError as exc:
-                status, response = exc.status, encode(exc.body)
-            else:
-                status, response = accepted.status, encode(accepted.body)
-                checkpoint = self.state.checkpoint_for(body["day"])
-                raw_checkpoint = (
-                    encode(checkpoint.record()) if checkpoint is not None else None
-                )
-                row = (
-                    caller.identity,
-                    key,
-                    path,
-                    request,
-                    status,
-                    response,
-                    WIRE_VERSION,
-                    raw_checkpoint,
-                )
-                self._insert_refusals()
-                self.database.execute(INSERT_EVENT, row)
-        if accepted is None:
-            return self._defer_refusal(
-                caller.identity, key, path, request, status, response
+        try:
+            accepted = self.state.prepare(
+                operation, resource_id, body, self.select_upgrades, caller
             )
+        except APIError as exc:
+            return self._defer_refusal(
+                caller.identity, key, path, request, exc.status, encode(exc.body)
+            )
+        status, response = accepted.status, encode(accepted.body)
+        checkpoint = self.state.checkpoint_for(body["day"])
+        raw_checkpoint = encode(checkpoint.record()) if checkpoint is not None else None
+        row = (
+            caller.identity,
+            key,
+            path,
+            request,
+            status,
+            response,
+            WIRE_VERSION,
+            raw_checkpoint,
+        )
+        with transaction(self.database):
+            self._insert_refusals()
+            self.database.execute(INSERT_EVENT, row)
         self.state.apply(accepted, body["day"], checkpoint)
         self._complete_refusals(saved=True)
         self.archive.append(*row)
+        if operation == "plan":
+            self.cached_plan = (caller.identity, key, (path, request, status, response))
         self.generation += 1
         return status, response
 
@@ -804,6 +808,7 @@ class Repository:
                         self.database = open_live_database(self.path)
                     self.state = state
                     self.archive = archive
+                    self.cached_plan = None
                     self.generation += 1
                     sync_directory(self.directory)
                     self.last_import = (self.generation, request_digest)

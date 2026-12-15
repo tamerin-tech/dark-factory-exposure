@@ -1158,7 +1158,10 @@ class State:
             criticality = deployment.criticality
             packages = deployment.packages
             for advisory_id, episode in deployment.episodes.items():
-                if deployment.acceptance_end(advisory_id, day) is not None:
+                if (
+                    advisory_id in deployment.acceptances
+                    and deployment.acceptance_end(advisory_id, day) is not None
+                ):
                     continue
                 package, ranges, severity = advisory_data[advisory_id]
                 weight = criticality * severity * (5 if day > episode.fix_by else 1)
