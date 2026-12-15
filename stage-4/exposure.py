@@ -288,7 +288,8 @@ class State:
         self.history_floor = 0
         self.stage3_floor = 0
         self.day_advances: list[tuple[int, int]] = []
-        self.corrections: list[tuple[int, int]] = []
+        self.scan_corrections: list[tuple[int, int, str, set[Package]]] = []
+        self.flag_corrections: list[tuple[int, int, str]] = []
         self.active_tokens = {}
         self.caller_tokens = {}
         self.issued_tokens = set()
@@ -414,19 +415,104 @@ class State:
     def _historical_summary(self, day, stop_before):
         recorded_before = knowledge_cutoff(self.day_advances, day)
         index = bisect_right(self.risk_history, day, key=attrgetter("day")) - 1
-        if index < 0 or (
-            recorded_before is not None
-            and any(
+        if index < 0:
+            return self._project_summary(day, stop_before)
+        summary = self.risk_history[index].summary(day)
+        if recorded_before is not None:
+            self._apply_corrections(summary, day, recorded_before, stop_before)
+        self._subtract_accepted(summary, day, stop_before)
+        return summary
+
+    def _apply_corrections(self, summary, day, recorded_before, stop_before):
+        def visible(effective_day, sequence):
+            return (
                 effective_day <= day
                 and recorded_before <= sequence
                 and (stop_before is None or sequence < stop_before)
-                for effective_day, sequence in self.corrections
             )
-        ):
-            return self._project_summary(day, stop_before)
-        summary = self.risk_history[index].summary(day)
-        self._subtract_accepted(summary, day, stop_before)
-        return summary
+
+        changed: dict[str, set[Package]] = defaultdict(set)
+        for effective_day, sequence, deployment_id, packages in self.scan_corrections:
+            if visible(effective_day, sequence):
+                changed[deployment_id].update(packages)
+        flags: dict[Package, set[str]] = defaultdict(set)
+        for effective_day, sequence, advisory_id in self.flag_corrections:
+            if visible(effective_day, sequence):
+                flags[self.advisories[advisory_id].package].add(advisory_id)
+
+        for deployment_id, packages in changed.items():
+            deployment = self.deployments[deployment_id]
+            for cutoff, direction in ((recorded_before, -1), (stop_before, 1)):
+                installed, replay = self._historical_scan(deployment, day, cutoff)
+                for package in packages & installed.keys():
+                    candidates = self.historical_matches(
+                        package, installed[package], day
+                    )
+                    episodes = self._package_episodes(
+                        deployment, package, candidates, day, cutoff, replay
+                    )
+                    self._adjust_projection(
+                        summary, deployment, episodes, day, cutoff, direction
+                    )
+
+        if flags:
+            for deployment_id, deployment in self.deployments.items():
+                self._apply_flag_corrections(
+                    summary,
+                    deployment,
+                    flags,
+                    changed.get(deployment_id, ()),
+                    day,
+                    stop_before,
+                )
+
+    def _apply_flag_corrections(
+        self, summary, deployment, flags, already_changed, day, stop_before
+    ):
+        installed, replay = self._historical_scan(deployment, day, stop_before)
+        criticality = deployment.settings_history[
+            timeline_index(deployment.settings_history, day)
+        ][1]
+        for package, ids in flags.items():
+            if package in already_changed or package not in installed:
+                continue
+            all_candidates = self.historical_matches(package, installed[package], day)
+            candidates = {
+                advisory_id: all_candidates[advisory_id]
+                for advisory_id in ids & all_candidates.keys()
+            }
+            for advisory_id, episode in self._package_episodes(
+                deployment, package, candidates, day, stop_before, replay
+            ):
+                advisory = self.advisories[advisory_id]
+                summary["exploited_open"] += 1
+                summary["risk"] += (
+                    9
+                    * criticality
+                    * advisory.severity_at(day)
+                    * (5 if day > episode.fix_by else 1)
+                )
+
+    def _adjust_projection(
+        self, summary, deployment, episodes, day, stop_before, direction
+    ):
+        criticality = deployment.settings_history[
+            timeline_index(deployment.settings_history, day)
+        ][1]
+        for advisory_id, episode in episodes:
+            advisory = self.advisories[advisory_id]
+            exploited = advisory.exploited_at(day, stop_before)
+            overdue = day > episode.fix_by
+            summary["open_exposures"] += direction
+            summary["exploited_open"] += direction * int(exploited)
+            summary["overdue"] += direction * int(overdue)
+            summary["risk"] += (
+                direction
+                * criticality
+                * advisory.severity_at(day)
+                * (10 if exploited else 1)
+                * (5 if overdue else 1)
+            )
 
     def _project_summary(self, day, stop_before):
         summary = summarize_risk(day, 0, 0, 0, ())
@@ -549,30 +635,40 @@ class State:
 
     def _historical_exposures(self, deployment_id, day, ecosystem, stop_before):
         deployment = self.deployments[deployment_id]
-        scan = deployment.scan_at(day, stop_before)
-        if scan is None:
-            return ExposureDay({}, {}, ())
-        packages = scan.packages
-        excluded_scan = stop_before is not None and any(
-            effective_day <= day and sequence >= stop_before
-            for effective_day, sequence in deployment.late_scans
-        )
+        packages, replay = self._historical_scan(deployment, day, stop_before)
         episodes = {}
         for package, version in packages.items():
             if ecosystem is not None and package[0] != ecosystem:
                 continue
             candidates = self.historical_matches(package, version, day)
-            if not candidates:
-                continue
-            timeline = (
-                package_timeline(
-                    deployment.scans, package, day=day, stop_before=stop_before
+            episodes.update(
+                self._package_episodes(
+                    deployment, package, candidates, day, stop_before, replay
                 )
-                if excluded_scan
-                else deployment.package_history[package]
             )
-            episodes.update(self.project_episodes(package, timeline, candidates, day))
         return ExposureDay(packages, episodes, tuple(sorted(episodes)))
+
+    def _historical_scan(self, deployment, day, stop_before):
+        scan = deployment.scan_at(day, stop_before)
+        excluded_scan = stop_before is not None and any(
+            effective_day <= day and sequence >= stop_before
+            for effective_day, sequence in deployment.late_scans
+        )
+        return scan.packages if scan is not None else {}, excluded_scan
+
+    def _package_episodes(
+        self, deployment, package, candidates, day, stop_before, replay
+    ):
+        if not candidates:
+            return ()
+        timeline = (
+            package_timeline(
+                deployment.scans, package, day=day, stop_before=stop_before
+            )
+            if replay
+            else deployment.package_history[package]
+        )
+        return self.project_episodes(package, timeline, candidates, day)
 
     def _historical_matches(self, package, version, day):
         ordered = version_order(package[0], version)
@@ -580,12 +676,12 @@ class State:
         for advisory_id, advisory in self.package_advisories.get(package, {}).items():
             index = timeline_index(advisory.coverage, day)
             if index >= 0 and covered(advisory.coverage[index][2], ordered):
-                result[advisory_id] = index
+                result[advisory_id] = (index, grace_period(advisory.severity_at(day)))
         return result
 
     def project_episodes(self, package, timeline, candidates, day):
         stable_openings = {}
-        for advisory_id, index in candidates.items():
+        for advisory_id, (index, grace) in candidates.items():
             advisory = self.advisories[advisory_id]
             if index == 0:
                 published, _, intervals = advisory.coverage[0]
@@ -599,14 +695,7 @@ class State:
             else:
                 opened = exposure_start(timeline, advisory.coverage, day=day)
             if opened is not None:
-                yield (
-                    advisory_id,
-                    Episode(
-                        opened,
-                        opened + grace_period(advisory.severity_at(day)),
-                        package[0],
-                    ),
-                )
+                yield advisory_id, Episode(opened, opened + grace, package[0])
 
     def _matching_advisories(self, package, version):
         if version is None or package not in self.package_advisories:
@@ -764,6 +853,7 @@ class State:
                 advisory.coverage.append((day, self.sequence, intervals))
             if severity != advisory.record["severity"]:
                 advisory.severity_history.append((day, severity))
+                self.historical_matches.cache_clear()
             advisory.record = record
             advisory.intervals = intervals
             advisory.grace = grace
@@ -802,7 +892,7 @@ class State:
             advisory.record = record
             advisory.flag_sequence = self.sequence
             if since < day:
-                self.corrections.append((since, self.sequence))
+                self.flag_corrections.append((since, self.sequence, advisory_id))
                 self.historical_summary.cache_clear()
             if self.replaying:
                 return
@@ -881,7 +971,10 @@ class State:
             deployment.last_scan_day = day
         if day < self.day:
             deployment.late_scans.append((day, self.sequence))
-            self.corrections.append((day, self.sequence))
+            if changed:
+                self.scan_corrections.append(
+                    (day, self.sequence, deployment.deployment_id, changed)
+                )
             self.historical_exposures.cache_clear()
             self.historical_summary.cache_clear()
         if self.replaying:
