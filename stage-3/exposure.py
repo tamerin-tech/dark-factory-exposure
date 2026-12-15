@@ -253,6 +253,7 @@ class State:
         self.risk_history: list[RiskCheckpoint] = []
         self.replaying = replaying
         self.historical_exposures = lru_cache(maxsize=1024)(self._historical_exposures)
+        self.historical_matches = lru_cache(maxsize=8192)(self._historical_matches)
         self.legacy_summary = lru_cache(maxsize=256)(self._legacy_summary)
         teams = defaultdict(list)
         if reset is not None:
@@ -424,10 +425,10 @@ class State:
             if ecosystem is not None and package[0] != ecosystem:
                 continue
             matching = self._matching_advisories(package, version)
-            eligible = frozenset(
-                advisory_id
-                for advisory_id in matching
-                if self.advisories[advisory_id].record["published_day"] <= day
+            eligible = (
+                self.historical_matches(package, version, day)
+                if matching
+                else NO_ADVISORIES
             )
             if eligible:
                 timeline = deployment.package_history[package]
@@ -441,6 +442,13 @@ class State:
                     )
         via = via_by_package(packages, self.release_requirements) if episodes else {}
         return ExposureDay(packages, episodes, tuple(sorted(episodes)), via)
+
+    def _historical_matches(self, package, version, day):
+        return frozenset(
+            advisory_id
+            for advisory_id in self._matching_advisories(package, version)
+            if self.advisories[advisory_id].record["published_day"] <= day
+        )
 
     def _matching_advisories(self, package, version):
         if version is None or package not in self.package_advisories:
