@@ -1,7 +1,7 @@
 """In-memory projection of the durable Exposure journal."""
 
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from functools import lru_cache
 from operator import attrgetter, itemgetter
@@ -1274,18 +1274,35 @@ class State:
         if not self.replaying:
             return
         self.replaying = False
+        trajectories = Counter(
+            deployment.scans[-1].trajectory
+            for deployment in self.deployments.values()
+            if deployment.scans
+        )
+        shared_openings: dict[
+            tuple[int, Package], tuple[tuple[str, int, int], ...]
+        ] = {}
         for deployment in self.deployments.values():
+            if not deployment.packages:
+                continue
+            trajectory = deployment.scans[-1].trajectory
             for package, version in deployment.packages.items():
                 candidates = self.historical_matches(package, version, self.day)
-                if candidates:
-                    for advisory_id, opened, _ in self.project_openings(
-                        deployment.package_history[package],
-                        candidates,
-                        self.day,
-                    ):
-                        self._open(
-                            deployment,
-                            advisory_id,
-                            self.advisories[advisory_id],
-                            opened,
+                if not candidates:
+                    continue
+                key = (trajectory, package)
+                openings = shared_openings.get(key)
+                if openings is None:
+                    openings = tuple(
+                        self.project_openings(
+                            deployment.package_history[package], candidates, self.day
                         )
+                    )
+                    if trajectories[trajectory] > 1 and all(
+                        index == 0 for index, _ in candidates.values()
+                    ):
+                        shared_openings[key] = openings
+                for advisory_id, opened, _ in openings:
+                    self._open(
+                        deployment, advisory_id, self.advisories[advisory_id], opened
+                    )
