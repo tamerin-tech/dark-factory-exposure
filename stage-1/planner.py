@@ -144,4 +144,4 @@ def select_weighted_upgrades(*, day, slots, deployments, releases, exposures):
     return _select(day, slots, deployments, releases, exposures, _weighted_target)
 
 
-select_upgrades = select_baseline_upgrades
+select_upgrades = select_weighted_upgrades
