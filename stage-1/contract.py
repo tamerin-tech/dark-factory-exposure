@@ -118,6 +118,14 @@ def validate_windows(windows):
         unique(integer(day, "weekday", 0, 6), seen, "weekday")
 
 
+def validate_scan_packages(packages):
+    seen: set[str] = set()
+    for entry in array(packages, "packages"):
+        fields(entry, ("package", "version"))
+        unique(matching(entry["package"], PACKAGE, "package"), seen, "package")
+        matching(entry["version"], VERSION, "version")
+
+
 def validate_reset(body):
     fields(body, ("teams", "deployments", "feed_token", "scanner_token", "ops_token"))
     tokens: set[str] = set()
@@ -178,11 +186,7 @@ def validate_request(operation, body):
                 if version_order(introduced) >= version_order(fixed):
                     raise invalid("A range must end after it starts.")
     elif operation == "scan":
-        seen: set[str] = set()
-        for entry in array(body["packages"], "packages"):
-            fields(entry, ("package", "version"))
-            unique(matching(entry["package"], PACKAGE, "package"), seen, "package")
-            matching(entry["version"], VERSION, "version")
+        validate_scan_packages(body["packages"])
     elif operation == "change":
         if "criticality" in body:
             integer(body["criticality"], "criticality", 1, 5)

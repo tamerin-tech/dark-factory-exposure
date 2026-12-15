@@ -11,6 +11,7 @@ import tempfile
 import threading
 import zlib
 from contextlib import closing, contextmanager
+from functools import lru_cache
 from pathlib import Path
 
 from contract import (
@@ -24,6 +25,7 @@ from contract import (
     invalid,
     validate_request,
     validate_reset,
+    validate_scan_packages,
     version_order,
 )
 from exposure import Caller, State
@@ -106,6 +108,54 @@ def saved_upgrades(response):
     return decode(response)["plan"]["upgrades"]
 
 
+def decode_scan_packages(raw):
+    records = decode(raw)
+    validate_scan_packages(records)
+    if encode(records) != raw:
+        raise invalid("The snapshot contains a noncanonical scan.")
+    ordered = sorted(records, key=lambda record: record["package"])
+    packages = {record["package"]: record["version"] for record in ordered}
+    return packages, encode(ordered)
+
+
+def read_scan(request, packages_for):
+    # The journal stores canonical JSON. Reusing decoded package lists keeps full-history replay bounded.
+    prefix, separator, packages = request.partition(b',"packages":')
+    day = prefix.removeprefix(b'{"day":')
+    if (
+        not separator
+        or not prefix.startswith(b'{"day":')
+        or not packages.endswith(b"}")
+        or not day.isdigit()
+        or (len(day) > 1 and day.startswith(b"0"))
+    ):
+        raise invalid("The snapshot contains an invalid scan.")
+    return int(day), packages_for(packages[:-1])
+
+
+def check_scan_event(state, resource_id, request, status, response, packages_for):
+    day, (packages, encoded_packages) = read_scan(request, packages_for)
+    deployment = state.deployments[resource_id]
+    try:
+        state.check_day(day)
+        state.check_scan_releases(packages)
+    except APIError as exc:
+        expected_status, expected_response = exc.status, encode(exc.body)
+    else:
+        empty = encode({"deployment": deployment.record(packages={}, scan_day=day)})
+        expected_status = 200
+        expected_response = empty.replace(
+            b'"packages":[]', b'"packages":' + encoded_packages, 1
+        )
+    if status != expected_status or response != expected_response:
+        raise invalid(
+            "The snapshot contains a scan response that cannot be reproduced."
+        )
+    if status == 200:
+        state.apply_scan(deployment, packages, day)
+        state.day = day
+
+
 def validate_saved_plan(state, request, response):
     document = fields(decode(response), ("plan",))
     plan = fields(document["plan"], ("day", "slots", "upgrades"))
@@ -144,20 +194,29 @@ def rebuild(database):
     seed = read_seed(database)
     state = State(decode(seed), replaying=True)
     archive = JournalArchive(seed)
+    packages_for = lru_cache(maxsize=1024)(decode_scan_packages)
     for caller, key, path, request, status, response in database.execute(SELECT_EVENTS):
         if status in (200, 201):
             route, resource_id = find_route("POST", path)
-            body = decode(request)
-            outcome = state.prepare(
-                route.operation, resource_id, body, lambda **_: saved_upgrades(response)
-            )
-            state.apply(outcome, body["day"])
+            if route.operation == "scan":
+                day, (packages, _) = read_scan(request, packages_for)
+                state.apply_scan(state.deployments[resource_id], packages, day)
+                state.day = day
+            else:
+                body = decode(request)
+                outcome = state.prepare(
+                    route.operation,
+                    resource_id,
+                    body,
+                    lambda **_: saved_upgrades(response),
+                )
+                state.apply(outcome, body["day"])
         archive.append(caller, key, path, request, status, response)
     state.finish_replay()
     return state, archive
 
 
-def check_event(state, caller, idem, path, request, status, response):
+def check_event(state, caller, idem, path, request, status, response, packages_for):
     if (
         caller not in ("ops", "scanner", "feed")
         or caller not in state.caller_tokens
@@ -173,6 +232,9 @@ def check_event(state, caller, idem, path, request, status, response):
         state.authorize(route, Caller(caller, caller), resource_id)
     except APIError as exc:
         raise invalid("The snapshot contains an unauthorized journal record.") from exc
+    if route.operation == "scan":
+        check_scan_event(state, resource_id, request, status, response, packages_for)
+        return
     body = decode(request)
     validate_request(route.operation, body)
     try:
@@ -229,6 +291,7 @@ def unpack_snapshot(document):
 
 
 def load_snapshot(database, packed):
+    packages_for = lru_cache(maxsize=1024)(decode_scan_packages)
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(packed)) as stream, transaction(database):
             seed = stream.readline(MAX_SNAPSHOT_BYTES + 1)
@@ -248,7 +311,9 @@ def load_snapshot(database, packed):
                 caller, idem, path, status = array(
                     decode(metadata), "journal record", 4, 4
                 )
-                check_event(state, caller, idem, path, request, status, response)
+                check_event(
+                    state, caller, idem, path, request, status, response, packages_for
+                )
                 database.execute(
                     INSERT_EVENT, (caller, idem, path, request, status, response)
                 )
@@ -338,11 +403,23 @@ class Repository:
             self.cached_export = (generation, snapshot)
             return snapshot
 
-    def import_snapshot(self, document):
+    def import_snapshot(self, raw):
+        request_digest = hashlib.sha256(raw).digest()
         with self.import_lock:
-            packed, checksum = unpack_snapshot(document)
             with self.lock:
-                if self.last_import == (self.generation, checksum):
+                if (
+                    self.last_import is not None
+                    and self.last_import[0] == self.generation
+                    and self.last_import[2] == request_digest
+                ):
+                    return
+            packed, checksum = unpack_snapshot(decode(raw))
+            with self.lock:
+                if self.last_import is not None and self.last_import[:2] == (
+                    self.generation,
+                    checksum,
+                ):
+                    self.last_import = (self.generation, checksum, request_digest)
                     return
             with tempfile.TemporaryDirectory(dir=self.directory) as directory:
                 with closing(
@@ -356,4 +433,4 @@ class Repository:
                         self.state = state
                         self.archive = JournalArchive(prefix=packed)
                         self.generation += 1
-                        self.last_import = (self.generation, checksum)
+                        self.last_import = (self.generation, checksum, request_digest)

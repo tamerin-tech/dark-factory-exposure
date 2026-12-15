@@ -80,7 +80,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise invalid("The body framing is invalid.")
             body.extend(chunk)
 
-    def read_document(self):
+    def read_body(self):
         lengths = self.headers.get_all("Content-Length", [])
         transfer = self.headers.get_all("Transfer-Encoding", [])
         if transfer:
@@ -100,7 +100,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(raw) != length:
                 raise invalid("The request body is incomplete.")
         self.body_read = True
-        return decode(raw)
+        return raw
 
     def dispatch(self):
         repository = self.server.repository
@@ -112,9 +112,9 @@ class Handler(BaseHTTPRequestHandler):
                 return 200, encode({"status": "ok"})
             if route.operation == "export":
                 return 200, repository.export()
-            body = self.read_document()
+            body = self.read_body()
             if route.operation == "reset":
-                repository.reset(body)
+                repository.reset(decode(body))
             else:
                 repository.import_snapshot(body)
             return 204, b""
@@ -130,7 +130,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "GET":
             return 200, encode(result)
 
-        body = self.read_document()
+        body = decode(self.read_body())
         validate_request(route.operation, body)
         keys = self.headers.get_all("Idempotency-Key", [])
         if len(keys) != 1 or not 1 <= len(keys[0]) <= 200:

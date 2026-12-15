@@ -373,6 +373,16 @@ class State:
         deployment = self.deployments[deployment_id]
         day = body["day"]
         packages = {row["package"]: row["version"] for row in body["packages"]}
+        self.check_scan_releases(packages)
+        packages = dict(sorted(packages.items()))
+        response = deployment.record(packages=packages, scan_day=day)
+        return Accepted(
+            200,
+            {"deployment": response},
+            lambda: self.apply_scan(deployment, packages, day),
+        )
+
+    def check_scan_releases(self, packages):
         if any(
             version not in self.releases.get(package, {})
             for package, version in packages.items()
@@ -380,38 +390,32 @@ class State:
             raise conflict(
                 "unknown_release", "A scanned package version has not been released."
             )
-        packages = dict(sorted(packages.items()))
-        response = deployment.record(packages=packages, scan_day=day)
 
-        def apply():
-            history = self.scan_history
-            transitions = (
-                history.setdefault(deployment_id, {}) if history is not None else None
-            )
-            for package in deployment.packages.keys() | packages.keys():
-                prior_version = deployment.packages.get(package)
-                new_version = packages.get(package)
-                if prior_version == new_version:
-                    continue
-                if transitions is not None:
-                    transitions.setdefault(package, []).append((day, new_version))
-                    continue
-                prior = self._matching_advisories(package, prior_version)
-                current = self._matching_advisories(package, new_version)
-                if prior is current:
-                    continue
-                for advisory_id in prior - current:
-                    self._close(
-                        deployment, advisory_id, self.advisories[advisory_id], day
-                    )
-                for advisory_id in current - prior:
-                    self._open(
-                        deployment, advisory_id, self.advisories[advisory_id], day
-                    )
-            deployment.packages = packages
-            deployment.last_scan_day = day
-
-        return Accepted(200, {"deployment": response}, apply)
+    def apply_scan(self, deployment, packages, day):
+        history = self.scan_history
+        transitions = (
+            history.setdefault(deployment.deployment_id, {})
+            if history is not None
+            else None
+        )
+        for package in deployment.packages.keys() | packages.keys():
+            prior_version = deployment.packages.get(package)
+            new_version = packages.get(package)
+            if prior_version == new_version:
+                continue
+            if transitions is not None:
+                transitions.setdefault(package, []).append((day, new_version))
+                continue
+            prior = self._matching_advisories(package, prior_version)
+            current = self._matching_advisories(package, new_version)
+            if prior is current:
+                continue
+            for advisory_id in prior - current:
+                self._close(deployment, advisory_id, self.advisories[advisory_id], day)
+            for advisory_id in current - prior:
+                self._open(deployment, advisory_id, self.advisories[advisory_id], day)
+        deployment.packages = packages
+        deployment.last_scan_day = day
 
     def _change(self, deployment_id, body):
         deployment = self.deployments[deployment_id]
@@ -494,11 +498,14 @@ class State:
             lambda: self.plans.add(day),
         )
 
-    def prepare(self, operation, resource_id, body, select_upgrades):
-        if body["day"] < self.day:
+    def check_day(self, day):
+        if day < self.day:
             raise conflict(
                 "stale_time", "The request day precedes the latest accepted day."
             )
+
+    def prepare(self, operation, resource_id, body, select_upgrades):
+        self.check_day(body["day"])
         if operation == "plan":
             return self._plan(body, select_upgrades)
         return getattr(self, f"_{operation}")(resource_id, body)
