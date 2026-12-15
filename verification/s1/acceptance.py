@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import copy
 import http.client
+import json
 import threading
 import time
 import unittest
@@ -263,13 +264,15 @@ class Stage1(unittest.TestCase):
         self.error(held, 409, "unknown_release")
         stale = self.api.post("/releases", "f0", release("lib-stale", day=3), key="stale")
         self.error(stale, 409, "stale_time")
-        self.check(self.api.post("/tokens", "o0", {"role": "feed", "token": "f1", "day": 5}), 200)
+        rotated = self.check(self.api.post("/tokens", "o0", {"role": "feed", "token": "f1", "day": 5}), 200)
+        self.assertFalse('"f1"' in json.dumps(rotated), "Rotation echoed the replacement")
         self.error(self.api.post(releases, "f0", release(), key="q"), 401, "unauthenticated")
         self.assertEqual(self.check(self.api.post(releases, "f1", release(), key="q"), 201), first)
         after = self.api.post("/releases", "f1", release("lib-stale", day=3), key="stale")
         self.assertEqual((after.status, after.body), (stale.status, stale.body))
         self.check(self.api.post(releases, "f1", release("lib-b", "1.0.0", 5), key="k" * 200), 201)
-        self.check(self.api.post("/tokens", "o0", {"role": "scanner", "token": "s1", "day": 5}), 200)
+        rotated = self.check(self.api.post("/tokens", "o0", {"role": "scanner", "token": "s1", "day": 5}), 200)
+        self.assertFalse('"s1"' in json.dumps(rotated), "Rotation echoed the replacement")
         scan_body = scan(day=5, packages=[("lib-b", "1.0.0")])
         replay = self.api.post("/deployments/D:a/scans", "s1", scan_body, key="later-known")
         self.assertEqual((replay.status, replay.body), (held.status, held.body))
