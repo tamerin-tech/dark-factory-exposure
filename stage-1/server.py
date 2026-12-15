@@ -29,6 +29,7 @@ class Server(ThreadingHTTPServer):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 15
+    disable_nagle_algorithm = True
 
     def version_string(self):
         return "Exposure"
