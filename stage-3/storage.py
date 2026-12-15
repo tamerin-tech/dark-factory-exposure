@@ -84,10 +84,10 @@ class JournalArchive:
     ):
         metadata = (caller, key, path, status)
         encoded = encode(metadata if wire_version == 1 else (*metadata, wire_version))
-        fields = (encoded, request, response)
+        segments: tuple[bytes, ...] = (encoded, request, response)
         if checkpoint is not None:
-            fields = (*fields, checkpoint)
-        self.compressed.extend(self.encoder.compress(b"\t".join(fields) + b"\n"))
+            segments = (*segments, checkpoint)
+        self.compressed.extend(self.encoder.compress(b"\t".join(segments) + b"\n"))
 
     def pack(self):
         if not self.compressed:

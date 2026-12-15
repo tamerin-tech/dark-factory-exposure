@@ -326,11 +326,13 @@ class State:
             return {"advisory": self.advisories[resource_id].record}
         query = parse_query(query)
         if operation == "exposures":
-            filters = exposure_filters(
+            deployment_id, limit, after, ecosystem = exposure_filters(
                 query, lambda dep_id: self.find_deployment(caller, dep_id)
             )
             day = parse_as_of(query, self.history_floor, self.day)
-            return self.exposure_page(caller, *filters, day)
+            return self.exposure_page(
+                caller, deployment_id, limit, after, ecosystem, day
+            )
         day = parse_as_of(query, self.history_floor, self.day)
         if operation == "summary":
             return self.summary_at(day)
