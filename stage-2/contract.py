@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from urllib.parse import parse_qs
 
+from versions import version_key
+
 
 class APIError(Exception):
     def __init__(self, status, code, message):
@@ -58,12 +60,43 @@ def encode(value):
 
 ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-VERSION = re.compile(r"(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}")
+ECOSYSTEMS = ("plain", "wren", "heron", "crane")
+Package = tuple[str, str]
 
 
 @lru_cache(maxsize=8192)
-def version_order(version):
-    return tuple(map(int, version.split(".")))
+def version_order(ecosystem, version):
+    return version_key(ecosystem, version)
+
+
+def valid_ecosystem(value):
+    if value not in ECOSYSTEMS:
+        raise invalid("The ecosystem is unknown.")
+    return value
+
+
+def package_id(record) -> Package:
+    return record.get("ecosystem", "plain"), record["package"]
+
+
+def package_record(package: Package, version):
+    return {"ecosystem": package[0], "package": package[1], "version": version}
+
+
+def validate_package(record) -> Package:
+    ecosystem, name = package_id(record)
+    valid_ecosystem(ecosystem)
+    matching(name, PACKAGE, "package")
+    return ecosystem, name
+
+
+def validate_version(ecosystem, value, name="version"):
+    if not isinstance(value, str):
+        raise invalid(f"{name} has an invalid format.")
+    try:
+        return version_order(ecosystem, value)
+    except ValueError as exc:
+        raise invalid(f"{name} has an invalid format.") from exc
 
 
 def text(value, name):
@@ -118,12 +151,13 @@ def validate_windows(windows):
         unique(integer(day, "weekday", 0, 6), seen, "weekday")
 
 
-def validate_scan_packages(packages):
-    seen: set[str] = set()
+def validate_scan_packages(packages, *, legacy=False):
+    seen: set[Package] = set()
     for entry in array(packages, "packages"):
-        fields(entry, ("package", "version"))
-        unique(matching(entry["package"], PACKAGE, "package"), seen, "package")
-        matching(entry["version"], VERSION, "version")
+        fields(entry, ("package", "version"), () if legacy else ("ecosystem",))
+        package = validate_package(entry)
+        unique(package, seen, "package")
+        validate_version(package[0], entry["version"])
 
 
 def validate_reset(body):
@@ -151,27 +185,33 @@ def validate_reset(body):
 
 
 POST_FIELDS = {
-    "release": (("day", "package", "version"), ()),
+    "release": (("day", "package", "version"), ("ecosystem",)),
+    "yank": (("day", "package", "version"), ("ecosystem",)),
     "publish": (
         ("day", "advisory_id", "package", "ranges", "severity", "likelihood"),
-        (),
+        ("ecosystem",),
     ),
     "exploit": (("day",), ()),
     "scan": (("day", "packages"), ()),
     "change": (("day",), ("criticality", "windows")),
     "rotate": (("day", "token"), ("role", "team_id")),
     "plan": (("day", "slots"), ()),
+    "freeze": (("day", "deployment_id", "from", "until"), ()),
 }
 
 
-def validate_request(operation, body):
+def validate_request(operation, body, *, legacy=False):
     required, optional = POST_FIELDS[operation]
-    fields(body, required, optional)
+    fields(
+        body,
+        required,
+        tuple(name for name in optional if name != "ecosystem") if legacy else optional,
+    )
     integer(body["day"], "day")
-    if operation in ("release", "publish"):
-        matching(body["package"], PACKAGE, "package")
-    if operation == "release":
-        matching(body["version"], VERSION, "version")
+    if operation in ("release", "yank", "publish"):
+        ecosystem, _ = validate_package(body)
+    if operation in ("release", "yank"):
+        validate_version(ecosystem, body["version"])
     elif operation == "publish":
         matching(body["advisory_id"], ID, "advisory_id")
         integer(body["severity"], "severity", 0, 100)
@@ -179,14 +219,20 @@ def validate_request(operation, body):
         for interval in array(body["ranges"], "ranges", 1, 10):
             fields(interval, ("introduced", "fixed"))
             introduced, fixed = interval["introduced"], interval["fixed"]
-            for value in (introduced, fixed):
-                if value is not None:
-                    matching(value, VERSION, "range boundary")
-            if introduced is not None and fixed is not None:
-                if version_order(introduced) >= version_order(fixed):
-                    raise invalid("A range must end after it starts.")
+            lower = (
+                validate_version(ecosystem, introduced, "range boundary")
+                if introduced is not None
+                else None
+            )
+            upper = (
+                validate_version(ecosystem, fixed, "range boundary")
+                if fixed is not None
+                else None
+            )
+            if lower is not None and upper is not None and lower >= upper:
+                raise invalid("A range must end after it starts.")
     elif operation == "scan":
-        validate_scan_packages(body["packages"])
+        validate_scan_packages(body["packages"], legacy=legacy)
     elif operation == "change":
         if "criticality" in body:
             integer(body["criticality"], "criticality", 1, 5)
@@ -204,6 +250,10 @@ def validate_request(operation, body):
             matching(body["team_id"], ID, "team_id")
     elif operation == "plan":
         integer(body["slots"], "slots", 0, 1000)
+    elif operation == "freeze":
+        matching(body["deployment_id"], ID, "deployment_id")
+        integer(body["from"], "from", body["day"])
+        integer(body["until"], "until", body["from"])
 
 
 @dataclass(frozen=True)
@@ -219,6 +269,8 @@ ROUTES = {
     ("GET", "/_test/export"): Route("export", ()),
     ("POST", "/_test/import"): Route("import", ()),
     ("POST", "/releases"): Route("release", ("feed",)),
+    ("POST", "/yanks"): Route("yank", ("feed",)),
+    ("POST", "/freezes"): Route("freeze", ("ops", "team")),
     ("POST", "/advisories"): Route("publish", ("feed",)),
     ("POST", "/tokens"): Route("rotate", ("ops",)),
     ("POST", "/plans"): Route("plan", ("ops",)),
@@ -254,7 +306,8 @@ def exposure_filters(query, find_deployment):
     except UnicodeError as exc:
         raise invalid("The query has invalid encoding.") from exc
     if any(
-        len(query.get(name, ())) > 1 for name in ("deployment_id", "limit", "after")
+        len(query.get(name, ())) > 1
+        for name in ("deployment_id", "limit", "after", "ecosystem")
     ):
         raise invalid("Each filter can be supplied once.")
     deployment = query.get("deployment_id", [None])[0]
@@ -271,4 +324,5 @@ def exposure_filters(query, find_deployment):
         if len(parts) != 2 or not all(ID.fullmatch(part) for part in parts):
             raise invalid("after must contain a deployment and advisory id.")
         after = tuple(parts)
-    return deployment, limit, after
+    ecosystem = valid_ecosystem(query["ecosystem"][0]) if "ecosystem" in query else None
+    return deployment, limit, after, ecosystem
