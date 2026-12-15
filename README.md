@@ -18,7 +18,14 @@ Four Codex seats on `gpt-6.2-sol` in Band Desktop: a Lead that coordinates and w
 | stage-1/ … stage-4/ | One complete service per stage: Dockerfile, RUN.md, source |
 | verification/ | The Examiner's acceptance suites, fault-seeding tables and verdicts |
 | records/ | The Lead's ledgers, work splits, stage-close records and final report |
-| evidence/ | The dispatch as sent, Band settings read back, the model bake-off, earlier runs |
+| evidence/ | The dispatch as sent, Band settings read back, the model bake-off, the sample-data helper |
+
+## See the dashboard with data
+
+A fresh container holds no data and no token. Start any stage from stage-2 on as its RUN.md says, then run
+`python evidence/see_it_with_data.py <kickoff kit checkout> http://localhost:8080`: it loads 20 simulated days through the
+service's public API, using the event kit's own simulator, and prints the operations token to submit in `/dashboard`.
+The helper is the operator's, not the band's.
 
 ## Four short answers
 
