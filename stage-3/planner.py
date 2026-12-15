@@ -292,6 +292,24 @@ def _requirement_bounds(order, start, incoming):
     return start, end
 
 
+def _dependency_components(neighbors, installed):
+    # An absent package can make an outgoing requirement fail, but it cannot
+    # couple the version choices of two installed packages.
+    components: dict[tuple[str, str], tuple[tuple[str, str], ...]] = {}
+    for package in installed & neighbors.keys():
+        if package in components:
+            continue
+        members = {package}
+        pending = [package]
+        while pending:
+            unseen = (neighbors[pending.pop()] & installed) - members
+            members.update(unseen)
+            pending.extend(unseen)
+        component = tuple(sorted(members))
+        components.update((member, component) for member in component)
+    return components
+
+
 class _Deployment:
     def __init__(self, packages, orders, requirements, outgoing_packages):
         self.orders = orders
@@ -453,15 +471,22 @@ class _DependencyPlan:
         self.requirements = RequirementIndex(release_requirements)
         self.outgoing = {key[:2] for key, rows in release_requirements.items() if rows}
         self.boundaries: dict[tuple[str, str], set[str]] = defaultdict(set)
+        neighbors: dict[tuple[str, str], set[tuple[str, str]]] = defaultdict(set)
         for key, rows in release_requirements.items():
+            source = key[:2]
             for rule in rows:
-                bounds = self.boundaries[key[0], rule["package"]]
+                target = (key[0], rule["package"])
+                neighbors[source].add(target)
+                neighbors[target].add(source)
+                bounds = self.boundaries[target]
                 bounds.update(
                     value for value in rule["range"].values() if value is not None
                 )
-        self.controlled = self.outgoing | self.boundaries.keys()
+        self.neighbors = neighbors
+        self.inventory_components: dict[frozenset, dict] = {}
+        self.deployment_components: dict[str, dict] = {}
         self.equivalence: dict[tuple[str, str], list[int]] = {}
-        self.states: dict[str, _Deployment] = {}
+        self.states: dict[tuple[str, tuple[str, str]], _Deployment] = {}
         self.profiles: dict[tuple, int] = {}
         self.witnesses: dict[tuple[int, tuple[str, str], int], dict] = {}
         self.slots = slots
@@ -472,22 +497,30 @@ class _DependencyPlan:
         self.scores: dict[tuple[str, tuple[str, str]], list[int]] = {}
         self.closing_by_group: dict[tuple[str, tuple[str, str]], int] = {}
 
-    def state(self, deployment_id):
-        if deployment_id not in self.states:
+    def state(self, deployment_id, package):
+        packages = self.deployments[deployment_id]["packages"]
+        if deployment_id not in self.deployment_components:
+            inventory = frozenset(packages)
+            if inventory not in self.inventory_components:
+                self.inventory_components[inventory] = _dependency_components(
+                    self.neighbors, inventory
+                )
+            self.deployment_components[deployment_id] = self.inventory_components[
+                inventory
+            ]
+        component = self.deployment_components[deployment_id][package]
+        key = (deployment_id, component[0])
+        if key not in self.states:
             installed = {
-                package: version
-                for package, version in self.deployments[deployment_id][
-                    "packages"
-                ].items()
-                if package in self.controlled
+                member: packages[member] for member in component if member in packages
             }
-            self.states[deployment_id] = _Deployment(
+            self.states[key] = _Deployment(
                 installed,
                 self.orders,
                 self.requirements,
                 self.outgoing,
             )
-        return self.states[deployment_id]
+        return self.states[key]
 
     def slot_cost(self, package, index):
         return int(package[0] == "plain" or not (self.shared[package] & (1 << index)))
@@ -518,10 +551,12 @@ class _DependencyPlan:
         dependency_moves = {
             package: index
             for package, index in bundle.items()
-            if package in self.controlled
+            if package in self.neighbors
         }
         if dependency_moves:
-            self.state(deployment_id).apply(dependency_moves)
+            self.state(deployment_id, next(iter(dependency_moves))).apply(
+                dependency_moves
+            )
         for package, index in sorted(bundle.items()):
             self.slots -= self.slot_cost(package, index)
             if package[0] != "plain":
@@ -536,8 +571,8 @@ class _DependencyPlan:
             return 0
         if not self.slots and not self.shared[package]:
             return 0
-        if package in self.controlled:
-            mask = self.state(deployment_id).single_mask(package)
+        if package in self.neighbors:
+            mask = self.state(deployment_id, package).single_mask(package)
         else:
             mask = _range_mask(0, len(self.orders[package].keys))
         return mask if self.slots else mask & self.shared[package]
@@ -547,14 +582,35 @@ class _DependencyPlan:
         first_newer = order.first_newer(exposure["version"])
         return order.closing_mask(exposure) & ~((1 << first_newer) - 1)
 
-    def ranked_exposures(self):
+    def ranked_exposures(self, collapse=False):
+        def cases():
+            for package, by_deployment in self.groups.items():
+                if collapse and package not in self.neighbors:
+                    continue
+                order = self.orders[package]
+                for rows in by_deployment.values():
+                    if not collapse:
+                        yield from rows
+                        continue
+                    strongest: dict[int, dict] = {}
+                    for row in rows:
+                        mask = order.closing_mask(row)
+                        if not mask:
+                            continue
+                        previous = strongest.get(mask)
+                        if (
+                            previous is None
+                            or row["weight"] > previous["weight"]
+                            or (
+                                row["weight"] == previous["weight"]
+                                and row["advisory_id"] < previous["advisory_id"]
+                            )
+                        ):
+                            strongest[mask] = row
+                    yield from strongest.values()
+
         return sorted(
-            (
-                row
-                for deployments in self.groups.values()
-                for rows in deployments.values()
-                for row in rows
-            ),
+            cases(),
             key=lambda row: (-row["weight"], row["deployment_id"], row["advisory_id"]),
         )
 
@@ -622,13 +678,14 @@ class _DependencyPlan:
         return len(self.upgrades) != before
 
     def extend_with_bundle(self, ranked, smallest):
-        deployment_profiles: dict[str, int] = {}
+        before = len(self.upgrades)
+        deployment_profiles: dict[_Deployment, int] = {}
         impossible: dict[tuple[int, tuple[str, str]], int] = defaultdict(int)
         for exposure in ranked:
             deployment_id = exposure["deployment_id"]
             package = (exposure["ecosystem"], exposure["package"])
             if (
-                package not in self.controlled
+                package not in self.neighbors
                 or (deployment_id, package) in self.upgraded
             ):
                 continue
@@ -639,13 +696,13 @@ class _DependencyPlan:
                 possible &= self.shared[package]
             if not possible:
                 continue
-            state = self.state(deployment_id)
-            if deployment_id not in deployment_profiles:
+            state = self.state(deployment_id, package)
+            if state not in deployment_profiles:
                 profile = state.identity()
-                deployment_profiles[deployment_id] = self.profiles.setdefault(
+                deployment_profiles[state] = self.profiles.setdefault(
                     profile, len(self.profiles)
                 )
-            key = (deployment_profiles[deployment_id], package)
+            key = (deployment_profiles[state], package)
             best = None
             possible &= ~impossible[key]
             while possible:
@@ -690,9 +747,19 @@ class _DependencyPlan:
                 elif best is None:
                     impossible[key] |= alternatives
             if best is not None:
+                new_shared_slot = any(
+                    p[0] != "plain" and self.slot_cost(p, index)
+                    for p, index in best.items()
+                )
                 self.extend(deployment_id, best)
-                return True
-        return False
+                if smallest:
+                    return True
+                # A later walk retries earlier rows after a change to either
+                # dependency state or the set of shared targets.
+                deployment_profiles.pop(state, None)
+                if new_shared_slot:
+                    impossible.clear()
+        return len(self.upgrades) != before
 
 
 def select_baseline_upgrades(
@@ -735,9 +802,15 @@ def select_weighted_upgrades(
     plan = _DependencyPlan(
         day, slots, deployments, releases, exposures, release_requirements
     )
-    ranked = plan.ranked_exposures()
-    while plan.weighted_pass() or plan.extend_with_bundle(ranked, smallest=False):
-        pass
+    ranked = None
+    while True:
+        if plan.weighted_pass():
+            continue
+        if ranked is None:
+            # Within a deployment/package, equal closing targets need one search.
+            ranked = plan.ranked_exposures(collapse=True)
+        if not plan.extend_with_bundle(ranked, smallest=False):
+            break
     return plan.upgrades
 
 
