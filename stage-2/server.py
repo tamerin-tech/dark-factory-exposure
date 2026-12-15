@@ -12,6 +12,11 @@ from storage import Repository
 
 
 MAX_BODY_BYTES = 128 * 1024 * 1024
+DASHBOARD_FILES = {
+    "/dashboard": ("dashboard.html", "text/html; charset=utf-8"),
+    "/dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
+    "/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8"),
+}
 
 
 class Server(ThreadingHTTPServer):
@@ -19,6 +24,11 @@ class Server(ThreadingHTTPServer):
 
     def __init__(self, address, repository):
         self.repository = repository
+        root = Path(__file__).resolve().parent
+        self.dashboard = {
+            path: ((root / filename).read_bytes(), content_type)
+            for path, (filename, content_type) in DASHBOARD_FILES.items()
+        }
         super().__init__(address, Handler)
 
     def handle_error(self, request, client_address):
@@ -43,12 +53,17 @@ class Handler(BaseHTTPRequestHandler):
         body = {
             "error": {"code": "invalid_http", "message": "The HTTP request is invalid."}
         }
-        self.send_json(code, encode(body))
+        self.send_document(code, encode(body))
 
-    def send_json(self, status, body=b""):
+    def send_document(self, status, body=b"", content_type="application/json"):
         self.send_response(status)
         if body:
-            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Type", content_type)
+        if content_type.startswith("text/html"):
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+            )
         if status != 204:
             self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -146,8 +161,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def respond(self):
         self.body_read = False
+        content_type = "application/json"
+        path = unquote(self.path.partition("?")[0])
+        dashboard = self.server.dashboard.get(path) if self.command == "GET" else None
         try:
-            status, body = self.dispatch()
+            if dashboard is not None:
+                body, content_type = dashboard
+                status = 200
+            else:
+                status, body = self.dispatch()
         except APIError as error:
             status, body = error.status, encode(error.body)
         except (ConnectionError, TimeoutError):
@@ -171,7 +193,7 @@ class Handler(BaseHTTPRequestHandler):
         ):
             self.close_connection = True
         try:
-            self.send_json(status, body)
+            self.send_document(status, body, content_type)
         except (ConnectionError, TimeoutError):
             self.close_connection = True
 
