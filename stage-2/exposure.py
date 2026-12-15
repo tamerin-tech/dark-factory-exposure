@@ -535,18 +535,28 @@ class State:
         )
 
     def planner_exposures(self, day, eligible):
+        advisory_data = {
+            advisory_id: (
+                advisory.package,
+                advisory.record["ranges"],
+                advisory.scaled_severity(day),
+            )
+            for advisory_id, advisory in self.advisories.items()
+        }
         for deployment in eligible:
+            deployment_id = deployment.deployment_id
+            criticality = deployment.criticality
+            packages = deployment.packages
             for advisory_id, episode in deployment.episodes.items():
-                advisory = self.advisories[advisory_id]
-                package = advisory.package
-                weight = deployment.criticality * advisory.scaled_severity(day)
-                if day > episode.fix_by:
-                    weight *= 5
+                package, ranges, severity = advisory_data[advisory_id]
+                weight = criticality * severity * (5 if day > episode.fix_by else 1)
                 yield {
-                    "deployment_id": deployment.deployment_id,
+                    "deployment_id": deployment_id,
                     "advisory_id": advisory_id,
-                    **package_record(package, deployment.packages[package]),
-                    "ranges": advisory.record["ranges"],
+                    "ecosystem": package[0],
+                    "package": package[1],
+                    "version": packages[package],
+                    "ranges": ranges,
                     "weight": weight,
                 }
 
