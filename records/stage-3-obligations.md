@@ -14,34 +14,34 @@ Original verbatim clauses, owners and proof are in the [Stage 1 ledger](stage-1-
 
 | ID | Current disposition | Stage 3 application |
 | --- | --- | --- |
-| O1.1 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.1 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.2 | Superseded | O2.72–O2.87 add the browser dashboard to the HTTP API. Keep the Stage 2 disposition. |
-| O1.3 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.4 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.3 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.4 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.5 | Amended | O2.3–O2.19 specialize package identity, alias matching, and version semantics. Keep the Stage 2 disposition. |
 | O1.6 | Amended | O3.15–O3.17 add constraints on a simultaneous deployment set. O2.51–O2.54 retain ecosystem slot accounting and uniqueness. |
 | O1.7 | Superseded | O2.51–O2.54 replace the original upgrade count with ecosystem slot accounting and retain uniqueness. O3.15–O3.17 add simultaneous dependency constraints. |
 | O1.8 | Superseded | O3.16 tests addable sets on one deployment instead of individual upgrades. |
-| O1.9 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.10 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.11 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.12 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.13 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.14 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.15 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.16 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.17 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.18 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.19 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.20 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.21 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.22 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.23 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.24 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.25 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.26 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.27 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.28 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.9 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.10 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.11 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.12 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.13 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.14 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.15 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.16 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.17 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.18 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.19 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.20 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.21 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.22 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.23 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.24 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.25 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.26 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.27 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.28 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.29 | Amended | O2.14–O2.50 scope the original numeric triplet rules to plain and define the other grammars and orders. Keep the Stage 2 disposition. |
 | O1.30 | Amended | O2.14–O2.50 scope the original numeric triplet rules to plain and define the other grammars and orders. Keep the Stage 2 disposition. |
 | O1.31 | Amended | O2.14–O2.50 scope the original numeric triplet rules to plain and define the other grammars and orders. Keep the Stage 2 disposition. |
@@ -49,45 +49,45 @@ Original verbatim clauses, owners and proof are in the [Stage 1 ledger](stage-1-
 | O1.33 | Amended | O2.3–O2.19 specialize package identity, alias matching, and version semantics. Keep the Stage 2 disposition. |
 | O1.34 | Amended | O2.3–O2.19 specialize package identity, alias matching, and version semantics. Keep the Stage 2 disposition. |
 | O1.35 | Amended | O2.3–O2.11 retain package-name syntax and add ecosystem identity and sorting. Keep the Stage 2 disposition. |
-| O1.36 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.36 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.37 | Amended | O2.3–O2.11 retain package-name syntax and add ecosystem identity and sorting. Keep the Stage 2 disposition. |
-| O1.38 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.39 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.40 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.38 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.39 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.40 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.41 | Amended | O3.3–O3.8 add optional requirements to releases and expose an always-present field. |
-| O1.42 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.43 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.42 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.43 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.44 | Amended | O2.57–O2.68 add yank and freeze state to the reset behavior. Keep the Stage 2 disposition. |
-| O1.45 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.46 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.47 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.48 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.49 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.50 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.45 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.46 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.47 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.48 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.49 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.50 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.51 | Amended | O2.57–O2.68 add yank and freeze state to the reset behavior. Keep the Stage 2 disposition. |
 | O1.52 | Amended | O2.72–O2.73 exempt the dashboard shell from auth. Data uses the authorized API. Keep the Stage 2 disposition. |
-| O1.53 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.54 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.53 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.54 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.55 | Amended | O2.57 and O2.63 add feed yanks and scoped team and ops freezes. Keep the Stage 2 disposition. |
-| O1.56 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.57 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.58 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.59 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.60 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.61 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.62 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.63 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.56 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.57 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.58 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.59 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.60 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.61 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.62 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.63 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.64 | Amended | O3.3–O3.8 add optional requirements to releases and expose an always-present field. |
 | O1.65 | Amended | O2.3–O2.19 specialize package identity, alias matching, and version semantics. Keep the Stage 2 disposition. |
 | O1.66 | Amended | O2.3–O2.19 specialize package identity, alias matching, and version semantics. Keep the Stage 2 disposition. |
 | O1.67 | Amended | O2.6–O2.10 and O2.19 add ecosystem input or output to the existing endpoint shapes and retain text where required. Keep the Stage 2 disposition. |
-| O1.68 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.69 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.68 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.69 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.70 | Amended | O2.3–O2.19 specialize package identity, alias matching, and version semantics. Keep the Stage 2 disposition. |
-| O1.71 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.71 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.72 | Amended | O2.6–O2.10 and O2.19 add ecosystem input or output to the existing endpoint shapes and retain text where required. Keep the Stage 2 disposition. |
 | O1.73 | Amended | O2.6–O2.10 and O2.19 add ecosystem input or output to the existing endpoint shapes and retain text where required. Keep the Stage 2 disposition. |
-| O1.74 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.74 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.75 | Amended | O2.6–O2.10 and O2.19 add ecosystem input or output to the existing endpoint shapes and retain text where required. Keep the Stage 2 disposition. |
 | O1.76 | Amended | O2.6–O2.10 and O2.19 add ecosystem input or output to the existing endpoint shapes and retain text where required. Keep the Stage 2 disposition. |
 | O1.77 | Amended | O2.3–O2.19 specialize package identity, alias matching, and version semantics. Keep the Stage 2 disposition. |
@@ -97,52 +97,52 @@ Original verbatim clauses, owners and proof are in the [Stage 1 ledger](stage-1-
 | O1.81 | Superseded | O2.11 sorts deployment packages by ecosystem, then package. Keep the Stage 2 disposition. |
 | O1.82 | Amended | O3.19–O3.26 add historical projections and the as_of day. |
 | O1.83 | Amended | O2.6–O2.10 and O2.19 add ecosystem input or output to the existing endpoint shapes and retain text where required. Keep the Stage 2 disposition. |
-| O1.84 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.85 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.86 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.87 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.84 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.85 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.86 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.87 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.88 | Amended | O2.3–O2.19 specialize package identity, alias matching, and version semantics. Keep the Stage 2 disposition. |
 | O1.89 | Amended | O2.3–O2.19 specialize package identity, alias matching, and version semantics. Keep the Stage 2 disposition. |
-| O1.90 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.90 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.91 | Amended | O3.11–O3.14 and O3.19–O3.25 add via and historical views with all original selectors. |
 | O1.92 | Amended | O2.3–O2.19 specialize package identity, alias matching, and version semantics. Keep the Stage 2 disposition. |
-| O1.93 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.94 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.95 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.93 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.94 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.95 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.96 | Amended | O3.11–O3.14 and O3.19–O3.25 add via and historical views with all original selectors. |
-| O1.97 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.97 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.98 | Amended | O3.11–O3.14 and O3.19–O3.25 add via and historical views with all original selectors. |
-| O1.99 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.99 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.100 | Amended | O3.11–O3.14 and O3.19–O3.25 add via and historical views with all original selectors. |
 | O1.101 | Amended | O2.6–O2.10 and O2.19 add ecosystem input or output to the existing endpoint shapes and retain text where required. Keep the Stage 2 disposition. |
-| O1.102 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.102 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.103 | Superseded | The original rules 3 and 4 are replaced by O2.51–O2.56 as further amended by O3.15–O3.17. |
-| O1.104 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.104 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.105 | Amended | O2.3–O2.19 specialize package identity, alias matching, and version semantics. Keep the Stage 2 disposition. |
-| O1.106 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.107 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.108 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.106 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.107 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.108 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.109 | Amended | O3.19–O3.26 add historical projections and the as_of day. |
-| O1.110 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.111 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.112 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.110 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.111 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.112 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.113 | Amended | O2.60 and O2.66 add both new keyed mutation routes. Keep the Stage 2 disposition. |
-| O1.114 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.115 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.116 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.117 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.118 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.119 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.114 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.115 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.116 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.117 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.118 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.119 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.120 | Amended | O3.27–O3.30 admit Stage 2 exports, preserve exact prior replies and apply the historical floor. |
-| O1.121 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.121 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O1.122 | Amended | O3.27–O3.30 admit Stage 2 exports, preserve exact prior replies and apply the historical floor. |
 | O1.123 | Amended | O3.27–O3.30 admit Stage 2 exports, preserve exact prior replies and apply the historical floor. |
 | O1.124 | Amended | O3.31–O3.35 adapt the optional starting policy to dependency-safe singles and sets. |
-| O1.125 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.126 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.127 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.128 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
-| O1.129 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 2 implementation. Keep the Stage 2 disposition. |
+| O1.125 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.126 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.127 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.128 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
+| O1.129 | Unchanged | Repeat the Stage 1 proof as applicable on the Stage 3 implementation. Keep the Stage 2 disposition. |
 | O2.1 | Unchanged | Repeat the Stage 2 proof on the extended service as applicable. |
 | O2.2 | Unchanged | Repeat the Stage 2 proof on the extended service as applicable. |
 | O2.3 | Unchanged | Repeat the Stage 2 proof on the extended service as applicable. |
@@ -661,7 +661,7 @@ Source operator task
 - Simulator, a named checker: in <K>/challenges/exposure/test, w = world_N.World(world_N.make_quarter(seed, **keywords it defines), world_N.Http(url), N); w.play(); world_N.audit(w).
 ````
 
-Proof. Play and audit fresh default and largest world_3 profiles against the pinned service. Record generated loss, wall time and worst request.
+Proof. Play and audit standard, shared and staggered world_3 profiles at both default and largest sizes against the pinned service. Record generated loss, wall time and worst request for all six runs.
 
 ### O3.38 · Examiner · W3.3
 
