@@ -219,16 +219,19 @@ POST_FIELDS = {
         ("day", "advisory_id", "package", "ranges", "severity", "likelihood"),
         ("ecosystem",),
     ),
-    "exploit": (("day",), ()),
+    "exploit": (("day",), ("since",)),
+    "amend": (("day",), ("ranges", "severity")),
+    "withdraw": (("day",), ()),
     "scan": (("day", "packages"), ()),
     "change": (("day",), ("criticality", "windows")),
     "rotate": (("day", "token"), ("role", "team_id")),
     "plan": (("day", "slots"), ()),
     "freeze": (("day", "deployment_id", "from", "until"), ()),
+    "accept": (("day", "deployment_id", "advisory_id", "until"), ()),
 }
 
 
-def validate_request(operation, body, *, wire_version=3):
+def validate_request(operation, body, *, wire_version=4, advisory_ecosystem=None):
     required, optional = POST_FIELDS[operation]
     fields(
         body,
@@ -238,6 +241,7 @@ def validate_request(operation, body, *, wire_version=3):
             for name in optional
             if (name != "ecosystem" or wire_version >= 2)
             and (name != "requires" or wire_version >= 3)
+            and (name != "since" or wire_version >= 4)
         ),
     )
     integer(body["day"], "day")
@@ -247,12 +251,21 @@ def validate_request(operation, body, *, wire_version=3):
         validate_version(ecosystem, body["version"])
         if "requires" in body:
             validate_requirements(body["requires"], ecosystem, name)
-    elif operation == "publish":
-        matching(body["advisory_id"], ID, "advisory_id")
-        integer(body["severity"], "severity", 0, 100)
-        integer(body["likelihood"], "likelihood", 0, 1000)
-        for interval in array(body["ranges"], "ranges", 1, 10):
-            validate_range(interval, ecosystem)
+    elif operation in ("publish", "amend"):
+        if operation == "publish":
+            matching(body["advisory_id"], ID, "advisory_id")
+            integer(body["likelihood"], "likelihood", 0, 1000)
+        else:
+            ecosystem = advisory_ecosystem
+            if len(body) == 1:
+                raise invalid("An amendment must include ranges or severity.")
+        if "severity" in body:
+            integer(body["severity"], "severity", 0, 100)
+        if "ranges" in body:
+            for interval in array(body["ranges"], "ranges", 1, 10):
+                validate_range(interval, ecosystem)
+    elif operation == "exploit" and "since" in body:
+        integer(body["since"], "since", maximum=body["day"])
     elif operation == "scan":
         validate_scan_packages(body["packages"], legacy=wire_version == 1)
     elif operation == "change":
@@ -276,6 +289,10 @@ def validate_request(operation, body, *, wire_version=3):
         matching(body["deployment_id"], ID, "deployment_id")
         integer(body["from"], "from", body["day"])
         integer(body["until"], "until", body["from"])
+    elif operation == "accept":
+        matching(body["deployment_id"], ID, "deployment_id")
+        matching(body["advisory_id"], ID, "advisory_id")
+        integer(body["until"], "until", body["day"])
 
 
 @dataclass(frozen=True)
@@ -293,6 +310,7 @@ ROUTES = {
     ("POST", "/releases"): Route("release", ("feed",)),
     ("POST", "/yanks"): Route("yank", ("feed",)),
     ("POST", "/freezes"): Route("freeze", ("ops", "team")),
+    ("POST", "/acceptances"): Route("accept", ("ops", "team")),
     ("POST", "/advisories"): Route("publish", ("feed",)),
     ("POST", "/tokens"): Route("rotate", ("ops",)),
     ("POST", "/plans"): Route("plan", ("ops",)),
@@ -303,6 +321,8 @@ ROUTES = {
 RESOURCE_ROUTES = {
     ("GET", "advisories", None): Route("advisory", ("ops",), "advisory"),
     ("POST", "advisories", "exploited"): Route("exploit", ("feed",), "advisory"),
+    ("POST", "advisories", "amendments"): Route("amend", ("feed",), "advisory"),
+    ("POST", "advisories", "withdrawal"): Route("withdraw", ("feed",), "advisory"),
     ("GET", "deployments", None): Route("deployment", ("ops", "team"), "deployment"),
     ("POST", "deployments", "scans"): Route("scan", ("scanner",), "deployment"),
     ("POST", "deployments", "changes"): Route("change", ("ops",), "deployment"),
@@ -330,15 +350,27 @@ def parse_query(query):
 
 
 def parse_as_of(query, minimum, maximum):
-    if "as_of" not in query:
+    return query_day(query, "as_of", minimum, maximum)
+
+
+def parse_known(query, day, floor, maximum):
+    if "known" not in query:
         return maximum
-    values = query["as_of"]
+    if "as_of" not in query:
+        raise invalid("known requires as_of.")
+    return query_day(query, "known", max(day, floor), maximum)
+
+
+def query_day(query, name, minimum, maximum):
+    if name not in query:
+        return maximum
+    values = query[name]
     if len(values) != 1 or not re.fullmatch(r"[0-9]+", values[0]):
-        raise invalid("as_of must be an integer in range.")
+        raise invalid(f"{name} must be an integer in range.")
     digits = values[0].lstrip("0") or "0"
     if len(digits) > len(str(maximum)):
-        raise invalid("as_of must be an integer in range.")
-    return integer(int(digits), "as_of", minimum, maximum)
+        raise invalid(f"{name} must be an integer in range.")
+    return integer(int(digits), name, minimum, maximum)
 
 
 def exposure_filters(query, find_deployment):
