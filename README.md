@@ -29,7 +29,7 @@ Four Codex seats on `gpt-6.2-sol` in Band Desktop: a Lead that coordinates and w
 
 ## Links
 
-Video: ⟨upload⟩ · Presentation: ⟨PDF⟩ · Earlier runs and the model bake-off are in FACTORY.md section 9; they were not judged.
+The video (2 min 25 s, the real room and the app) and the presentation (PDF, 8 slides) are uploaded with the submission. Earlier runs and the model bake-off are in FACTORY.md section 9; they were not judged.
 
 ## Licence
 
