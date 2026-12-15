@@ -1,0 +1,15 @@
+{
+  "workspace": "/srv/df/a",
+  "sessions": 4,
+  "models": {
+    "gpt-6.2-sol": {
+      "input": 2588880,
+      "cache_write": 2584299,
+      "cache_read": 272906544,
+      "output": 793049,
+      "first": "2026-12-15T16:25:23.855Z",
+      "last": "2026-12-15T19:16:21.779Z",
+      "sessions": 4
+    }
+  }
+}
