@@ -27,6 +27,7 @@ class Server(ThreadingHTTPServer):
 
 
 class Handler(BaseHTTPRequestHandler):
+    server: Server
     protocol_version = "HTTP/1.1"
     timeout = 15
     disable_nagle_algorithm = True
@@ -39,7 +40,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_error(self, code, message=None, explain=None):
         self.close_connection = True
-        body = {"error": {"code": "invalid_http", "message": "The HTTP request is invalid."}}
+        body = {
+            "error": {"code": "invalid_http", "message": "The HTTP request is invalid."}
+        }
         self.send_json(code, encode(body))
 
     def send_json(self, status, body=b""):
@@ -60,7 +63,9 @@ class Handler(BaseHTTPRequestHandler):
         while True:
             header = self.rfile.readline(8193)
             size = header.split(b";", 1)[0].strip()
-            if not header.endswith(b"\r\n") or not re.fullmatch(rb"[0-9a-fA-F]{1,16}", size):
+            if not header.endswith(b"\r\n") or not re.fullmatch(
+                rb"[0-9a-fA-F]{1,16}", size
+            ):
                 raise invalid("The body framing is invalid.")
             length = int(size, 16)
             if length == 0:
@@ -135,7 +140,9 @@ class Handler(BaseHTTPRequestHandler):
             state = repository.state
             caller = state.authenticate(authorization)
             state.authorize(route, caller, resource_id)
-            return repository.mutate(caller, keys[0], path, route.operation, resource_id, body)
+            return repository.mutate(
+                caller, keys[0], path, route.operation, resource_id, body
+            )
 
     def respond(self):
         self.body_read = False
@@ -149,9 +156,19 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             print("An Exposure request failed internally.", file=sys.stderr)
             status = 500
-            body = encode({"error": {"code": "internal_error", "message": "The request could not be processed."}})
-        if not self.body_read and (self.command == "POST" or self.headers.get("Content-Length")
-                                   or self.headers.get("Transfer-Encoding")):
+            body = encode(
+                {
+                    "error": {
+                        "code": "internal_error",
+                        "message": "The request could not be processed.",
+                    }
+                }
+            )
+        if not self.body_read and (
+            self.command == "POST"
+            or self.headers.get("Content-Length")
+            or self.headers.get("Transfer-Encoding")
+        ):
             self.close_connection = True
         try:
             self.send_json(status, body)
@@ -168,7 +185,9 @@ def main():
     # Day values do not have a maximum in the API.
     sys.set_int_max_str_digits(0)
     os.umask(0o077)
-    directory = os.environ.get("EXPOSURE_STATE", Path(__file__).resolve().parent / "state")
+    directory = os.environ.get(
+        "EXPOSURE_STATE", Path(__file__).resolve().parent / "state"
+    )
     port = int(os.environ.get("PORT", "8080"))
     repository = Repository(directory, select_upgrades)
     try:

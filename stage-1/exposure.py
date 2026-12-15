@@ -32,13 +32,18 @@ class Advisory:
         record = {name: value for name, value in body.items() if name != "day"}
         record.update(published_day=body["day"], exploited_day=None)
         intervals = tuple(
-            tuple(version_order(boundary) if boundary is not None else None
-                  for boundary in (interval["introduced"], interval["fixed"]))
+            tuple(
+                version_order(boundary) if boundary is not None else None
+                for boundary in (interval["introduced"], interval["fixed"])
+            )
             for interval in record["ranges"]
         )
         severity = record["severity"]
-        grace = next(days for minimum, days in ((90, 7), (70, 30), (40, 90), (0, 180))
-                     if severity >= minimum)
+        grace = next(
+            days
+            for minimum, days in ((90, 7), (70, 30), (40, 90), (0, 180))
+            if severity >= minimum
+        )
         return cls(record, intervals, grace)
 
     def affects(self, version):
@@ -49,7 +54,9 @@ class Advisory:
 
     def scaled_severity(self, day):
         exploited = self.record["exploited_day"]
-        return self.record["severity"] * (10 if exploited is not None and exploited <= day else 1)
+        return self.record["severity"] * (
+            10 if exploited is not None and exploited <= day else 1
+        )
 
 
 @dataclass(slots=True)
@@ -75,7 +82,10 @@ class Deployment:
             "team_id": self.team_id,
             "criticality": changes.get("criticality", self.criticality),
             "windows": changes.get("windows", self.windows),
-            "packages": [{"package": name, "version": version} for name, version in packages.items()],
+            "packages": [
+                {"package": name, "version": version}
+                for name, version in packages.items()
+            ],
             "last_scan_day": scan_day,
         }
 
@@ -142,8 +152,8 @@ class State:
         self.issued_tokens = set()
         self.deployments = {}
         self.advisories = {}
-        self.releases = defaultdict(dict)
-        self.package_advisories = defaultdict(dict)
+        self.releases: dict[str, dict[str, int]] = defaultdict(dict)
+        self.package_advisories: dict[str, dict[str, Advisory]] = defaultdict(dict)
         self.matches = {}
         self.plans = set()
         self.risk = RiskIndex()
@@ -153,13 +163,17 @@ class State:
                 self.set_token(Caller(role, role), reset[f"{role}_token"])
             for team in reset["teams"]:
                 team_id = team["team_id"]
-                self.set_token(Caller("team", f"team:{team_id}", team_id), team["token"])
+                self.set_token(
+                    Caller("team", f"team:{team_id}", team_id), team["token"]
+                )
             for record in reset["deployments"]:
                 deployment = Deployment(**record)
                 self.deployments[deployment.deployment_id] = deployment
                 teams[deployment.team_id].append(deployment.deployment_id)
         self.deployment_ids = tuple(sorted(self.deployments))
-        self.team_deployments = {team: tuple(sorted(ids)) for team, ids in teams.items()}
+        self.team_deployments = {
+            team: tuple(sorted(ids)) for team, ids in teams.items()
+        }
 
     def authenticate(self, authorization):
         if authorization is not None:
@@ -169,7 +183,9 @@ class State:
                 if caller is None and not token.isascii():
                     # The HTTP parser decodes headers as Latin-1.
                     try:
-                        caller = self.active_tokens.get(token.encode("latin-1").decode("utf-8"))
+                        caller = self.active_tokens.get(
+                            token.encode("latin-1").decode("utf-8")
+                        )
                     except UnicodeError:
                         pass
                 if caller is not None:
@@ -180,7 +196,9 @@ class State:
         if route is None:
             raise missing()
         if caller.role not in route.roles:
-            raise APIError(403, "forbidden", "The caller may not perform this operation.")
+            raise APIError(
+                403, "forbidden", "The caller may not perform this operation."
+            )
         if route.resource == "deployment":
             self.find_deployment(caller, resource_id)
         elif route.resource == "advisory" and resource_id not in self.advisories:
@@ -188,7 +206,9 @@ class State:
 
     def find_deployment(self, caller, deployment_id):
         deployment = self.deployments.get(deployment_id)
-        if deployment is None or (caller.role == "team" and caller.team_id != deployment.team_id):
+        if deployment is None or (
+            caller.role == "team" and caller.team_id != deployment.team_id
+        ):
             raise missing()
         return deployment
 
@@ -207,22 +227,29 @@ class State:
             return {"advisory": self.advisories[resource_id].record}
         if operation == "summary":
             return self.risk.summary(self.day)
-        filters = exposure_filters(query, lambda dep_id: self.find_deployment(caller, dep_id))
+        filters = exposure_filters(
+            query, lambda dep_id: self.find_deployment(caller, dep_id)
+        )
         return self.exposure_page(caller, *filters)
 
     def exposure_page(self, caller, deployment_id, limit, after):
+        deployment_ids: tuple[str, ...]
         if deployment_id is not None:
             deployment_ids = (deployment_id,)
         elif caller.role == "team":
             deployment_ids = self.team_deployments.get(caller.team_id, ())
         else:
             deployment_ids = self.deployment_ids
-        exposures = []
+        exposures: list[dict] = []
         first = bisect_left(deployment_ids, after[0]) if after is not None else 0
         for current_id in deployment_ids[first:]:
             deployment = self.deployments[current_id]
             advisory_ids = deployment.open_ids()
-            start = bisect_right(advisory_ids, after[1]) if after and current_id == after[0] else 0
+            start = (
+                bisect_right(advisory_ids, after[1])
+                if after and current_id == after[0]
+                else 0
+            )
             for index in range(start, len(advisory_ids)):
                 if len(exposures) == limit:
                     return {"exposures": exposures, "has_more": True}
@@ -230,16 +257,18 @@ class State:
                 advisory = self.advisories[advisory_id].record
                 episode = deployment.episodes[advisory_id]
                 package = advisory["package"]
-                exposures.append({
-                    "deployment_id": current_id,
-                    "advisory_id": advisory_id,
-                    "package": package,
-                    "version": deployment.packages[package],
-                    "opened_day": episode.opened_day,
-                    "fix_by": episode.fix_by,
-                    "exploited": advisory["exploited_day"] is not None,
-                    "overdue": self.day > episode.fix_by,
-                })
+                exposures.append(
+                    {
+                        "deployment_id": current_id,
+                        "advisory_id": advisory_id,
+                        "package": package,
+                        "version": deployment.packages[package],
+                        "opened_day": episode.opened_day,
+                        "fix_by": episode.fix_by,
+                        "exploited": advisory["exploited_day"] is not None,
+                        "overdue": self.day > episode.fix_by,
+                    }
+                )
         return {"exposures": exposures, "has_more": False}
 
     def _matching_advisories(self, package, version):
@@ -249,13 +278,17 @@ class State:
         if version not in versions:
             ordered = version_order(version)
             versions[version] = frozenset(
-                advisory_id for advisory_id, advisory in self.package_advisories[package].items()
+                advisory_id
+                for advisory_id, advisory in self.package_advisories[package].items()
                 if advisory.affects(ordered)
             )
         return versions[version]
 
     def closes_exposure(self, package, current, upgrade):
-        return bool(self._matching_advisories(package, current) - self._matching_advisories(package, upgrade))
+        return bool(
+            self._matching_advisories(package, current)
+            - self._matching_advisories(package, upgrade)
+        )
 
     def _open(self, deployment, advisory_id, advisory, day):
         episode = Episode(day, day + advisory.grace)
@@ -306,7 +339,9 @@ class State:
     def _exploit(self, advisory_id, body):
         advisory = self.advisories[advisory_id]
         if advisory.record["exploited_day"] is not None:
-            raise conflict("already_exploited", "The advisory is already flagged as exploited.")
+            raise conflict(
+                "already_exploited", "The advisory is already flagged as exploited."
+            )
         record = {**advisory.record, "exploited_day": body["day"]}
 
         def apply():
@@ -315,7 +350,9 @@ class State:
                 episode = deployment.episodes.get(advisory_id)
                 if episode is not None:
                     self.risk.adjust(
-                        episode.fix_by, weight=9 * deployment.criticality * record["severity"], exploited=1
+                        episode.fix_by,
+                        weight=9 * deployment.criticality * record["severity"],
+                        exploited=1,
                     )
 
         return Accepted(200, {"advisory": record}, apply)
@@ -324,8 +361,13 @@ class State:
         deployment = self.deployments[deployment_id]
         day = body["day"]
         packages = {row["package"]: row["version"] for row in body["packages"]}
-        if any(version not in self.releases.get(package, {}) for package, version in packages.items()):
-            raise conflict("unknown_release", "A scanned package version has not been released.")
+        if any(
+            version not in self.releases.get(package, {})
+            for package, version in packages.items()
+        ):
+            raise conflict(
+                "unknown_release", "A scanned package version has not been released."
+            )
         packages = dict(sorted(packages.items()))
         response = deployment.record(packages=packages, scan_day=day)
 
@@ -340,9 +382,13 @@ class State:
                 if prior is current:
                     continue
                 for advisory_id in prior - current:
-                    self._close(deployment, advisory_id, self.advisories[advisory_id], day)
+                    self._close(
+                        deployment, advisory_id, self.advisories[advisory_id], day
+                    )
                 for advisory_id in current - prior:
-                    self._open(deployment, advisory_id, self.advisories[advisory_id], day)
+                    self._open(
+                        deployment, advisory_id, self.advisories[advisory_id], day
+                    )
             deployment.packages = packages
             deployment.last_scan_day = day
 
@@ -359,7 +405,8 @@ class State:
                 for advisory_id, episode in deployment.episodes.items():
                     self.risk.adjust(
                         episode.fix_by,
-                        weight=difference * self.advisories[advisory_id].scaled_severity(body["day"]),
+                        weight=difference
+                        * self.advisories[advisory_id].scaled_severity(body["day"]),
                     )
             deployment.criticality = new_criticality
             deployment.windows = response["windows"]
@@ -381,8 +428,11 @@ class State:
         token = body["token"]
         if token in self.issued_tokens:
             raise conflict("token_taken", "The token has already been issued.")
-        return Accepted(200, {"token": {**target, "day": body["day"]}},
-                        lambda: self.set_token(caller, token))
+        return Accepted(
+            200,
+            {"token": {**target, "day": body["day"]}},
+            lambda: self.set_token(caller, token),
+        )
 
     def planner_exposures(self, day, eligible):
         for deployment in eligible:
@@ -410,16 +460,26 @@ class State:
         upgrades = select_upgrades(
             day=day,
             slots=slots,
-            deployments={dep.deployment_id: {"windows": dep.windows} for dep in self.deployments.values()},
-            releases={package: list(versions) for package, versions in self.releases.items()},
+            deployments={
+                dep.deployment_id: {"windows": dep.windows}
+                for dep in self.deployments.values()
+            },
+            releases={
+                package: list(versions) for package, versions in self.releases.items()
+            },
             exposures=self.planner_exposures(day, eligible),
         )
-        return Accepted(201, {"plan": {"day": day, "slots": slots, "upgrades": upgrades}},
-                        lambda: self.plans.add(day))
+        return Accepted(
+            201,
+            {"plan": {"day": day, "slots": slots, "upgrades": upgrades}},
+            lambda: self.plans.add(day),
+        )
 
     def prepare(self, operation, resource_id, body, select_upgrades):
         if body["day"] < self.day:
-            raise conflict("stale_time", "The request day precedes the latest accepted day.")
+            raise conflict(
+                "stale_time", "The request day precedes the latest accepted day."
+            )
         if operation == "plan":
             return self._plan(body, select_upgrades)
         return getattr(self, f"_{operation}")(resource_id, body)

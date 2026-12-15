@@ -51,7 +51,9 @@ def decode(data):
 
 
 def encode(value):
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), allow_nan=False
+    ).encode()
 
 
 ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
@@ -77,7 +79,11 @@ def matching(value, pattern, name):
 
 
 def integer(value, name, minimum=0, maximum=None):
-    if type(value) is not int or value < minimum or (maximum is not None and value > maximum):
+    if (
+        type(value) is not int
+        or value < minimum
+        or (maximum is not None and value > maximum)
+    ):
         raise invalid(f"{name} must be an integer in range.")
     return value
 
@@ -91,8 +97,10 @@ def fields(value, required, optional=()):
 
 
 def array(value, name, minimum=0, maximum=None):
-    if not isinstance(value, list) or len(value) < minimum or (
-        maximum is not None and len(value) > maximum
+    if (
+        not isinstance(value, list)
+        or len(value) < minimum
+        or (maximum is not None and len(value) > maximum)
     ):
         raise invalid(f"{name} must be a list of the allowed length.")
     return value
@@ -105,16 +113,16 @@ def unique(value, seen, name):
 
 
 def validate_windows(windows):
-    seen = set()
+    seen: set[int] = set()
     for day in array(windows, "windows", 1, 7):
         unique(integer(day, "weekday", 0, 6), seen, "weekday")
 
 
 def validate_reset(body):
     fields(body, ("teams", "deployments", "feed_token", "scanner_token", "ops_token"))
-    tokens = set()
-    teams = set()
-    deployments = set()
+    tokens: set[str] = set()
+    teams: set[str] = set()
+    deployments: set[str] = set()
     for name in ("feed_token", "scanner_token", "ops_token"):
         unique(text(body[name], name), tokens, "token")
     for team in array(body["teams"], "teams"):
@@ -123,7 +131,11 @@ def validate_reset(body):
         unique(text(team["token"], "token"), tokens, "token")
     for deployment in array(body["deployments"], "deployments"):
         fields(deployment, ("deployment_id", "team_id", "criticality", "windows"))
-        unique(matching(deployment["deployment_id"], ID, "deployment_id"), deployments, "deployment_id")
+        unique(
+            matching(deployment["deployment_id"], ID, "deployment_id"),
+            deployments,
+            "deployment_id",
+        )
         if matching(deployment["team_id"], ID, "team_id") not in teams:
             raise invalid("A deployment refers to an unknown team.")
         integer(deployment["criticality"], "criticality", 1, 5)
@@ -132,7 +144,10 @@ def validate_reset(body):
 
 POST_FIELDS = {
     "release": (("day", "package", "version"), ()),
-    "publish": (("day", "advisory_id", "package", "ranges", "severity", "likelihood"), ()),
+    "publish": (
+        ("day", "advisory_id", "package", "ranges", "severity", "likelihood"),
+        (),
+    ),
     "exploit": (("day",), ()),
     "scan": (("day", "packages"), ()),
     "change": (("day",), ("criticality", "windows")),
@@ -163,7 +178,7 @@ def validate_request(operation, body):
                 if version_order(introduced) >= version_order(fixed):
                     raise invalid("A range must end after it starts.")
     elif operation == "scan":
-        seen = set()
+        seen: set[str] = set()
         for entry in array(body["packages"], "packages"):
             fields(entry, ("package", "version"))
             unique(matching(entry["package"], PACKAGE, "package"), seen, "package")
@@ -229,10 +244,14 @@ def find_route(method, path):
 
 def exposure_filters(query, find_deployment):
     try:
-        query = parse_qs(query, keep_blank_values=True, encoding="utf-8", errors="strict")
+        query = parse_qs(
+            query, keep_blank_values=True, encoding="utf-8", errors="strict"
+        )
     except UnicodeError as exc:
         raise invalid("The query has invalid encoding.") from exc
-    if any(len(query.get(name, ())) > 1 for name in ("deployment_id", "limit", "after")):
+    if any(
+        len(query.get(name, ())) > 1 for name in ("deployment_id", "limit", "after")
+    ):
         raise invalid("Each filter can be supplied once.")
     deployment = query.get("deployment_id", [None])[0]
     if deployment is not None:
