@@ -24,6 +24,7 @@ from contract import (
     encode,
     fields,
     find_route,
+    integer,
     invalid,
     package_id,
     package_record,
@@ -35,15 +36,22 @@ from contract import (
     version_order,
 )
 from exposure import State
+from history import RiskCheckpoint
 
 
-SNAPSHOT_FORMAT = "exposure-journal-v2"
-SNAPSHOT_VERSIONS = {"exposure-journal-v1": 1, SNAPSHOT_FORMAT: 2}
+WIRE_VERSION = 3
+SNAPSHOT_FORMAT = "exposure-journal-v3"
+SNAPSHOT_VERSIONS = {
+    "exposure-journal-v1": 1,
+    "exposure-journal-v2": 2,
+    SNAPSHOT_FORMAT: WIRE_VERSION,
+}
 MAX_SNAPSHOT_BYTES = 768 * 1024 * 1024
 REFUSAL_BATCH_DELAY = 0.004
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS seed (id INTEGER PRIMARY KEY CHECK (id = 1), body BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS history_floor (day TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY,
     caller TEXT NOT NULL,
@@ -53,11 +61,12 @@ CREATE TABLE IF NOT EXISTS events (
     status INTEGER NOT NULL,
     response BLOB NOT NULL,
     wire_version INTEGER NOT NULL,
+    risk_checkpoint BLOB,
     UNIQUE (caller, idem)
 );
 """
-INSERT_EVENT = "INSERT INTO events(caller, idem, path, request, status, response, wire_version) VALUES (?, ?, ?, ?, ?, ?, ?)"
-SELECT_EVENTS = "SELECT caller, idem, path, request, status, response, wire_version FROM events ORDER BY seq"
+INSERT_EVENT = "INSERT INTO events(caller, idem, path, request, status, response, wire_version, risk_checkpoint) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+SELECT_EVENTS = "SELECT caller, idem, path, request, status, response, wire_version, risk_checkpoint FROM events ORDER BY seq"
 
 
 class JournalArchive:
@@ -70,12 +79,15 @@ class JournalArchive:
         if seed is not None:
             self.compressed.extend(self.encoder.compress(seed + b"\n"))
 
-    def append(self, caller, key, path, request, status, response, wire_version):
+    def append(
+        self, caller, key, path, request, status, response, wire_version, checkpoint
+    ):
         metadata = (caller, key, path, status)
         encoded = encode(metadata if wire_version == 1 else (*metadata, wire_version))
-        self.compressed.extend(
-            self.encoder.compress(b"\t".join((encoded, request, response)) + b"\n")
-        )
+        fields = (encoded, request, response)
+        if checkpoint is not None:
+            fields = (*fields, checkpoint)
+        self.compressed.extend(self.encoder.compress(b"\t".join(fields) + b"\n"))
 
     def pack(self):
         if not self.compressed:
@@ -96,7 +108,16 @@ class PendingRefusal:
     saved: bool = False
 
     def record(self):
-        return self.caller, self.key, self.path, self.request, self.status, self.body, 2
+        return (
+            self.caller,
+            self.key,
+            self.path,
+            self.request,
+            self.status,
+            self.body,
+            WIRE_VERSION,
+            None,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,6 +182,7 @@ def read_seed(database):
 def replace_seed(database, seed):
     database.execute("DELETE FROM events")
     database.execute("DELETE FROM seed")
+    database.execute("DELETE FROM history_floor")
     if seed is not None:
         database.execute("INSERT INTO seed(id, body) VALUES (1, ?)", (seed,))
 
@@ -203,10 +225,27 @@ def read_scan(request, packages_for, legacy):
     return int(day), packages_for(packages[:-1], legacy)
 
 
+def event_checkpoint(state, day, wire_version, raw):
+    if (wire_version == WIRE_VERSION and day > state.day) != (raw is not None):
+        raise invalid("The snapshot has a missing or unexpected risk checkpoint.")
+    return (
+        RiskCheckpoint.from_record(decode(raw), state.day) if raw is not None else None
+    )
+
+
 def check_scan_event(
-    state, resource_id, request, status, response, packages_for, legacy
+    state,
+    resource_id,
+    request,
+    status,
+    response,
+    packages_for,
+    wire_version,
+    raw_checkpoint,
 ):
-    day, (packages, encoded_packages) = read_scan(request, packages_for, legacy)
+    day, (packages, encoded_packages) = read_scan(
+        request, packages_for, wire_version == 1
+    )
     deployment = state.deployments[resource_id]
     try:
         state.check_day(day)
@@ -224,11 +263,12 @@ def check_scan_event(
             "The snapshot contains a scan response that cannot be reproduced."
         )
     if status == 200:
+        checkpoint = event_checkpoint(state, day, wire_version, raw_checkpoint)
         state.apply_scan(deployment, packages, day)
-        state.day = day
+        state.advance_day(day, checkpoint)
 
 
-def validate_saved_plan(state, request, response, legacy):
+def validate_saved_plan(state, request, response, wire_version):
     document = fields(decode(response), ("plan",))
     plan = fields(document["plan"], ("day", "slots", "upgrades"))
     if type(plan["day"]) is not int or type(plan["slots"]) is not int:
@@ -237,9 +277,10 @@ def validate_saved_plan(state, request, response, legacy):
         raise invalid("The snapshot contains an invalid plan.")
     seen = set()
     slots = set()
+    deployments: dict[str, dict] = {}
     for upgrade in array(plan["upgrades"], "upgrades"):
         required = ("deployment_id", "package", "version")
-        fields(upgrade, required if legacy else (*required, "ecosystem"))
+        fields(upgrade, required if wire_version == 1 else (*required, "ecosystem"))
         package = validate_package(upgrade)
         dep_id, version = upgrade["deployment_id"], upgrade["version"]
         target = validate_version(package[0], version)
@@ -260,31 +301,66 @@ def validate_saved_plan(state, request, response, legacy):
         current = deployment.packages.get(package)
         if current is None or target <= version_order(package[0], current):
             raise invalid("The snapshot contains an invalid upgrade.")
-        if not state.closes_exposure(package, current, version):
+        if wire_version < 3 and not state.closes_exposure(package, current, version):
             raise invalid("The snapshot contains an upgrade that closes no exposure.")
+        deployments.setdefault(dep_id, {})[package] = version
         seen.add((dep_id, package))
         slots.add((package, dep_id) if package[0] == "plain" else (package, target))
     if len(slots) > plan["slots"]:
         raise invalid("The snapshot contains a plan that uses too many slots.")
+    if wire_version == WIRE_VERSION:
+        check_plan_dependencies(state, deployments)
     return plan["upgrades"]
+
+
+def check_plan_dependencies(state, deployments):
+    for deployment_id, upgrades in deployments.items():
+        installed = {**state.deployments[deployment_id].packages, **upgrades}
+        versions = {
+            package: version_order(package[0], version)
+            for package, version in installed.items()
+        }
+        for package, version in versions.items():
+            ecosystem = package[0]
+            for requirement in state.release_requirements.get((*package, version), ()):
+                target = (ecosystem, requirement["package"])
+                if package not in upgrades and target not in upgrades:
+                    continue
+                actual = versions.get(target)
+                lower, upper = (
+                    requirement["range"]["introduced"],
+                    requirement["range"]["fixed"],
+                )
+                if (
+                    actual is None
+                    or (lower is not None and actual < version_order(ecosystem, lower))
+                    or (upper is not None and actual >= version_order(ecosystem, upper))
+                ):
+                    raise invalid(
+                        "The snapshot contains a plan with an unmet requirement."
+                    )
 
 
 def rebuild(database):
     seed = read_seed(database)
     state = State(decode(seed), replaying=True)
+    floor = database.execute("SELECT day FROM history_floor").fetchone()
+    state.history_floor = int(floor[0]) if floor is not None else 0
     archive = JournalArchive(seed)
     packages_for = lru_cache(maxsize=1024)(decode_scan_packages)
-    for caller, key, path, request, status, response, wire_version in database.execute(
-        SELECT_EVENTS
-    ):
+    for row in database.execute(SELECT_EVENTS):
+        caller, _, path, request, status, response, wire_version, raw_checkpoint = row
         if status in (200, 201):
             route, resource_id = find_route("POST", path)
             if route.operation == "scan":
                 day, (packages, _) = read_scan(request, packages_for, wire_version == 1)
+                checkpoint = event_checkpoint(state, day, wire_version, raw_checkpoint)
                 state.apply_scan(state.deployments[resource_id], packages, day)
-                state.day = day
+                state.advance_day(day, checkpoint)
             else:
                 body = decode(request)
+                day = body["day"]
+                checkpoint = event_checkpoint(state, day, wire_version, raw_checkpoint)
                 outcome = state.prepare(
                     route.operation,
                     resource_id,
@@ -292,18 +368,27 @@ def rebuild(database):
                     lambda **_: saved_upgrades(response),
                     state.caller_by_identity(caller),
                 )
-                state.apply(outcome, body["day"])
-        archive.append(caller, key, path, request, status, response, wire_version)
+                state.apply(outcome, day, checkpoint)
+        archive.append(*row)
     state.finish_replay()
     return state, archive
 
 
-def legacy_response(operation, body):
-    if operation in ("release", "publish", "exploit"):
-        root = "release" if operation == "release" else "advisory"
+def previous_response(operation, body, wire_version):
+    if operation == "release" and wire_version < 3:
+        release = dict(body["release"])
+        release.pop("requires")
+        if wire_version == 1:
+            release.pop("ecosystem")
+        return {"release": release}
+    if wire_version != 1:
+        return body
+    if operation in ("publish", "exploit"):
         return {
-            root: {
-                name: value for name, value in body[root].items() if name != "ecosystem"
+            "advisory": {
+                name: value
+                for name, value in body["advisory"].items()
+                if name != "ecosystem"
             }
         }
     if operation == "change":
@@ -316,9 +401,8 @@ def legacy_response(operation, body):
     return body
 
 
-def check_event(
-    state, identity, idem, path, request, status, response, packages_for, legacy
-):
+def check_event(state, row, packages_for):
+    identity, idem, path, request, status, response, wire_version, raw_checkpoint = row
     if (
         not isinstance(identity, str)
         or not isinstance(idem, str)
@@ -326,12 +410,15 @@ def check_event(
         or not isinstance(path, str)
         or type(status) is not int
         or status not in (200, 201, 404, 409)
+        or (status not in (200, 201) and raw_checkpoint is not None)
     ):
         raise invalid("The snapshot contains an invalid journal record.")
     route, resource_id = find_route("POST", path)
     caller = state.caller_by_identity(identity)
     if caller is None or (
-        legacy and route is not None and route.operation in ("freeze", "yank")
+        wire_version == 1
+        and route is not None
+        and route.operation in ("freeze", "yank")
     ):
         raise invalid("The snapshot contains an invalid journal caller or operation.")
     try:
@@ -340,17 +427,24 @@ def check_event(
         raise invalid("The snapshot contains an unauthorized journal record.") from exc
     if route.operation == "scan":
         check_scan_event(
-            state, resource_id, request, status, response, packages_for, legacy
+            state,
+            resource_id,
+            request,
+            status,
+            response,
+            packages_for,
+            wire_version,
+            raw_checkpoint,
         )
         return
     body = decode(request)
-    validate_request(route.operation, body, legacy=legacy)
+    validate_request(route.operation, body, wire_version=wire_version)
     try:
         accepted = state.prepare(
             route.operation,
             resource_id,
             body,
-            lambda **_: validate_saved_plan(state, body, response, legacy),
+            lambda **_: validate_saved_plan(state, body, response, wire_version),
             caller,
         )
     except APIError as exc:
@@ -359,18 +453,25 @@ def check_event(
                 "The snapshot contains a journal response that cannot be reproduced."
             ) from exc
     else:
-        expected = (
-            legacy_response(route.operation, accepted.body) if legacy else accepted.body
-        )
+        expected = previous_response(route.operation, accepted.body, wire_version)
         if accepted.status != status or encode(expected) != response:
             raise invalid(
                 "The snapshot contains a journal response that cannot be reproduced."
             )
-        state.apply(accepted, body["day"])
+        checkpoint = event_checkpoint(state, body["day"], wire_version, raw_checkpoint)
+        state.apply(accepted, body["day"], checkpoint)
 
 
-def snapshot_bytes(packed):
-    checksum = hashlib.sha256(packed).hexdigest().encode("ascii")
+def snapshot_checksum(packed, floor):
+    digest = hashlib.sha256()
+    if floor is not None:
+        digest.update(encode(floor) + b"\n")
+    digest.update(packed)
+    return digest.hexdigest()
+
+
+def snapshot_bytes(packed, floor):
+    checksum = snapshot_checksum(packed, floor).encode("ascii")
     journal = base64.b64encode(packed)
     return (
         b'{"format":"'
@@ -379,12 +480,14 @@ def snapshot_bytes(packed):
         + checksum
         + b'","journal":"'
         + journal
-        + b'"}'
+        + b'","floor":'
+        + encode(floor)
+        + b"}"
     )
 
 
 def unpack_snapshot(document):
-    fields(document, ("format", "checksum", "journal"))
+    fields(document, ("format", "checksum", "journal"), ("floor",))
     if (
         not isinstance(document["format"], str)
         or document["format"] not in SNAPSHOT_VERSIONS
@@ -392,18 +495,22 @@ def unpack_snapshot(document):
         or not isinstance(document["checksum"], str)
     ):
         raise invalid("The body is not an Exposure snapshot.")
+    snapshot_version = SNAPSHOT_VERSIONS[document["format"]]
+    if (snapshot_version == WIRE_VERSION) != ("floor" in document):
+        raise invalid("The snapshot history floor is invalid.")
+    floor = integer(document["floor"], "history floor") if "floor" in document else None
     try:
         packed = base64.b64decode(document["journal"], validate=True)
-        checksum = hashlib.sha256(packed).hexdigest()
+        checksum = snapshot_checksum(packed, floor)
         matches = hmac.compare_digest(checksum, document["checksum"])
     except (ValueError, TypeError, binascii.Error) as exc:
         raise invalid("The snapshot encoding is invalid.") from exc
     if not matches:
         raise invalid("The snapshot checksum is invalid.")
-    return packed, SNAPSHOT_VERSIONS[document["format"]]
+    return packed, snapshot_version, floor
 
 
-def load_snapshot(database, packed, snapshot_version):
+def load_snapshot(database, packed, snapshot_version, floor):
     packages_for = lru_cache(maxsize=1024)(decode_scan_packages)
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(packed)) as stream, transaction(database):
@@ -416,39 +523,60 @@ def load_snapshot(database, packed, snapshot_version):
             state = State(initial, replaying=True)
             replace_seed(database, seed[:-1] if initial is not None else None)
             total = len(seed)
+            previous_version = 1
+            legacy_day = 0
+            had_stage_two = False
             while line := stream.readline(MAX_SNAPSHOT_BYTES - total + 1):
                 total += len(line)
                 if total > MAX_SNAPSHOT_BYTES or not line.endswith(b"\n"):
                     raise invalid("The snapshot journal exceeds its size limit.")
-                metadata, request, response = line[:-1].split(b"\t", 2)
+                metadata, request, response, *extras = line[:-1].split(b"\t", 3)
                 record = array(decode(metadata), "journal record", 4, 5)
                 caller, idem, path, status = record[:4]
                 wire_version = 1
                 if len(record) == 5:
                     if (
-                        snapshot_version < 2
-                        or type(record[4]) is not int
-                        or record[4] != 2
+                        type(record[4]) is not int
+                        or not 2 <= record[4] <= snapshot_version
                     ):
                         raise invalid(
                             "The snapshot contains an unsupported journal record."
                         )
-                    wire_version = 2
-                check_event(
-                    state,
+                    wire_version = record[4]
+                if wire_version < previous_version or (
+                    extras and wire_version < WIRE_VERSION
+                ):
+                    raise invalid(
+                        "The snapshot contains an unsupported journal record."
+                    )
+                previous_version = wire_version
+                row = (
                     caller,
                     idem,
                     path,
                     request,
                     status,
                     response,
-                    packages_for,
-                    wire_version == 1,
+                    wire_version,
+                    extras[0] if extras else None,
                 )
-                database.execute(
-                    INSERT_EVENT,
-                    (caller, idem, path, request, status, response, wire_version),
-                )
+                check_event(state, row, packages_for)
+                database.execute(INSERT_EVENT, row)
+                if wire_version < WIRE_VERSION:
+                    legacy_day = state.day
+                    had_stage_two |= wire_version == 2
+            if (
+                floor is not None
+                and floor != legacy_day
+                and (floor != 0 or had_stage_two)
+            ):
+                raise invalid("The snapshot history floor does not match its journal.")
+            state.history_floor = (
+                (legacy_day if snapshot_version == 2 else 0) if floor is None else floor
+            )
+            database.execute(
+                "INSERT INTO history_floor(day) VALUES (?)", (str(state.history_floor),)
+            )
             state.finish_replay()
     except (EOFError, OSError, ValueError, zlib.error, sqlite3.IntegrityError) as exc:
         raise invalid("The snapshot journal is invalid.") from exc
@@ -517,18 +645,29 @@ class Repository:
                 status, response = exc.status, encode(exc.body)
             else:
                 status, response = accepted.status, encode(accepted.body)
-                self._insert_refusals()
-                self.database.execute(
-                    INSERT_EVENT,
-                    (caller.identity, key, path, request, status, response, 2),
+                checkpoint = self.state.checkpoint_for(body["day"])
+                raw_checkpoint = (
+                    encode(checkpoint.record()) if checkpoint is not None else None
                 )
+                row = (
+                    caller.identity,
+                    key,
+                    path,
+                    request,
+                    status,
+                    response,
+                    WIRE_VERSION,
+                    raw_checkpoint,
+                )
+                self._insert_refusals()
+                self.database.execute(INSERT_EVENT, row)
         if accepted is None:
             return self._defer_refusal(
                 caller.identity, key, path, request, status, response
             )
-        self.state.apply(accepted, body["day"])
+        self.state.apply(accepted, body["day"], checkpoint)
         self._complete_refusals(saved=True)
-        self.archive.append(caller.identity, key, path, request, status, response, 2)
+        self.archive.append(*row)
         self.generation += 1
         return status, response
 
@@ -591,7 +730,8 @@ class Repository:
                 ):
                     return self.cached_export[1]
                 packed = self.archive.pack()
-            snapshot = snapshot_bytes(packed)
+                floor = self.state.history_floor
+            snapshot = snapshot_bytes(packed, floor)
             self.cached_export = (generation, snapshot)
             return snapshot
 
@@ -602,13 +742,13 @@ class Repository:
                 self._flush_refusals()
                 if self.last_import == (self.generation, request_digest):
                     return
-            packed, snapshot_version = unpack_snapshot(decode(raw))
+            packed, snapshot_version, floor = unpack_snapshot(decode(raw))
             with tempfile.TemporaryDirectory(dir=self.directory) as directory:
                 staged_path = Path(directory) / "restore.sqlite3"
                 with closing(open_database(staged_path)) as replacement:
                     replacement.execute("PRAGMA synchronous = OFF")
                     replacement.executescript(SCHEMA)
-                    state = load_snapshot(replacement, packed, snapshot_version)
+                    state = load_snapshot(replacement, packed, snapshot_version, floor)
                 with staged_path.open("rb") as staged_file:
                     os.fsync(staged_file.fileno())
                 archive = JournalArchive(prefix=packed)

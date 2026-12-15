@@ -3,7 +3,8 @@
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
-from operator import itemgetter
+from functools import lru_cache
+from operator import attrgetter, itemgetter
 from typing import Callable
 
 from contract import (
@@ -14,8 +15,12 @@ from contract import (
     missing,
     package_id,
     package_record,
+    parse_as_of,
+    parse_query,
     version_order,
 )
+from dependencies import via_by_package
+from history import RiskCheckpoint, summarize_risk, timeline_index
 
 
 NO_ADVISORIES: frozenset[str] = frozenset()
@@ -94,7 +99,16 @@ class Deployment:
     last_scan_day: int | None = None
     episodes: dict[str, Episode] = field(default_factory=dict)
     freezes: list[tuple[int, int]] = field(default_factory=list)
+    scan_days: list[int] = field(default_factory=list)
+    package_history: dict[Package, list[tuple[int, str | None]]] = field(
+        default_factory=dict
+    )
+    settings_history: list[tuple[int, int, list[int]]] = field(default_factory=list)
+    via: dict[Package, list[str]] | None = None
     _open_ids: dict[str | None, tuple[str, ...]] = field(default_factory=dict)
+
+    def __post_init__(self):
+        self.settings_history.append((0, self.criticality, self.windows))
 
     def record(self, packages=None, scan_day=None, changes=None):
         if packages is None:
@@ -114,6 +128,26 @@ class Deployment:
             ],
             "last_scan_day": scan_day,
         }
+
+    def installed_at(self, day):
+        packages: dict[Package, str] = {}
+        for package, timeline in self.package_history.items():
+            index = timeline_index(timeline, day)
+            if index >= 0 and (version := timeline[index][1]) is not None:
+                packages[package] = version
+        return dict(sorted(packages.items()))
+
+    def record_at(self, day):
+        _, criticality, windows = self.settings_history[
+            timeline_index(self.settings_history, day)
+        ]
+        result = self.record(
+            packages=self.installed_at(day),
+            changes={"criticality": criticality, "windows": windows},
+        )
+        index = bisect_right(self.scan_days, day) - 1
+        result["last_scan_day"] = self.scan_days[index] if index >= 0 else None
+        return result
 
     def open_ids(self, ecosystem):
         if ecosystem not in self._open_ids:
@@ -167,19 +201,30 @@ class RiskIndex:
             self.by_deadline.pop(fix_by, None)
 
     def summary(self, day):
-        overdue = 0
-        overdue_weight = 0
-        for fix_by, (count, weight) in self.by_deadline.items():
-            if fix_by < day:
-                overdue += count
-                overdue_weight += weight
-        return {
-            "day": day,
-            "open_exposures": self.open_count,
-            "overdue": overdue,
-            "exploited_open": self.exploited_count,
-            "risk": self.total_weight + 4 * overdue_weight,
-        }
+        deadlines = (
+            (fix_by, count, weight)
+            for fix_by, (count, weight) in self.by_deadline.items()
+        )
+        return summarize_risk(
+            day, self.open_count, self.exploited_count, self.total_weight, deadlines
+        )
+
+    def checkpoint(self, day):
+        deadlines = tuple(
+            (fix_by, count, weight)
+            for fix_by, (count, weight) in sorted(self.by_deadline.items())
+        )
+        return RiskCheckpoint(
+            day, self.open_count, self.exploited_count, self.total_weight, deadlines
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ExposureDay:
+    packages: dict[Package, str]
+    episodes: dict[str, Episode]
+    advisory_ids: tuple[str, ...]
+    via: dict[Package, list[str]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,19 +237,23 @@ class Accepted:
 class State:
     def __init__(self, reset=None, *, replaying=False):
         self.day = 0
+        self.history_floor = 0
         self.active_tokens = {}
         self.caller_tokens = {}
         self.issued_tokens = set()
         self.deployments = {}
         self.advisories = {}
         self.releases: dict[Package, dict[object, Release]] = defaultdict(dict)
+        self.release_requirements: dict[tuple[str, str, object], list[dict]] = {}
         self.package_advisories: dict[Package, dict[str, Advisory]] = defaultdict(dict)
         self.matches: dict[Package, dict[object, frozenset[str]]] = {}
         self.match_sets: dict[Package, dict[frozenset[str], frozenset[str]]] = {}
         self.plans = set()
         self.risk = RiskIndex()
-        self.scan_history: dict[str, dict[Package, list[tuple[int, str | None]]]] | None
-        self.scan_history = {} if replaying else None
+        self.risk_history: list[RiskCheckpoint] = []
+        self.replaying = replaying
+        self.historical_exposures = lru_cache(maxsize=1024)(self._historical_exposures)
+        self.legacy_summary = lru_cache(maxsize=256)(self._legacy_summary)
         teams = defaultdict(list)
         if reset is not None:
             for role in ("feed", "scanner", "ops"):
@@ -272,18 +321,53 @@ class State:
         return self.active_tokens.get(self.caller_tokens.get(identity))
 
     def read(self, caller, operation, resource_id, query):
-        if operation == "deployment":
-            return {"deployment": self.deployments[resource_id].record()}
         if operation == "advisory":
             return {"advisory": self.advisories[resource_id].record}
+        query = parse_query(query)
+        if operation == "exposures":
+            filters = exposure_filters(
+                query, lambda dep_id: self.find_deployment(caller, dep_id)
+            )
+            day = parse_as_of(query, self.history_floor, self.day)
+            return self.exposure_page(caller, *filters, day)
+        day = parse_as_of(query, self.history_floor, self.day)
         if operation == "summary":
-            return self.risk.summary(self.day)
-        filters = exposure_filters(
-            query, lambda dep_id: self.find_deployment(caller, dep_id)
-        )
-        return self.exposure_page(caller, *filters)
+            return self.summary_at(day)
+        deployment = self.deployments[resource_id]
+        return {
+            "deployment": deployment.record()
+            if day == self.day
+            else deployment.record_at(day)
+        }
 
-    def exposure_page(self, caller, deployment_id, limit, after, ecosystem):
+    def summary_at(self, day):
+        if day == self.day:
+            return self.risk.summary(day)
+        index = bisect_right(self.risk_history, day, key=attrgetter("day")) - 1
+        if index < 0:
+            return self.legacy_summary(day)
+        return self.risk_history[index].summary(day)
+
+    def _legacy_summary(self, day):
+        # Direct Stage 1 imports have their scan history but precede risk checkpoints.
+        risk = RiskIndex()
+        for deployment in self.deployments.values():
+            _, criticality, _ = deployment.settings_history[
+                timeline_index(deployment.settings_history, day)
+            ]
+            view = self.historical_exposures(deployment.deployment_id, day, None)
+            for advisory_id, episode in view.episodes.items():
+                advisory = self.advisories[advisory_id]
+                exploited = advisory.record["exploited_day"]
+                risk.adjust(
+                    episode.fix_by,
+                    count=1,
+                    weight=criticality * advisory.scaled_severity(day),
+                    exploited=int(exploited is not None and exploited <= day),
+                )
+        return risk.summary(day)
+
+    def exposure_page(self, caller, deployment_id, limit, after, ecosystem, day):
         deployment_ids: tuple[str, ...]
         if deployment_id is not None:
             deployment_ids = (deployment_id,)
@@ -295,7 +379,16 @@ class State:
         first = bisect_left(deployment_ids, after[0]) if after is not None else 0
         for current_id in deployment_ids[first:]:
             deployment = self.deployments[current_id]
-            advisory_ids = deployment.open_ids(ecosystem)
+            if day == self.day:
+                packages, episodes = deployment.packages, deployment.episodes
+                advisory_ids = deployment.open_ids(ecosystem)
+                if advisory_ids and deployment.via is None:
+                    deployment.via = via_by_package(packages, self.release_requirements)
+                via = deployment.via or {}
+            else:
+                observed = self.historical_exposures(current_id, day, ecosystem)
+                packages, episodes = observed.packages, observed.episodes
+                advisory_ids, via = observed.advisory_ids, observed.via
             start = (
                 bisect_right(advisory_ids, after[1])
                 if after and current_id == after[0]
@@ -306,20 +399,48 @@ class State:
                     return {"exposures": exposures, "has_more": True}
                 advisory_id = advisory_ids[index]
                 advisory = self.advisories[advisory_id]
-                episode = deployment.episodes[advisory_id]
+                episode = episodes[advisory_id]
                 package = advisory.package
+                exploited_day = advisory.record["exploited_day"]
                 exposures.append(
                     {
                         "deployment_id": current_id,
                         "advisory_id": advisory_id,
-                        **package_record(package, deployment.packages[package]),
+                        **package_record(package, packages[package]),
+                        "via": via[package],
                         "opened_day": episode.opened_day,
                         "fix_by": episode.fix_by,
-                        "exploited": advisory.record["exploited_day"] is not None,
-                        "overdue": self.day > episode.fix_by,
+                        "exploited": exploited_day is not None and exploited_day <= day,
+                        "overdue": day > episode.fix_by,
                     }
                 )
         return {"exposures": exposures, "has_more": False}
+
+    def _historical_exposures(self, deployment_id, day, ecosystem):
+        deployment = self.deployments[deployment_id]
+        packages = deployment.installed_at(day)
+        episodes = {}
+        for package, version in packages.items():
+            if ecosystem is not None and package[0] != ecosystem:
+                continue
+            matching = self._matching_advisories(package, version)
+            eligible = frozenset(
+                advisory_id
+                for advisory_id in matching
+                if self.advisories[advisory_id].record["published_day"] <= day
+            )
+            if eligible:
+                timeline = deployment.package_history[package]
+                index = timeline_index(timeline, day)
+                for advisory_id, opened_day in self.episode_starts(
+                    package, matching, eligible, timeline, index
+                ):
+                    advisory = self.advisories[advisory_id]
+                    episodes[advisory_id] = Episode(
+                        opened_day, opened_day + advisory.grace, package[0]
+                    )
+        via = via_by_package(packages, self.release_requirements) if episodes else {}
+        return ExposureDay(packages, episodes, tuple(sorted(episodes)), via)
 
     def _matching_advisories(self, package, version):
         if version is None or package not in self.package_advisories:
@@ -368,11 +489,22 @@ class State:
         if key in self.releases.get(package, {}):
             raise conflict("already_released", "The version has already been released.")
 
+        requirements = body.get("requires", [])
+
         def apply():
             self.releases[package][key] = Release(version, day)
+            self.release_requirements[(*package, key)] = requirements
 
         return Accepted(
-            201, {"release": {**package_record(package, version), "day": day}}, apply
+            201,
+            {
+                "release": {
+                    **package_record(package, version),
+                    "day": day,
+                    "requires": requirements,
+                }
+            },
+            apply,
         )
 
     def find_release(self, package, version):
@@ -406,7 +538,7 @@ class State:
             self.package_advisories[package][advisory_id] = advisory
             self.matches.pop(package, None)
             self.match_sets.pop(package, None)
-            if self.scan_history is not None:
+            if self.replaying:
                 return
             for deployment in self.deployments.values():
                 version = deployment.packages.get(package)
@@ -461,19 +593,15 @@ class State:
             )
 
     def apply_scan(self, deployment, packages, day):
-        history = self.scan_history
-        transitions = (
-            history.setdefault(deployment.deployment_id, {})
-            if history is not None
-            else None
-        )
         for package in deployment.packages.keys() | packages.keys():
             prior_version = deployment.packages.get(package)
             new_version = packages.get(package)
             if prior_version == new_version:
                 continue
-            if transitions is not None:
-                transitions.setdefault(package, []).append((day, new_version))
+            deployment.package_history.setdefault(package, []).append(
+                (day, new_version)
+            )
+            if self.replaying:
                 continue
             prior = self._matching_advisories(package, prior_version)
             current = self._matching_advisories(package, new_version)
@@ -483,8 +611,12 @@ class State:
                 self._close(deployment, advisory_id, self.advisories[advisory_id], day)
             for advisory_id in current - prior:
                 self._open(deployment, advisory_id, self.advisories[advisory_id], day)
+        if packages != deployment.packages:
+            deployment.via = None
         deployment.packages = packages
         deployment.last_scan_day = day
+        if not deployment.scan_days or deployment.scan_days[-1] != day:
+            deployment.scan_days.append(day)
 
     def _change(self, deployment_id, body):
         deployment = self.deployments[deployment_id]
@@ -502,6 +634,9 @@ class State:
                     )
             deployment.criticality = new_criticality
             deployment.windows = response["windows"]
+            deployment.settings_history.append(
+                (body["day"], new_criticality, deployment.windows)
+            )
 
         return Accepted(200, {"deployment": response}, apply)
 
@@ -566,7 +701,11 @@ class State:
             raise conflict("already_planned", "A plan already exists for this day.")
         weekday = day % 7
         deployments = {
-            dep.deployment_id: {"windows": dep.windows, "frozen": dep.frozen(day)}
+            dep.deployment_id: {
+                "windows": dep.windows,
+                "frozen": dep.frozen(day),
+                "packages": dep.packages,
+            }
             for dep in self.deployments.values()
         }
         eligible = [
@@ -587,6 +726,7 @@ class State:
                 for package, versions in self.releases.items()
             },
             exposures=self.planner_exposures(day, eligible),
+            release_requirements=self.release_requirements,
         )
         return Accepted(
             201,
@@ -608,43 +748,54 @@ class State:
             return self._freeze(caller, body)
         return getattr(self, f"_{operation}")(resource_id, body)
 
-    def apply(self, accepted, day):
+    def apply(self, accepted, day, checkpoint=None):
         accepted.apply()
+        self.advance_day(day, checkpoint)
+
+    def checkpoint_for(self, day):
+        return self.risk.checkpoint(self.day) if day > self.day else None
+
+    def advance_day(self, day, checkpoint):
+        if checkpoint is not None:
+            self.risk_history.append(checkpoint)
         self.day = day
 
     def finish_replay(self):
         """Find the beginning of each exposure still open at the end of the journal."""
-        history = self.scan_history
-        if history is None:
+        if not self.replaying:
             return
-        self.scan_history = None
-        for deployment_id, transitions in history.items():
-            deployment = self.deployments[deployment_id]
+        self.replaying = False
+        for deployment in self.deployments.values():
             for package, version in deployment.packages.items():
                 pending = self._matching_advisories(package, version)
                 if pending:
-                    self._restore_open_episodes(
-                        deployment, package, pending, transitions[package]
-                    )
+                    timeline = deployment.package_history[package]
+                    for advisory_id, opened_day in self.episode_starts(
+                        package, pending, pending, timeline, len(timeline) - 1
+                    ):
+                        self._open(
+                            deployment,
+                            advisory_id,
+                            self.advisories[advisory_id],
+                            opened_day,
+                        )
 
-    def _restore_open_episodes(self, deployment, package, pending, timeline):
-        matching = pending
-        since = timeline[-1][0]
-        for index in range(len(timeline) - 2, -1, -1):
+    def episode_starts(self, package, matching, pending, timeline, index):
+        since = timeline[index][0]
+        for index in range(index - 1, -1, -1):
             earlier_day, earlier_version = timeline[index]
             earlier = self._matching_advisories(package, earlier_version)
             if earlier is not matching:
                 opened = pending - earlier
-                self._restore_episodes_since(deployment, opened, since)
+                yield from self._opened_by(opened, since)
                 pending = pending - opened
                 if not pending:
                     return
                 matching = earlier
             since = earlier_day
-        self._restore_episodes_since(deployment, pending, since)
+        yield from self._opened_by(pending, since)
 
-    def _restore_episodes_since(self, deployment, advisory_ids, since):
+    def _opened_by(self, advisory_ids, since):
         for advisory_id in advisory_ids:
             advisory = self.advisories[advisory_id]
-            opened_day = max(since, advisory.record["published_day"])
-            self._open(deployment, advisory_id, advisory, opened_day)
+            yield advisory_id, max(since, advisory.record["published_day"])
