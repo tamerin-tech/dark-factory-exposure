@@ -29,6 +29,8 @@ The simulator entry point imports the supplied checker from the read-only materi
 
 The simulator independently replays the optional §14 policy on the same generated quarter to report its loss. The candidate's loss is measured after its plan is carried out. Timing excludes baseline replay, with the generated volume, slowest request, and projection to 180 days recorded in JSON.
 
+The planner-only comparison uses `compare_policies.py` with an archived exact planner revision, the same `--test-materials` argument and a master seed drawn after the pin. It calls each selector without editing the archive, checks legal outputs and input immutability, and compares each observed baseline loss with the independent §14 reference. HTTP timing is measured in the service gate.
+
 ## Evidence map
 
 | Contract | Verification |
