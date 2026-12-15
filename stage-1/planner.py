@@ -28,10 +28,14 @@ class _ReleaseOrder:
             introduced = interval["introduced"]
             fixed = interval["fixed"]
             start = (
-                0 if introduced is None else bisect_left(self.keys, _version_key(introduced))
+                0
+                if introduced is None
+                else bisect_left(self.keys, _version_key(introduced))
             )
             end = (
-                len(self.keys) if fixed is None else bisect_left(self.keys, _version_key(fixed))
+                len(self.keys)
+                if fixed is None
+                else bisect_left(self.keys, _version_key(fixed))
             )
             if start < end:
                 affected.append((start, end))
