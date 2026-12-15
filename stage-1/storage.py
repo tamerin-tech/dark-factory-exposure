@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import hmac
 import io
+import os
 import sqlite3
 import tempfile
 import threading
@@ -78,6 +79,25 @@ class JournalArchive:
 
 def open_database(path):
     return sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+
+
+def open_live_database(path):
+    database = open_database(path)
+    try:
+        database.execute("PRAGMA journal_mode = WAL")
+        database.execute("PRAGMA synchronous = FULL")
+    except BaseException:
+        database.close()
+        raise
+    return database
+
+
+def sync_directory(path):
+    descriptor = os.open(path, os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 @contextmanager
@@ -328,9 +348,7 @@ class Repository:
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.path = self.directory / "exposure.sqlite3"
-        self.database = open_database(self.path)
-        self.database.execute("PRAGMA journal_mode = WAL")
-        self.database.execute("PRAGMA synchronous = FULL")
+        self.database = open_live_database(self.path)
         self.database.executescript(SCHEMA)
         self.state, self.archive = rebuild(self.database)
         self.select_upgrades = select_upgrades
@@ -422,15 +440,23 @@ class Repository:
                     self.last_import = (self.generation, checksum, request_digest)
                     return
             with tempfile.TemporaryDirectory(dir=self.directory) as directory:
-                with closing(
-                    open_database(Path(directory) / "restore.sqlite3")
-                ) as replacement:
+                staged_path = Path(directory) / "restore.sqlite3"
+                with closing(open_database(staged_path)) as replacement:
                     replacement.execute("PRAGMA synchronous = OFF")
                     replacement.executescript(SCHEMA)
                     state = load_snapshot(replacement, packed)
-                    with self.lock:
-                        replacement.backup(self.database)
-                        self.state = state
-                        self.archive = JournalArchive(prefix=packed)
-                        self.generation += 1
-                        self.last_import = (self.generation, checksum, request_digest)
+                with staged_path.open("rb") as staged_file:
+                    os.fsync(staged_file.fileno())
+                archive = JournalArchive(prefix=packed)
+                with self.lock:
+                    # Closing the only connection checkpoints and removes the old WAL.
+                    self.database.close()
+                    try:
+                        os.replace(staged_path, self.path)
+                    finally:
+                        self.database = open_live_database(self.path)
+                    self.state = state
+                    self.archive = archive
+                    self.generation += 1
+                    sync_directory(self.directory)
+                    self.last_import = (self.generation, checksum, request_digest)
