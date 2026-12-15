@@ -1,0 +1,292 @@
+"""Crash-safe request journal and portable state transfer."""
+
+import base64
+import binascii
+import gzip
+import hashlib
+import hmac
+import io
+import sqlite3
+import tempfile
+import threading
+import zlib
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+from contract import (
+    APIError,
+    array,
+    conflict,
+    decode,
+    encode,
+    fields,
+    find_route,
+    invalid,
+    validate_request,
+    validate_reset,
+    version_order,
+)
+from exposure import Caller, State
+
+
+SNAPSHOT_FORMAT = "exposure-journal-v1"
+MAX_SNAPSHOT_BYTES = 768 * 1024 * 1024
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS seed (id INTEGER PRIMARY KEY CHECK (id = 1), body BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY,
+    caller TEXT NOT NULL,
+    idem TEXT NOT NULL,
+    path TEXT NOT NULL,
+    request BLOB NOT NULL,
+    status INTEGER NOT NULL,
+    response BLOB NOT NULL,
+    UNIQUE (caller, idem)
+);
+"""
+INSERT_EVENT = "INSERT INTO events(caller, idem, path, request, status, response) VALUES (?, ?, ?, ?, ?, ?)"
+SELECT_EVENTS = "SELECT caller, idem, path, request, status, response FROM events ORDER BY seq"
+
+
+def open_database(path):
+    return sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+
+
+@contextmanager
+def transaction(database):
+    database.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        database.execute("COMMIT")
+    except BaseException:
+        if database.in_transaction:
+            database.execute("ROLLBACK")
+        raise
+
+
+def read_seed(database):
+    row = database.execute("SELECT body FROM seed WHERE id = 1").fetchone()
+    return row[0] if row else b"null"
+
+
+def replace_seed(database, seed):
+    database.execute("DELETE FROM events")
+    database.execute("DELETE FROM seed")
+    if seed is not None:
+        database.execute("INSERT INTO seed(id, body) VALUES (1, ?)", (seed,))
+
+
+def saved_upgrades(response):
+    return decode(response)["plan"]["upgrades"]
+
+
+def validate_saved_plan(state, request, response):
+    document = fields(decode(response), ("plan",))
+    plan = fields(document["plan"], ("day", "slots", "upgrades"))
+    if type(plan["day"]) is not int or type(plan["slots"]) is not int:
+        raise invalid("The snapshot contains an invalid plan.")
+    if plan["day"] != request["day"] or plan["slots"] != request["slots"]:
+        raise invalid("The snapshot contains an invalid plan.")
+    seen = set()
+    for upgrade in array(plan["upgrades"], "upgrades", maximum=plan["slots"]):
+        fields(upgrade, ("deployment_id", "package", "version"))
+        dep_id, package, version = upgrade["deployment_id"], upgrade["package"], upgrade["version"]
+        if not all(isinstance(value, str) for value in (dep_id, package, version)):
+            raise invalid("The snapshot contains an invalid upgrade.")
+        deployment = state.deployments.get(dep_id)
+        if (deployment is None or plan["day"] % 7 not in deployment.windows
+                or (dep_id, package) in seen or version not in state.releases.get(package, {})):
+            raise invalid("The snapshot contains an invalid upgrade.")
+        current = deployment.packages.get(package)
+        if current is None or version_order(version) <= version_order(current):
+            raise invalid("The snapshot contains an invalid upgrade.")
+        if not state.closes_exposure(package, current, version):
+            raise invalid("The snapshot contains an upgrade that closes no exposure.")
+        seen.add((dep_id, package))
+    return plan["upgrades"]
+
+
+def rebuild(database):
+    state = State(decode(read_seed(database)))
+    for _, _, path, request, status, response in database.execute(SELECT_EVENTS):
+        if status in (200, 201):
+            route, resource_id = find_route("POST", path)
+            body = decode(request)
+            outcome = state.prepare(route.operation, resource_id, body, lambda **_: saved_upgrades(response))
+            state.apply(outcome, body["day"])
+    return state
+
+
+def check_event(state, caller, idem, path, request, status, response):
+    if (caller not in ("ops", "scanner", "feed") or caller not in state.caller_tokens
+            or not isinstance(idem, str) or not 1 <= len(idem) <= 200 or not isinstance(path, str)
+            or type(status) is not int or status not in (200, 201, 404, 409)):
+        raise invalid("The snapshot contains an invalid journal record.")
+    route, resource_id = find_route("POST", path)
+    try:
+        state.authorize(route, Caller(caller, caller), resource_id)
+    except APIError as exc:
+        raise invalid("The snapshot contains an unauthorized journal record.") from exc
+    body = decode(request)
+    validate_request(route.operation, body)
+    try:
+        accepted = state.prepare(
+            route.operation, resource_id, body, lambda **_: validate_saved_plan(state, body, response)
+        )
+    except APIError as exc:
+        if exc.status != status or encode(exc.body) != response:
+            raise invalid("The snapshot contains a journal response that cannot be reproduced.") from exc
+    else:
+        if accepted.status != status or encode(accepted.body) != response:
+            raise invalid("The snapshot contains a journal response that cannot be reproduced.")
+        state.apply(accepted, body["day"])
+
+
+def snapshot_bytes(database):
+    data = io.BytesIO()
+    with gzip.GzipFile(fileobj=data, mode="wb", compresslevel=1, mtime=0) as stream:
+        stream.write(read_seed(database) + b"\n")
+        buffer = bytearray()
+        for caller, idem, path, request, status, response in database.execute(SELECT_EVENTS):
+            buffer.extend(encode((caller, idem, path, status)))
+            buffer.extend(b"\t" + request + b"\t" + response + b"\n")
+            if len(buffer) >= 256 * 1024:
+                stream.write(buffer)
+                buffer.clear()
+        if buffer:
+            stream.write(buffer)
+    packed = data.getbuffer()
+    checksum = hashlib.sha256(packed).hexdigest().encode("ascii")
+    journal = base64.b64encode(packed)
+    return (b'{"format":"' + SNAPSHOT_FORMAT.encode() + b'","checksum":"' + checksum
+            + b'","journal":"' + journal + b'"}')
+
+
+def unpack_snapshot(document):
+    fields(document, ("format", "checksum", "journal"))
+    if (document["format"] != SNAPSHOT_FORMAT or not isinstance(document["journal"], str)
+            or not isinstance(document["checksum"], str)):
+        raise invalid("The body is not an Exposure snapshot.")
+    try:
+        packed = base64.b64decode(document["journal"], validate=True)
+        checksum = hashlib.sha256(packed).hexdigest()
+        matches = hmac.compare_digest(checksum, document["checksum"])
+    except (ValueError, TypeError, binascii.Error) as exc:
+        raise invalid("The snapshot encoding is invalid.") from exc
+    if not matches:
+        raise invalid("The snapshot checksum is invalid.")
+    return packed, checksum
+
+
+def load_snapshot(database, packed):
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(packed)) as stream, transaction(database):
+            seed = stream.readline(MAX_SNAPSHOT_BYTES + 1)
+            if not seed.endswith(b"\n"):
+                raise invalid("The snapshot is missing its initial state.")
+            initial = decode(seed[:-1])
+            if initial is not None:
+                validate_reset(initial)
+            state = State(initial)
+            replace_seed(database, seed[:-1] if initial is not None else None)
+            total = len(seed)
+            while line := stream.readline(MAX_SNAPSHOT_BYTES - total + 1):
+                total += len(line)
+                if total > MAX_SNAPSHOT_BYTES or not line.endswith(b"\n"):
+                    raise invalid("The snapshot journal exceeds its size limit.")
+                metadata, request, response = line[:-1].split(b"\t", 2)
+                caller, idem, path, status = array(decode(metadata), "journal record", 4, 4)
+                check_event(state, caller, idem, path, request, status, response)
+                database.execute(INSERT_EVENT, (caller, idem, path, request, status, response))
+    except (EOFError, OSError, ValueError, zlib.error, sqlite3.IntegrityError) as exc:
+        raise invalid("The snapshot journal is invalid.") from exc
+    return state
+
+
+class Repository:
+    def __init__(self, directory, select_upgrades):
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.path = self.directory / "exposure.sqlite3"
+        self.database = open_database(self.path)
+        self.database.execute("PRAGMA journal_mode = WAL")
+        self.database.execute("PRAGMA synchronous = FULL")
+        self.database.executescript(SCHEMA)
+        self.state = rebuild(self.database)
+        self.select_upgrades = select_upgrades
+        self.lock = threading.Lock()
+        self.export_lock = threading.Lock()
+        self.import_lock = threading.Lock()
+        self.generation = 0
+        self.cached_export = None
+        self.last_import = None
+
+    def close(self):
+        self.database.close()
+
+    def reset(self, body):
+        validate_reset(body)
+        state = State(body)
+        seed = encode(body)
+        with self.lock:
+            with transaction(self.database):
+                replace_seed(self.database, seed)
+            self.state = state
+            self.generation += 1
+
+    def mutate(self, caller, key, path, operation, resource_id, body):
+        """Run under the request lock. Commit both the operation and its reply before use."""
+        request = encode(body)
+        prior = self.database.execute(
+            "SELECT path, request, status, response FROM events WHERE caller = ? AND idem = ?",
+            (caller.identity, key),
+        ).fetchone()
+        if prior is not None:
+            prior_path, prior_request, status, response = prior
+            if path != prior_path or request != prior_request:
+                raise conflict("idempotency_key_reuse", "The key was already used for a different request.")
+            return status, response
+        accepted = None
+        with transaction(self.database):
+            try:
+                accepted = self.state.prepare(operation, resource_id, body, self.select_upgrades)
+            except APIError as exc:
+                status, response = exc.status, encode(exc.body)
+            else:
+                status, response = accepted.status, encode(accepted.body)
+            self.database.execute(INSERT_EVENT, (caller.identity, key, path, request, status, response))
+        if accepted is not None:
+            self.state.apply(accepted, body["day"])
+        self.generation += 1
+        return status, response
+
+    def export(self):
+        with self.export_lock, closing(open_database(self.path)) as reader:
+            with self.lock:
+                generation = self.generation
+                if self.cached_export is not None and self.cached_export[0] == generation:
+                    return self.cached_export[1]
+                reader.execute("BEGIN")
+                # Establish the WAL snapshot before the application lock is released.
+                reader.execute("SELECT id FROM seed").fetchall()
+            snapshot = snapshot_bytes(reader)
+            self.cached_export = (generation, snapshot)
+            return snapshot
+
+    def import_snapshot(self, document):
+        with self.import_lock:
+            packed, checksum = unpack_snapshot(document)
+            with self.lock:
+                if self.last_import == (self.generation, checksum):
+                    return
+            with tempfile.TemporaryDirectory(dir=self.directory) as directory:
+                with closing(open_database(Path(directory) / "restore.sqlite3")) as replacement:
+                    replacement.execute("PRAGMA synchronous = OFF")
+                    replacement.executescript(SCHEMA)
+                    state = load_snapshot(replacement, packed)
+                    with self.lock:
+                        replacement.backup(self.database)
+                        self.state = state
+                        self.generation += 1
+                        self.last_import = (self.generation, checksum)
