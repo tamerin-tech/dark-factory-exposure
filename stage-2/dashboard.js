@@ -22,16 +22,26 @@ function hideFleet() {
   }
 }
 
-async function read(path, token, signal) {
-  const response = await fetch(path, {
-    headers: {Authorization: `Bearer ${token}`},
-    signal,
-  });
-  if (!response.ok) {
-    const error = new Error("Fleet request failed");
-    error.status = response.status;
-    throw error;
+function requestError(status) {
+  const error = new Error("Fleet request failed");
+  error.status = status;
+  return error;
+}
+
+function authorizationHeaders(token) {
+  // Fetch headers accept byte strings. The service accepts UTF-8 bearer values.
+  const bytes = new TextEncoder().encode(token);
+  const wire = Array.from(bytes, (byte) => String.fromCharCode(byte)).join("");
+  try {
+    return new Headers({Authorization: `Bearer ${wire}`});
+  } catch {
+    throw requestError(401);
   }
+}
+
+async function read(path, headers, signal) {
+  const response = await fetch(path, {headers, signal});
+  if (!response.ok) throw requestError(response.status);
   // Keep integer day and risk values exact when displaying the API response.
   const text = await response.text();
   return JSON.parse(text.replace(/("(?:day|open_exposures|overdue|exploited_open|risk|fix_by)":\s*)(\d+)(?=\s*[,}])/g, '$1"$2"'));
@@ -80,8 +90,9 @@ async function updateFleet(clear) {
   if (ecosystem.value) query.set("ecosystem", ecosystem.value);
 
   try {
-    const summary = await read("/summary", token, request.signal);
-    const {exposures} = await read(`/exposures?${query}`, token, request.signal);
+    const headers = authorizationHeaders(token);
+    const summary = await read("/summary", headers, request.signal);
+    const {exposures} = await read(`/exposures?${query}`, headers, request.signal);
     if (request.signal.aborted) return;
     for (const field of summaryFields) {
       testElement(`summary-${field.replaceAll("_", "-")}`).textContent = summary[field];
