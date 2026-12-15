@@ -18,6 +18,7 @@ from pathlib import Path
 
 from contract import (
     APIError,
+    Package,
     array,
     conflict,
     decode,
@@ -194,23 +195,34 @@ def saved_upgrades(response):
     return decode(response)["plan"]["upgrades"]
 
 
-def decode_scan_packages(raw, legacy):
-    records = decode(raw)
-    validate_scan_packages(records, legacy=legacy)
-    if encode(records) != raw:
-        raise invalid("The snapshot contains a noncanonical scan.")
-    packages = dict(
-        sorted((package_id(record), record["version"]) for record in records)
-    )
-    projected = [
-        (
-            {"package": package[1], "version": version}
-            if legacy
-            else package_record(package, version)
+@dataclass(slots=True)
+class ReplayScan:
+    packages: dict[Package, str]
+    encoded_packages: bytes
+    known_releases: bool = False
+
+
+def scan_decoder(state):
+    @lru_cache(maxsize=1024)
+    def packages_for(raw, legacy):
+        records = decode(raw)
+        validate_scan_packages(records, legacy=legacy)
+        if encode(records) != raw:
+            raise invalid("The snapshot contains a noncanonical scan.")
+        packages = state.intern_inventory(
+            dict(sorted((package_id(record), record["version"]) for record in records))
         )
-        for package, version in packages.items()
-    ]
-    return packages, encode(projected)
+        projected = [
+            (
+                {"package": package[1], "version": version}
+                if legacy
+                else package_record(package, version)
+            )
+            for package, version in packages.items()
+        ]
+        return ReplayScan(packages, encode(projected))
+
+    return packages_for
 
 
 def read_scan(request, packages_for, legacy):
@@ -246,13 +258,14 @@ def check_scan_event(
     wire_version,
     raw_checkpoint,
 ):
-    day, (packages, encoded_packages) = read_scan(
-        request, packages_for, wire_version == 1
-    )
+    day, scan = read_scan(request, packages_for, wire_version == 1)
     deployment = state.deployments[resource_id]
     try:
         state.check_day(day, scan=wire_version >= 4)
-        state.check_scan_releases(packages)
+        if not scan.known_releases:
+            # A successful lookup stays valid as replay adds releases.
+            state.check_scan_releases(scan.packages)
+            scan.known_releases = True
     except APIError as exc:
         expected_status, expected_response = exc.status, encode(exc.body)
     else:
@@ -262,7 +275,7 @@ def check_scan_event(
         else:
             empty = encode({"deployment": deployment.record(packages={}, scan_day=day)})
             expected_response = empty.replace(
-                b'"packages":[]', b'"packages":' + encoded_packages, 1
+                b'"packages":[]', b'"packages":' + scan.encoded_packages, 1
             )
     if status != expected_status or response != expected_response:
         raise invalid(
@@ -270,7 +283,7 @@ def check_scan_event(
         )
     if status == 200:
         checkpoint = event_checkpoint(state, day, wire_version, raw_checkpoint)
-        state.replay_scan(deployment, packages, day, checkpoint)
+        state.replay_scan(deployment, scan.packages, day, checkpoint)
 
 
 def validate_saved_plan(state, request, response, wire_version):
@@ -354,16 +367,16 @@ def rebuild(database):
     floor = database.execute("SELECT day FROM stage3_floor").fetchone()
     state.stage3_floor = int(floor[0]) if floor is not None else 0
     archive = JournalArchive(seed)
-    packages_for = lru_cache(maxsize=1024)(decode_scan_packages)
+    packages_for = scan_decoder(state)
     for row in database.execute(SELECT_EVENTS):
         caller, _, path, request, status, response, wire_version, raw_checkpoint = row
         if status in (200, 201):
             route, resource_id = find_route("POST", path)
             if route.operation == "scan":
-                day, (packages, _) = read_scan(request, packages_for, wire_version == 1)
+                day, scan = read_scan(request, packages_for, wire_version == 1)
                 checkpoint = event_checkpoint(state, day, wire_version, raw_checkpoint)
                 state.replay_scan(
-                    state.deployments[resource_id], packages, day, checkpoint
+                    state.deployments[resource_id], scan.packages, day, checkpoint
                 )
             else:
                 body = decode(request)
@@ -541,7 +554,6 @@ def unpack_snapshot(document):
 
 
 def load_snapshot(database, packed, snapshot_version, floor, stage3_floor):
-    packages_for = lru_cache(maxsize=1024)(decode_scan_packages)
     try:
         with gzip.GzipFile(fileobj=io.BytesIO(packed)) as stream, transaction(database):
             seed = stream.readline(MAX_SNAPSHOT_BYTES + 1)
@@ -551,6 +563,7 @@ def load_snapshot(database, packed, snapshot_version, floor, stage3_floor):
             if initial is not None:
                 validate_reset(initial)
             state = State(initial, replaying=True)
+            packages_for = scan_decoder(state)
             state.stage3_floor = stage3_floor or 0
             replace_seed(database, seed[:-1] if initial is not None else None)
             total = len(seed)

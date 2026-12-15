@@ -292,6 +292,7 @@ class State:
         self.flag_corrections: list[tuple[int, int, str]] = []
         self.scan_inventories: dict[tuple, dict[Package, str]] = {}
         self.scan_trajectories: dict[tuple[int, int, int], int] = {}
+        self.inventory_changes: dict[tuple[int, int], set[Package]] = {}
         self.active_tokens = {}
         self.caller_tokens = {}
         self.issued_tokens = set()
@@ -950,7 +951,7 @@ class State:
         return Accepted(
             200,
             {"deployment": response},
-            lambda: self.apply_scan(deployment, packages, day),
+            lambda: self.apply_scan(deployment, self.intern_inventory(packages), day),
         )
 
     def check_scan_releases(self, packages):
@@ -971,13 +972,29 @@ class State:
         key = (previous, day, id(packages))
         return self.scan_trajectories.setdefault(key, len(self.scan_trajectories) + 1)
 
+    def intern_inventory(self, packages):
+        return self.scan_inventories.setdefault(tuple(packages.items()), packages)
+
+    def changed_packages(self, previous, current):
+        if not previous or not current or previous is current:
+            return scan_changes(previous, current)
+        key = (id(previous), id(current))
+        changed = self.inventory_changes.get(key)
+        if changed is None:
+            changed = scan_changes(previous, current)
+            if len(self.inventory_changes) >= 1024:
+                self.inventory_changes.clear()
+            self.inventory_changes[key] = changed
+        return changed
+
     def apply_scan(self, deployment, packages, day):
         prior_packages = deployment.packages
-        packages = self.scan_inventories.setdefault(tuple(packages.items()), packages)
         if deployment.last_scan_day is not None and day < deployment.last_scan_day:
             index = timeline_index(deployment.scans, day) + 1
             prior_scan = deployment.scans[index - 1] if index else None
-            changed = scan_changes(prior_scan.packages if prior_scan else {}, packages)
+            changed = self.changed_packages(
+                prior_scan.packages if prior_scan else {}, packages
+            )
             trajectory = self.scan_trajectory(
                 prior_scan.trajectory if prior_scan else 0, day, packages
             )
@@ -1001,7 +1018,7 @@ class State:
                         moment.packages.get(package),
                     )
         else:
-            changed = scan_changes(prior_packages, packages)
+            changed = self.changed_packages(prior_packages, packages)
             trajectory = self.scan_trajectory(
                 deployment.scans[-1].trajectory if deployment.scans else 0,
                 day,
