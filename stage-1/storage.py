@@ -1,0 +1,462 @@
+"""Crash-safe request journal and portable state transfer."""
+
+import base64
+import binascii
+import gzip
+import hashlib
+import hmac
+import io
+import os
+import sqlite3
+import tempfile
+import threading
+import zlib
+from contextlib import closing, contextmanager
+from functools import lru_cache
+from pathlib import Path
+
+from contract import (
+    APIError,
+    array,
+    conflict,
+    decode,
+    encode,
+    fields,
+    find_route,
+    invalid,
+    validate_request,
+    validate_reset,
+    validate_scan_packages,
+    version_order,
+)
+from exposure import Caller, State
+
+
+SNAPSHOT_FORMAT = "exposure-journal-v1"
+MAX_SNAPSHOT_BYTES = 768 * 1024 * 1024
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS seed (id INTEGER PRIMARY KEY CHECK (id = 1), body BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY,
+    caller TEXT NOT NULL,
+    idem TEXT NOT NULL,
+    path TEXT NOT NULL,
+    request BLOB NOT NULL,
+    status INTEGER NOT NULL,
+    response BLOB NOT NULL,
+    UNIQUE (caller, idem)
+);
+"""
+INSERT_EVENT = "INSERT INTO events(caller, idem, path, request, status, response) VALUES (?, ?, ?, ?, ?, ?)"
+SELECT_EVENTS = (
+    "SELECT caller, idem, path, request, status, response FROM events ORDER BY seq"
+)
+
+
+class JournalArchive:
+    """Keep the portable journal compressed as requests commit."""
+
+    def __init__(self, seed=None, prefix=b""):
+        self.prefix = prefix
+        self.compressed = bytearray()
+        self.encoder = zlib.compressobj(level=1, wbits=31)
+        if seed is not None:
+            self.compressed.extend(self.encoder.compress(seed + b"\n"))
+
+    def append(self, caller, key, path, request, status, response):
+        metadata = encode((caller, key, path, status))
+        self.compressed.extend(
+            self.encoder.compress(b"\t".join((metadata, request, response)) + b"\n")
+        )
+
+    def pack(self):
+        if not self.compressed:
+            return self.prefix
+        # A copied compressor can finish the snapshot while the live stream stays open.
+        return b"".join((self.prefix, self.compressed, self.encoder.copy().flush()))
+
+
+def open_database(path):
+    return sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+
+
+def open_live_database(path):
+    database = open_database(path)
+    try:
+        database.execute("PRAGMA journal_mode = WAL")
+        database.execute("PRAGMA synchronous = FULL")
+    except BaseException:
+        database.close()
+        raise
+    return database
+
+
+def sync_directory(path):
+    descriptor = os.open(path, os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def transaction(database):
+    database.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        database.execute("COMMIT")
+    except BaseException:
+        if database.in_transaction:
+            database.execute("ROLLBACK")
+        raise
+
+
+def read_seed(database):
+    row = database.execute("SELECT body FROM seed WHERE id = 1").fetchone()
+    return row[0] if row else b"null"
+
+
+def replace_seed(database, seed):
+    database.execute("DELETE FROM events")
+    database.execute("DELETE FROM seed")
+    if seed is not None:
+        database.execute("INSERT INTO seed(id, body) VALUES (1, ?)", (seed,))
+
+
+def saved_upgrades(response):
+    return decode(response)["plan"]["upgrades"]
+
+
+def decode_scan_packages(raw):
+    records = decode(raw)
+    validate_scan_packages(records)
+    if encode(records) != raw:
+        raise invalid("The snapshot contains a noncanonical scan.")
+    ordered = sorted(records, key=lambda record: record["package"])
+    packages = {record["package"]: record["version"] for record in ordered}
+    return packages, encode(ordered)
+
+
+def read_scan(request, packages_for):
+    # The journal stores canonical JSON. Reusing decoded package lists keeps full-history replay bounded.
+    prefix, separator, packages = request.partition(b',"packages":')
+    day = prefix.removeprefix(b'{"day":')
+    if (
+        not separator
+        or not prefix.startswith(b'{"day":')
+        or not packages.endswith(b"}")
+        or not day.isdigit()
+        or (len(day) > 1 and day.startswith(b"0"))
+    ):
+        raise invalid("The snapshot contains an invalid scan.")
+    return int(day), packages_for(packages[:-1])
+
+
+def check_scan_event(state, resource_id, request, status, response, packages_for):
+    day, (packages, encoded_packages) = read_scan(request, packages_for)
+    deployment = state.deployments[resource_id]
+    try:
+        state.check_day(day)
+        state.check_scan_releases(packages)
+    except APIError as exc:
+        expected_status, expected_response = exc.status, encode(exc.body)
+    else:
+        empty = encode({"deployment": deployment.record(packages={}, scan_day=day)})
+        expected_status = 200
+        expected_response = empty.replace(
+            b'"packages":[]', b'"packages":' + encoded_packages, 1
+        )
+    if status != expected_status or response != expected_response:
+        raise invalid(
+            "The snapshot contains a scan response that cannot be reproduced."
+        )
+    if status == 200:
+        state.apply_scan(deployment, packages, day)
+        state.day = day
+
+
+def validate_saved_plan(state, request, response):
+    document = fields(decode(response), ("plan",))
+    plan = fields(document["plan"], ("day", "slots", "upgrades"))
+    if type(plan["day"]) is not int or type(plan["slots"]) is not int:
+        raise invalid("The snapshot contains an invalid plan.")
+    if plan["day"] != request["day"] or plan["slots"] != request["slots"]:
+        raise invalid("The snapshot contains an invalid plan.")
+    seen = set()
+    for upgrade in array(plan["upgrades"], "upgrades", maximum=plan["slots"]):
+        fields(upgrade, ("deployment_id", "package", "version"))
+        dep_id, package, version = (
+            upgrade["deployment_id"],
+            upgrade["package"],
+            upgrade["version"],
+        )
+        if not all(isinstance(value, str) for value in (dep_id, package, version)):
+            raise invalid("The snapshot contains an invalid upgrade.")
+        deployment = state.deployments.get(dep_id)
+        if (
+            deployment is None
+            or plan["day"] % 7 not in deployment.windows
+            or (dep_id, package) in seen
+            or version not in state.releases.get(package, {})
+        ):
+            raise invalid("The snapshot contains an invalid upgrade.")
+        current = deployment.packages.get(package)
+        if current is None or version_order(version) <= version_order(current):
+            raise invalid("The snapshot contains an invalid upgrade.")
+        if not state.closes_exposure(package, current, version):
+            raise invalid("The snapshot contains an upgrade that closes no exposure.")
+        seen.add((dep_id, package))
+    return plan["upgrades"]
+
+
+def rebuild(database):
+    seed = read_seed(database)
+    state = State(decode(seed), replaying=True)
+    archive = JournalArchive(seed)
+    packages_for = lru_cache(maxsize=1024)(decode_scan_packages)
+    for caller, key, path, request, status, response in database.execute(SELECT_EVENTS):
+        if status in (200, 201):
+            route, resource_id = find_route("POST", path)
+            if route.operation == "scan":
+                day, (packages, _) = read_scan(request, packages_for)
+                state.apply_scan(state.deployments[resource_id], packages, day)
+                state.day = day
+            else:
+                body = decode(request)
+                outcome = state.prepare(
+                    route.operation,
+                    resource_id,
+                    body,
+                    lambda **_: saved_upgrades(response),
+                )
+                state.apply(outcome, body["day"])
+        archive.append(caller, key, path, request, status, response)
+    state.finish_replay()
+    return state, archive
+
+
+def check_event(state, caller, idem, path, request, status, response, packages_for):
+    if (
+        caller not in ("ops", "scanner", "feed")
+        or caller not in state.caller_tokens
+        or not isinstance(idem, str)
+        or not 1 <= len(idem) <= 200
+        or not isinstance(path, str)
+        or type(status) is not int
+        or status not in (200, 201, 404, 409)
+    ):
+        raise invalid("The snapshot contains an invalid journal record.")
+    route, resource_id = find_route("POST", path)
+    try:
+        state.authorize(route, Caller(caller, caller), resource_id)
+    except APIError as exc:
+        raise invalid("The snapshot contains an unauthorized journal record.") from exc
+    if route.operation == "scan":
+        check_scan_event(state, resource_id, request, status, response, packages_for)
+        return
+    body = decode(request)
+    validate_request(route.operation, body)
+    try:
+        accepted = state.prepare(
+            route.operation,
+            resource_id,
+            body,
+            lambda **_: validate_saved_plan(state, body, response),
+        )
+    except APIError as exc:
+        if exc.status != status or encode(exc.body) != response:
+            raise invalid(
+                "The snapshot contains a journal response that cannot be reproduced."
+            ) from exc
+    else:
+        if accepted.status != status or encode(accepted.body) != response:
+            raise invalid(
+                "The snapshot contains a journal response that cannot be reproduced."
+            )
+        state.apply(accepted, body["day"])
+
+
+def snapshot_bytes(packed):
+    checksum = hashlib.sha256(packed).hexdigest().encode("ascii")
+    journal = base64.b64encode(packed)
+    return (
+        b'{"format":"'
+        + SNAPSHOT_FORMAT.encode()
+        + b'","checksum":"'
+        + checksum
+        + b'","journal":"'
+        + journal
+        + b'"}'
+    )
+
+
+def unpack_snapshot(document):
+    fields(document, ("format", "checksum", "journal"))
+    if (
+        document["format"] != SNAPSHOT_FORMAT
+        or not isinstance(document["journal"], str)
+        or not isinstance(document["checksum"], str)
+    ):
+        raise invalid("The body is not an Exposure snapshot.")
+    try:
+        packed = base64.b64decode(document["journal"], validate=True)
+        checksum = hashlib.sha256(packed).hexdigest()
+        matches = hmac.compare_digest(checksum, document["checksum"])
+    except (ValueError, TypeError, binascii.Error) as exc:
+        raise invalid("The snapshot encoding is invalid.") from exc
+    if not matches:
+        raise invalid("The snapshot checksum is invalid.")
+    return packed, checksum
+
+
+def load_snapshot(database, packed):
+    packages_for = lru_cache(maxsize=1024)(decode_scan_packages)
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(packed)) as stream, transaction(database):
+            seed = stream.readline(MAX_SNAPSHOT_BYTES + 1)
+            if not seed.endswith(b"\n"):
+                raise invalid("The snapshot is missing its initial state.")
+            initial = decode(seed[:-1])
+            if initial is not None:
+                validate_reset(initial)
+            state = State(initial, replaying=True)
+            replace_seed(database, seed[:-1] if initial is not None else None)
+            total = len(seed)
+            while line := stream.readline(MAX_SNAPSHOT_BYTES - total + 1):
+                total += len(line)
+                if total > MAX_SNAPSHOT_BYTES or not line.endswith(b"\n"):
+                    raise invalid("The snapshot journal exceeds its size limit.")
+                metadata, request, response = line[:-1].split(b"\t", 2)
+                caller, idem, path, status = array(
+                    decode(metadata), "journal record", 4, 4
+                )
+                check_event(
+                    state, caller, idem, path, request, status, response, packages_for
+                )
+                database.execute(
+                    INSERT_EVENT, (caller, idem, path, request, status, response)
+                )
+            state.finish_replay()
+    except (EOFError, OSError, ValueError, zlib.error, sqlite3.IntegrityError) as exc:
+        raise invalid("The snapshot journal is invalid.") from exc
+    return state
+
+
+class Repository:
+    def __init__(self, directory, select_upgrades):
+        self.directory = Path(directory)
+        self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.path = self.directory / "exposure.sqlite3"
+        self.database = open_live_database(self.path)
+        self.database.executescript(SCHEMA)
+        self.state, self.archive = rebuild(self.database)
+        self.select_upgrades = select_upgrades
+        self.lock = threading.Lock()
+        self.export_lock = threading.Lock()
+        self.import_lock = threading.Lock()
+        self.generation = 0
+        self.cached_export = None
+        self.last_import = None
+
+    def close(self):
+        self.database.close()
+
+    def reset(self, body):
+        validate_reset(body)
+        state = State(body)
+        seed = encode(body)
+        with self.lock:
+            with transaction(self.database):
+                replace_seed(self.database, seed)
+            self.state = state
+            self.archive = JournalArchive(seed)
+            self.generation += 1
+
+    def mutate(self, caller, key, path, operation, resource_id, body):
+        """Run under the request lock. Commit both the operation and its reply before use."""
+        request = encode(body)
+        prior = self.database.execute(
+            "SELECT path, request, status, response FROM events WHERE caller = ? AND idem = ?",
+            (caller.identity, key),
+        ).fetchone()
+        if prior is not None:
+            prior_path, prior_request, status, response = prior
+            if path != prior_path or request != prior_request:
+                raise conflict(
+                    "idempotency_key_reuse",
+                    "The key was already used for a different request.",
+                )
+            return status, response
+        accepted = None
+        with transaction(self.database):
+            try:
+                accepted = self.state.prepare(
+                    operation, resource_id, body, self.select_upgrades
+                )
+            except APIError as exc:
+                status, response = exc.status, encode(exc.body)
+            else:
+                status, response = accepted.status, encode(accepted.body)
+            self.database.execute(
+                INSERT_EVENT, (caller.identity, key, path, request, status, response)
+            )
+        if accepted is not None:
+            self.state.apply(accepted, body["day"])
+        self.archive.append(caller.identity, key, path, request, status, response)
+        self.generation += 1
+        return status, response
+
+    def export(self):
+        with self.export_lock:
+            with self.lock:
+                generation = self.generation
+                if (
+                    self.cached_export is not None
+                    and self.cached_export[0] == generation
+                ):
+                    return self.cached_export[1]
+                packed = self.archive.pack()
+            snapshot = snapshot_bytes(packed)
+            self.cached_export = (generation, snapshot)
+            return snapshot
+
+    def import_snapshot(self, raw):
+        request_digest = hashlib.sha256(raw).digest()
+        with self.import_lock:
+            with self.lock:
+                if (
+                    self.last_import is not None
+                    and self.last_import[0] == self.generation
+                    and self.last_import[2] == request_digest
+                ):
+                    return
+            packed, checksum = unpack_snapshot(decode(raw))
+            with self.lock:
+                if self.last_import is not None and self.last_import[:2] == (
+                    self.generation,
+                    checksum,
+                ):
+                    self.last_import = (self.generation, checksum, request_digest)
+                    return
+            with tempfile.TemporaryDirectory(dir=self.directory) as directory:
+                staged_path = Path(directory) / "restore.sqlite3"
+                with closing(open_database(staged_path)) as replacement:
+                    replacement.execute("PRAGMA synchronous = OFF")
+                    replacement.executescript(SCHEMA)
+                    state = load_snapshot(replacement, packed)
+                with staged_path.open("rb") as staged_file:
+                    os.fsync(staged_file.fileno())
+                archive = JournalArchive(prefix=packed)
+                with self.lock:
+                    # Closing the only connection checkpoints and removes the old WAL.
+                    self.database.close()
+                    try:
+                        os.replace(staged_path, self.path)
+                    finally:
+                        self.database = open_live_database(self.path)
+                    self.state = state
+                    self.archive = archive
+                    self.generation += 1
+                    sync_directory(self.directory)
+                    self.last_import = (self.generation, checksum, request_digest)
