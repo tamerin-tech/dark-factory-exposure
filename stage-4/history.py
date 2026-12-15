@@ -12,9 +12,12 @@ class Scan(NamedTuple):
     day: int
     sequence: int
     packages: dict[Package, str]
+    trajectory: int
 
 
 def scan_changes(previous, current):
+    if previous is current:
+        return set()
     return {
         package
         for package in previous.keys() | current.keys()
