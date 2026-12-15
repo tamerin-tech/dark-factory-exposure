@@ -8,7 +8,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from contract import APIError, decode, encode, find_route, invalid, validate_request
-from storage import Repository
+from storage import DeferredResponse, Repository
 
 
 MAX_BODY_BYTES = 128 * 1024 * 1024
@@ -155,9 +155,10 @@ class Handler(BaseHTTPRequestHandler):
             state = repository.state
             caller = state.authenticate(authorization)
             state.authorize(route, caller, resource_id)
-            return repository.mutate(
+            result = repository.mutate(
                 caller, keys[0], path, route.operation, resource_id, body
             )
+        return result.resolve() if isinstance(result, DeferredResponse) else result
 
     def respond(self):
         self.body_read = False

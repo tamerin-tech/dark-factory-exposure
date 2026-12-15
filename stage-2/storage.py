@@ -12,6 +12,7 @@ import tempfile
 import threading
 import zlib
 from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 
@@ -39,6 +40,7 @@ from exposure import State
 SNAPSHOT_FORMAT = "exposure-journal-v2"
 SNAPSHOT_VERSIONS = {"exposure-journal-v1": 1, SNAPSHOT_FORMAT: 2}
 MAX_SNAPSHOT_BYTES = 768 * 1024 * 1024
+REFUSAL_BATCH_DELAY = 0.004
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS seed (id INTEGER PRIMARY KEY CHECK (id = 1), body BLOB NOT NULL);
@@ -82,6 +84,34 @@ class JournalArchive:
         return b"".join((self.prefix, self.compressed, self.encoder.copy().flush()))
 
 
+@dataclass(slots=True)
+class PendingRefusal:
+    caller: str
+    key: str
+    path: str
+    request: bytes
+    status: int
+    body: bytes
+    completed: threading.Event = field(default_factory=threading.Event)
+    saved: bool = False
+
+    def record(self):
+        return self.caller, self.key, self.path, self.request, self.status, self.body, 2
+
+
+@dataclass(frozen=True, slots=True)
+class DeferredResponse:
+    predecessor: PendingRefusal
+    status: int
+    body: bytes
+
+    def resolve(self):
+        self.predecessor.completed.wait()
+        if not self.predecessor.saved:
+            raise RuntimeError("Could not save the refused request.")
+        return self.status, self.body
+
+
 def open_database(path):
     return sqlite3.connect(path, isolation_level=None, check_same_thread=False)
 
@@ -103,6 +133,12 @@ def sync_directory(path):
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def key_reuse():
+    return conflict(
+        "idempotency_key_reuse", "The key was already used for a different request."
+    )
 
 
 @contextmanager
@@ -434,15 +470,19 @@ class Repository:
         self.generation = 0
         self.cached_export = None
         self.last_import = None
+        self.pending_refusals: dict[tuple[str, str], PendingRefusal] = {}
 
     def close(self):
-        self.database.close()
+        with self.lock:
+            self._flush_refusals()
+            self.database.close()
 
     def reset(self, body):
         validate_reset(body)
         state = State(body)
         seed = encode(body)
         with self.lock:
+            self._flush_refusals()
             with transaction(self.database):
                 replace_seed(self.database, seed)
             self.state = state
@@ -452,6 +492,12 @@ class Repository:
     def mutate(self, caller, key, path, operation, resource_id, body):
         """Run under the request lock. Commit both the operation and its reply before use."""
         request = encode(body)
+        pending = self.pending_refusals.get((caller.identity, key))
+        if pending is not None:
+            if pending.path != path or pending.request != request:
+                error = key_reuse()
+                return DeferredResponse(pending, error.status, encode(error.body))
+            return DeferredResponse(pending, pending.status, pending.body)
         prior = self.database.execute(
             "SELECT path, request, status, response FROM events WHERE caller = ? AND idem = ?",
             (caller.identity, key),
@@ -459,10 +505,7 @@ class Repository:
         if prior is not None:
             prior_path, prior_request, status, response = prior
             if path != prior_path or request != prior_request:
-                raise conflict(
-                    "idempotency_key_reuse",
-                    "The key was already used for a different request.",
-                )
+                raise key_reuse()
             return status, response
         accepted = None
         with transaction(self.database):
@@ -474,18 +517,73 @@ class Repository:
                 status, response = exc.status, encode(exc.body)
             else:
                 status, response = accepted.status, encode(accepted.body)
-            self.database.execute(
-                INSERT_EVENT, (caller.identity, key, path, request, status, response, 2)
+                self._insert_refusals()
+                self.database.execute(
+                    INSERT_EVENT,
+                    (caller.identity, key, path, request, status, response, 2),
+                )
+        if accepted is None:
+            return self._defer_refusal(
+                caller.identity, key, path, request, status, response
             )
-        if accepted is not None:
-            self.state.apply(accepted, body["day"])
+        self.state.apply(accepted, body["day"])
+        self._complete_refusals(saved=True)
         self.archive.append(caller.identity, key, path, request, status, response, 2)
         self.generation += 1
         return status, response
 
+    def _defer_refusal(self, caller, key, path, request, status, response):
+        first = not self.pending_refusals
+        entry = PendingRefusal(caller, key, path, request, status, response)
+        self.pending_refusals[caller, key] = entry
+        if first:
+            timer = threading.Timer(REFUSAL_BATCH_DELAY, self._flush_refusals_in_thread)
+            timer.daemon = True
+            try:
+                timer.start()
+            except RuntimeError:
+                self._flush_refusals()
+        return DeferredResponse(entry, status, response)
+
+    def _insert_refusals(self):
+        if self.pending_refusals:
+            self.database.executemany(
+                INSERT_EVENT,
+                (entry.record() for entry in self.pending_refusals.values()),
+            )
+
+    def _complete_refusals(self, *, saved):
+        for entry in self.pending_refusals.values():
+            if saved:
+                self.archive.append(*entry.record())
+                self.generation += 1
+            entry.saved = saved
+            entry.completed.set()
+        self.pending_refusals.clear()
+
+    def _flush_refusals(self):
+        if not self.pending_refusals:
+            return
+        try:
+            with transaction(self.database):
+                self._insert_refusals()
+        except sqlite3.Error:
+            self._complete_refusals(saved=False)
+            raise
+        self._complete_refusals(saved=True)
+
+    def _flush_refusals_in_thread(self):
+        with self.lock:
+            try:
+                self._flush_refusals()
+            except sqlite3.Error:
+                # Waiting requests receive the failure without logging request data.
+                pass
+
     def export(self):
         with self.export_lock:
             with self.lock:
+                self._flush_refusals()
                 generation = self.generation
                 if (
                     self.cached_export is not None
@@ -501,6 +599,7 @@ class Repository:
         request_digest = hashlib.sha256(raw).digest()
         with self.import_lock:
             with self.lock:
+                self._flush_refusals()
                 if self.last_import == (self.generation, request_digest):
                     return
             packed, snapshot_version = unpack_snapshot(decode(raw))
@@ -514,6 +613,7 @@ class Repository:
                     os.fsync(staged_file.fileno())
                 archive = JournalArchive(prefix=packed)
                 with self.lock:
+                    self._flush_refusals()
                     # Closing the only connection checkpoints and removes the old WAL.
                     self.database.close()
                     try:
