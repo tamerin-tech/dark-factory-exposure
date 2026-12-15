@@ -51,6 +51,29 @@ SELECT_EVENTS = (
 )
 
 
+class JournalArchive:
+    """Keep the portable journal compressed as requests commit."""
+
+    def __init__(self, seed=None, prefix=b""):
+        self.prefix = prefix
+        self.compressed = bytearray()
+        self.encoder = zlib.compressobj(level=1, wbits=31)
+        if seed is not None:
+            self.compressed.extend(self.encoder.compress(seed + b"\n"))
+
+    def append(self, caller, key, path, request, status, response):
+        metadata = encode((caller, key, path, status))
+        self.compressed.extend(
+            self.encoder.compress(b"\t".join((metadata, request, response)) + b"\n")
+        )
+
+    def pack(self):
+        if not self.compressed:
+            return self.prefix
+        # A copied compressor can finish the snapshot while the live stream stays open.
+        return b"".join((self.prefix, self.compressed, self.encoder.copy().flush()))
+
+
 def open_database(path):
     return sqlite3.connect(path, isolation_level=None, check_same_thread=False)
 
@@ -118,8 +141,10 @@ def validate_saved_plan(state, request, response):
 
 
 def rebuild(database):
-    state = State(decode(read_seed(database)))
-    for _, _, path, request, status, response in database.execute(SELECT_EVENTS):
+    seed = read_seed(database)
+    state = State(decode(seed), replaying=True)
+    archive = JournalArchive(seed)
+    for caller, key, path, request, status, response in database.execute(SELECT_EVENTS):
         if status in (200, 201):
             route, resource_id = find_route("POST", path)
             body = decode(request)
@@ -127,7 +152,9 @@ def rebuild(database):
                 route.operation, resource_id, body, lambda **_: saved_upgrades(response)
             )
             state.apply(outcome, body["day"])
-    return state
+        archive.append(caller, key, path, request, status, response)
+    state.finish_replay()
+    return state, archive
 
 
 def check_event(state, caller, idem, path, request, status, response):
@@ -168,22 +195,7 @@ def check_event(state, caller, idem, path, request, status, response):
         state.apply(accepted, body["day"])
 
 
-def snapshot_bytes(database):
-    data = io.BytesIO()
-    with gzip.GzipFile(fileobj=data, mode="wb", compresslevel=1, mtime=0) as stream:
-        stream.write(read_seed(database) + b"\n")
-        buffer = bytearray()
-        for caller, idem, path, request, status, response in database.execute(
-            SELECT_EVENTS
-        ):
-            buffer.extend(encode((caller, idem, path, status)))
-            buffer.extend(b"\t" + request + b"\t" + response + b"\n")
-            if len(buffer) >= 256 * 1024:
-                stream.write(buffer)
-                buffer.clear()
-        if buffer:
-            stream.write(buffer)
-    packed = data.getbuffer()
+def snapshot_bytes(packed):
     checksum = hashlib.sha256(packed).hexdigest().encode("ascii")
     journal = base64.b64encode(packed)
     return (
@@ -225,7 +237,7 @@ def load_snapshot(database, packed):
             initial = decode(seed[:-1])
             if initial is not None:
                 validate_reset(initial)
-            state = State(initial)
+            state = State(initial, replaying=True)
             replace_seed(database, seed[:-1] if initial is not None else None)
             total = len(seed)
             while line := stream.readline(MAX_SNAPSHOT_BYTES - total + 1):
@@ -240,6 +252,7 @@ def load_snapshot(database, packed):
                 database.execute(
                     INSERT_EVENT, (caller, idem, path, request, status, response)
                 )
+            state.finish_replay()
     except (EOFError, OSError, ValueError, zlib.error, sqlite3.IntegrityError) as exc:
         raise invalid("The snapshot journal is invalid.") from exc
     return state
@@ -254,7 +267,7 @@ class Repository:
         self.database.execute("PRAGMA journal_mode = WAL")
         self.database.execute("PRAGMA synchronous = FULL")
         self.database.executescript(SCHEMA)
-        self.state = rebuild(self.database)
+        self.state, self.archive = rebuild(self.database)
         self.select_upgrades = select_upgrades
         self.lock = threading.Lock()
         self.export_lock = threading.Lock()
@@ -274,6 +287,7 @@ class Repository:
             with transaction(self.database):
                 replace_seed(self.database, seed)
             self.state = state
+            self.archive = JournalArchive(seed)
             self.generation += 1
 
     def mutate(self, caller, key, path, operation, resource_id, body):
@@ -306,11 +320,12 @@ class Repository:
             )
         if accepted is not None:
             self.state.apply(accepted, body["day"])
+        self.archive.append(caller.identity, key, path, request, status, response)
         self.generation += 1
         return status, response
 
     def export(self):
-        with self.export_lock, closing(open_database(self.path)) as reader:
+        with self.export_lock:
             with self.lock:
                 generation = self.generation
                 if (
@@ -318,10 +333,8 @@ class Repository:
                     and self.cached_export[0] == generation
                 ):
                     return self.cached_export[1]
-                reader.execute("BEGIN")
-                # Establish the WAL snapshot before the application lock is released.
-                reader.execute("SELECT id FROM seed").fetchall()
-            snapshot = snapshot_bytes(reader)
+                packed = self.archive.pack()
+            snapshot = snapshot_bytes(packed)
             self.cached_export = (generation, snapshot)
             return snapshot
 
@@ -341,5 +354,6 @@ class Repository:
                     with self.lock:
                         replacement.backup(self.database)
                         self.state = state
+                        self.archive = JournalArchive(prefix=packed)
                         self.generation += 1
                         self.last_import = (self.generation, checksum)

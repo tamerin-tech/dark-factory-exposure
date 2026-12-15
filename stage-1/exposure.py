@@ -8,6 +8,9 @@ from typing import Callable
 from contract import APIError, conflict, exposure_filters, missing, version_order
 
 
+NO_ADVISORIES: frozenset[str] = frozenset()
+
+
 @dataclass(frozen=True, slots=True)
 class Caller:
     role: str
@@ -145,7 +148,7 @@ class Accepted:
 
 
 class State:
-    def __init__(self, reset=None):
+    def __init__(self, reset=None, *, replaying=False):
         self.day = 0
         self.active_tokens = {}
         self.caller_tokens = {}
@@ -154,9 +157,12 @@ class State:
         self.advisories = {}
         self.releases: dict[str, dict[str, int]] = defaultdict(dict)
         self.package_advisories: dict[str, dict[str, Advisory]] = defaultdict(dict)
-        self.matches = {}
+        self.matches: dict[str, dict[str, frozenset[str]]] = {}
+        self.match_sets: dict[str, dict[frozenset[str], frozenset[str]]] = {}
         self.plans = set()
         self.risk = RiskIndex()
+        self.scan_history: dict[str, dict[str, list[tuple[int, str | None]]]] | None
+        self.scan_history = {} if replaying else None
         teams = defaultdict(list)
         if reset is not None:
             for role in ("feed", "scanner", "ops"):
@@ -273,14 +279,17 @@ class State:
 
     def _matching_advisories(self, package, version):
         if version is None or package not in self.package_advisories:
-            return frozenset()
+            return NO_ADVISORIES
         versions = self.matches.setdefault(package, {})
         if version not in versions:
             ordered = version_order(version)
-            versions[version] = frozenset(
+            affected = frozenset(
                 advisory_id
                 for advisory_id, advisory in self.package_advisories[package].items()
                 if advisory.affects(ordered)
+            )
+            versions[version] = self.match_sets.setdefault(package, {}).setdefault(
+                affected, affected
             )
         return versions[version]
 
@@ -296,7 +305,7 @@ class State:
         self.risk.adjust(
             episode.fix_by,
             count=1,
-            weight=deployment.criticality * advisory.scaled_severity(day),
+            weight=deployment.criticality * advisory.scaled_severity(self.day),
             exploited=int(advisory.record["exploited_day"] is not None),
         )
 
@@ -329,6 +338,9 @@ class State:
             self.advisories[advisory_id] = advisory
             self.package_advisories[package][advisory_id] = advisory
             self.matches.pop(package, None)
+            self.match_sets.pop(package, None)
+            if self.scan_history is not None:
+                return
             for deployment in self.deployments.values():
                 version = deployment.packages.get(package)
                 if version is not None and advisory.affects(version_order(version)):
@@ -372,10 +384,17 @@ class State:
         response = deployment.record(packages=packages, scan_day=day)
 
         def apply():
+            history = self.scan_history
+            transitions = (
+                history.setdefault(deployment_id, {}) if history is not None else None
+            )
             for package in deployment.packages.keys() | packages.keys():
                 prior_version = deployment.packages.get(package)
                 new_version = packages.get(package)
                 if prior_version == new_version:
+                    continue
+                if transitions is not None:
+                    transitions.setdefault(package, []).append((day, new_version))
                     continue
                 prior = self._matching_advisories(package, prior_version)
                 current = self._matching_advisories(package, new_version)
@@ -487,3 +506,40 @@ class State:
     def apply(self, accepted, day):
         accepted.apply()
         self.day = day
+
+    def finish_replay(self):
+        """Find the beginning of each exposure still open at the end of the journal."""
+        history = self.scan_history
+        if history is None:
+            return
+        self.scan_history = None
+        for deployment_id, transitions in history.items():
+            deployment = self.deployments[deployment_id]
+            for package, version in deployment.packages.items():
+                pending = self._matching_advisories(package, version)
+                if pending:
+                    self._restore_open_episodes(
+                        deployment, package, pending, transitions[package]
+                    )
+
+    def _restore_open_episodes(self, deployment, package, pending, timeline):
+        matching = pending
+        since = timeline[-1][0]
+        for index in range(len(timeline) - 2, -1, -1):
+            earlier_day, earlier_version = timeline[index]
+            earlier = self._matching_advisories(package, earlier_version)
+            if earlier is not matching:
+                opened = pending - earlier
+                self._restore_episodes_since(deployment, opened, since)
+                pending = pending - opened
+                if not pending:
+                    return
+                matching = earlier
+            since = earlier_day
+        self._restore_episodes_since(deployment, pending, since)
+
+    def _restore_episodes_since(self, deployment, advisory_ids, since):
+        for advisory_id in advisory_ids:
+            advisory = self.advisories[advisory_id]
+            opened_day = max(since, advisory.record["published_day"])
+            self._open(deployment, advisory_id, advisory, opened_day)
