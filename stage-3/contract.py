@@ -160,6 +160,34 @@ def validate_scan_packages(packages, *, legacy=False):
         validate_version(package[0], entry["version"])
 
 
+def validate_range(interval, ecosystem):
+    fields(interval, ("introduced", "fixed"))
+    introduced, fixed = interval["introduced"], interval["fixed"]
+    lower = (
+        validate_version(ecosystem, introduced, "range boundary")
+        if introduced is not None
+        else None
+    )
+    upper = (
+        validate_version(ecosystem, fixed, "range boundary")
+        if fixed is not None
+        else None
+    )
+    if lower is not None and upper is not None and lower >= upper:
+        raise invalid("A range must end after it starts.")
+
+
+def validate_requirements(requirements, ecosystem, own_package):
+    seen = {own_package}
+    for entry in array(requirements, "requires", maximum=10):
+        fields(entry, ("package", "range"))
+        name = matching(entry["package"], PACKAGE, "package")
+        if name in seen:
+            raise invalid("A requirement must name another package once.")
+        seen.add(name)
+        validate_range(entry["range"], ecosystem)
+
+
 def validate_reset(body):
     fields(body, ("teams", "deployments", "feed_token", "scanner_token", "ops_token"))
     tokens: set[str] = set()
@@ -185,7 +213,7 @@ def validate_reset(body):
 
 
 POST_FIELDS = {
-    "release": (("day", "package", "version"), ("ecosystem",)),
+    "release": (("day", "package", "version"), ("ecosystem", "requires")),
     "yank": (("day", "package", "version"), ("ecosystem",)),
     "publish": (
         ("day", "advisory_id", "package", "ranges", "severity", "likelihood"),
@@ -200,39 +228,33 @@ POST_FIELDS = {
 }
 
 
-def validate_request(operation, body, *, legacy=False):
+def validate_request(operation, body, *, wire_version=3):
     required, optional = POST_FIELDS[operation]
     fields(
         body,
         required,
-        tuple(name for name in optional if name != "ecosystem") if legacy else optional,
+        tuple(
+            name
+            for name in optional
+            if (name != "ecosystem" or wire_version >= 2)
+            and (name != "requires" or wire_version >= 3)
+        ),
     )
     integer(body["day"], "day")
     if operation in ("release", "yank", "publish"):
-        ecosystem, _ = validate_package(body)
+        ecosystem, name = validate_package(body)
     if operation in ("release", "yank"):
         validate_version(ecosystem, body["version"])
+        if "requires" in body:
+            validate_requirements(body["requires"], ecosystem, name)
     elif operation == "publish":
         matching(body["advisory_id"], ID, "advisory_id")
         integer(body["severity"], "severity", 0, 100)
         integer(body["likelihood"], "likelihood", 0, 1000)
         for interval in array(body["ranges"], "ranges", 1, 10):
-            fields(interval, ("introduced", "fixed"))
-            introduced, fixed = interval["introduced"], interval["fixed"]
-            lower = (
-                validate_version(ecosystem, introduced, "range boundary")
-                if introduced is not None
-                else None
-            )
-            upper = (
-                validate_version(ecosystem, fixed, "range boundary")
-                if fixed is not None
-                else None
-            )
-            if lower is not None and upper is not None and lower >= upper:
-                raise invalid("A range must end after it starts.")
+            validate_range(interval, ecosystem)
     elif operation == "scan":
-        validate_scan_packages(body["packages"], legacy=legacy)
+        validate_scan_packages(body["packages"], legacy=wire_version == 1)
     elif operation == "change":
         if "criticality" in body:
             integer(body["criticality"], "criticality", 1, 5)
@@ -298,13 +320,28 @@ def find_route(method, path):
     return None, None
 
 
-def exposure_filters(query, find_deployment):
+def parse_query(query):
     try:
-        query = parse_qs(
+        return parse_qs(
             query, keep_blank_values=True, encoding="utf-8", errors="strict"
         )
     except UnicodeError as exc:
         raise invalid("The query has invalid encoding.") from exc
+
+
+def parse_as_of(query, minimum, maximum):
+    if "as_of" not in query:
+        return maximum
+    values = query["as_of"]
+    if len(values) != 1 or not re.fullmatch(r"[0-9]+", values[0]):
+        raise invalid("as_of must be an integer in range.")
+    digits = values[0].lstrip("0") or "0"
+    if len(digits) > len(str(maximum)):
+        raise invalid("as_of must be an integer in range.")
+    return integer(int(digits), "as_of", minimum, maximum)
+
+
+def exposure_filters(query, find_deployment):
     if any(
         len(query.get(name, ())) > 1
         for name in ("deployment_id", "limit", "after", "ecosystem")
