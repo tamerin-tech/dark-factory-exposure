@@ -16,9 +16,13 @@ and audits every reported field)
   versions, exposure lists that disagree with the service's own records, valid token requests rejected).
 - Loss took only two values (889.6 M, 470.0 M) across harnesses: two readings of the planner rules, not a
   harness effect.
-- Every spec-only build failed the harness's own start-up check: it expects `GET /health` to return
-  `{"status":"ok"}`, which the spec text does not state. The band avoids this because its Examiner runs the
-  harness (P1 stage 1 passed).
+- Six of the eight spec-only Exposure builds failed the harness's readiness check, which also checks the
+  body `{"status":"ok"}` of `GET /health` (the stage-1 text states only the status code); two builds
+  (sol62-codex-c, sol62-oc-b) passed all eight shipped stage-1 checks. Inside the band the Examiner runs the
+  harness on every candidate; in the judged run the Builder's service returned the right body before the
+  first harness run.
+- Not tried on Exposure: gpt-6.2-astra and DeepSeek-V4.1-Flash (toy only). The astra cost comparison
+  ($2.20 vs $0.61, about 3.6 times) is from the toy.
 
 ## Notes
 - DeepSeek on Azure rejects `reasoning.effort`; Codex needs a config without an effort line for it.

@@ -10,7 +10,7 @@ Four Codex seats on `gpt-6.2-sol` in Band Desktop: a Lead that coordinates and w
 
 | Path | What it is |
 |---|---|
-| FACTORY.md | The factory: seats and setup, design choices and costs, what failed, time and spend per stage, how it catches bad work, how to stand it up |
+| FACTORY.md | The factory: seats and setup, design choices and costs, what failed, time per stage and spend per run, how it catches bad work, how to stand it up |
 | mandates/ | One standing instruction per seat, named after the seat; each starts with the harness, model, effort and provider it ran |
 | dispatch.md | The dispatch template; the exact text sent is evidence/dispatch.txt |
 | room.json | The judged room, downloaded from the Band console unchanged |
@@ -22,16 +22,26 @@ Four Codex seats on `gpt-6.2-sol` in Band Desktop: a Lead that coordinates and w
 
 ## See the dashboard with data
 
-A fresh container holds no data and no token. Start any stage from stage-2 on as its RUN.md says, then run
-`python evidence/see_it_with_data.py <kickoff kit checkout> http://localhost:8080`: it loads 20 simulated days through the
-service's public API, using the event kit's own simulator, and prints the operations token to submit in `/dashboard`.
-The helper is the operator's, not the band's.
+A fresh container holds no data and no token. Start stage 4 as `stage-4/RUN.md` says, then from the repository root,
+with the kit's Python requirements installed, run
+
+```sh
+python evidence/see_it_with_data.py /path/to/starfield-buildathon-2026 http://localhost:8080 4
+```
+
+It **resets** the service, so use a disposable instance, then loads 20 simulated days through the public API with
+the event kit's own simulator and prints the operations token to submit in `/dashboard`. For stage 2 or 3, start
+that folder instead and pass `2` or `3`: the stage number must match the running folder. The helper is the
+operator's, not the band's.
+
+Build from a normal readable checkout (umask 022): with umask 077 the copied sources are unreadable inside the
+images and the services fail at startup.
 
 ## Four short answers
 
 - **Crew:** Lead (coordination, ledger, rulings, stage close), Builder (core and integration), Specialist (planner, dashboard, parsers), Examiner (independent verification and the verdict). All Codex · gpt-6.2-sol · effort high.
 - **Who talks to whom:** the Lead hands each stage to everyone; the Specialist delivers to the Builder; the Builder delivers the integrated line to the Examiner; the Examiner's verdicts go to the producer and the Lead; nobody mentions the person.
-- **One flow (stage 3):** Lead HANDOFF 17:31 → Builder's full-volume timing check finds the Specialist's planner over the limit 17:47 → Specialist DELIVERY with a fixed selector 17:51 → Lead names the close candidate 18:00 → Examiner VERDICT ACCEPTED on a fresh clone 18:11 → Lead STAGE CLOSED 18:12.
+- **One flow (stage 3):** Lead HANDOFF 17:31 → the Builder's full-volume check times out at 12 s in the Specialist's planner 17:47 → Specialist DELIVERY with a fixed selector, 175 ms on the Builder's fixture 17:51 → the Builder's integrated HTTP race at 487 ms 17:59 → Lead names the close candidate 18:00 → Examiner VERDICT ACCEPTED on a fresh clone 18:11 → Lead STAGE CLOSED 18:12.
 - **Without the room:** no work item reaches a producer with the spec, no verdict stops a revision, and no stage closes.
 
 ## Links

@@ -15,11 +15,11 @@ Judged run: room `exposure`, dispatched 2026-12-15 16:25:15 UTC, final report 19
    | Specialist | Separable components: the user-facing surface, objective-driven logic (the planner), parsers and format rules |
    | Examiner | Independent verification: acceptance suite written before reading the code, failure-mode battery, simulator gate, fault seeding; the ACCEPTED or BLOCKED verdict |
 
-2. **Who talks to whom.** The Lead mentions every seat (roll call once per run, one HANDOFF per stage, rulings, STAGE CLOSED). The Specialist delivers components to the Builder, copying the Lead. The Builder delivers the integrated main line to the Examiner and the Lead. The Examiner sends each VERDICT to the producer and the Lead. A producer contests to the Lead and the Examiner, never to the other producer. Nobody mentions the person after the dispatch.
+2. **Who talks to whom.** The Lead mentions every seat (roll call once per run, one opening HANDOFF per stage plus handoffs for acceptance and other tasks, rulings, STAGE CLOSED). The Specialist delivers components to the Builder, copying the Lead. The Builder delivers the integrated main line to the Examiner and the Lead. The Examiner sends each VERDICT to the producer and the Lead. A producer contests to the Lead and the Examiner, never to the other producer. Nobody mentions the person after the dispatch.
 
 3. **One typical flow.** Person dispatches → @Lead ROLL CALL, every seat RECEIVED → one HANDOFF to all three (work split first, then the whole task and the whole current spec verbatim with SHA-256) → producers build while the Lead commits the ledger and the Examiner audits it and commits its acceptance suite → @Specialist DELIVERY to @Builder → @Builder integrates, DELIVERY rev → @Examiner tier 1 → @Lead names the close candidate (experiment already decided) → @Examiner tier 2 on a fresh clone, VERDICT ACCEPTED → @Lead STAGE CLOSED rev → next stage → final report.
 
-4. **What breaks without the room.** No work item reaches a producer with the spec attached, no verdict can stop a revision, and no stage closes: the Examiner's BLOCKED in the room is the only path from a defect to a fix.
+4. **What breaks without the room.** No work item reaches a producer with the spec attached, no finding by one seat reaches the seat that must fix it, and no stage closes: the room is where a defect found by the Builder becomes the Specialist's fix (section 6) and where the Examiner's verdict gates every revision.
 
 ## 1. Seats and setup
 
@@ -79,16 +79,33 @@ The operator's one commit holds the mandates, the licence and one-line README an
 4. Create a room with exactly the four seats and post `dispatch.md` once, filled (paths, timeboxes, reply time). We use Band's Human API: one request creates the room, its participants and the message atomically.
 5. After the final report: download the full session as `room.json`, run `harness usage` once, `harness check`, and the isolated `--all` run on a fresh clone.
 
+Tested layout and checks, as we ran them (no private infrastructure needed):
+
+| Item | What we used |
+|---|---|
+| Workspace root | one short path per run (at most 20 characters, it appears in every tool call), never reused |
+| Under `<root>/band-work/` | `result/` (main, operator commit only), `wt/<seat>/` (one worktree and branch per seat, created after the operator commit), `scratch/<seat>/`, `checks/` (a new folder per harness run), `locks/` (`merge.lock`, `heavy.lock`) |
+| Git identity | `extensions.worktreeConfig true`; per worktree `user.name` = the seat's display name, `user.email` = `<seat>@example.test`; no global identity and `user.useConfigOnly true` |
+| Versions | Band 0.6.3, Codex CLI 0.177.4, Docker 29.10, Python 3.12, kit commit 4c87496 |
+| Provider | any Responses-API endpoint: Codex `model_provider` with `base_url`, `wire_api = "responses"`, `env_key` naming a variable (configuration shown here as prose only) |
+| Before the dispatch | saved and shared memory empty; `band runtime defaults` read back; each seat's grants read back with `band agent access show`; mandate hashes recorded |
+| Dispatch | exactly once; the room holds exactly the four seats and the person |
+| After the run | the console's "Download full room transcript" saved unchanged as `room.json`; `harness check` must print ok |
+
+Authorship: product code comes from the Builder and the Specialist; the Lead's three stage-copy commits copy a closed stage folder forward unchanged; the Examiner writes `verification/`, the Lead `records/`.
+
+Checkout permissions: build from a normal readable checkout (umask 022). With umask 077 the files copied into each image are unreadable to the service user and every stage fails at startup; the code is unchanged either way.
+
 ## 2. Design choices and what they cost
 
 | Choice | Why | What it cost |
 |---|---|---|
-| Four seats; the Lead writes no code | A coordinator that also codes serializes every handoff | The Lead posted 82 of 142 text messages (handoffs in parts) and made 38 of 56 merges |
-| Two producers with disjoint ownership | Parallel work; code traces to more than one seat | 56 merges into main; commits: Builder 21, Lead 15, Examiner 13, Specialist 8 |
+| Four seats; the Lead writes no code | A coordinator that also codes serializes every handoff | The Lead posted 82 of 142 text messages (handoffs in parts) and made all 35 first-parent merges into main |
+| Two producers with disjoint ownership | Parallel work; code traces to more than one seat | Non-merge commits: Builder 21, Lead 15, Examiner 13, Specialist 8; 56 merge commits in the whole history, 35 of them first-parent merges into main |
 | Obligation ledger with IDs; acceptance suite committed before the implementation is read | Only 3–9% of the checks ship; the spec is the target | Examiner time; ledgers of 117 to 291 rows per stage in P1 |
 | Every gate on a fresh clone, in isolated mode | What passes must pass for the judges, not in a producer's tree | One build per upgrade source |
-| Simulator gate at default and largest size, for every variant | A broken quarter scores zero | 5 to 13 min of each stage's gate |
-| Pre-registered planner experiments, decided before the close candidate (v8) | No tuning on judged inputs; one gate per stage | v7 gated twice per stage; the second gate cost up to 52 min in P1 |
+| Simulator gate at default and largest size, for every variant | A broken quarter scores zero | Simulator plays and audits per close: about 0:55, 1:04, 5:37 and 10:45 for stages 1 to 4 (sum of the gate records' wall column; the whole gate includes other checks) |
+| Pre-registered planner experiments, decided before the close candidate (v8) | No tuning on judged inputs; one gate per stage | v7 gated twice per stage; in P1's stage 4, 51:46 passed between the first and the second verdict (28:50 from the promoted-candidate handoff) |
 | Margin on written time limits: half (v8 dispatch) | P1's stage-4 peak response was 0.75 s against the 1 s limit | Slower planner variants rejected |
 | One roll call per run (v8) | v7 called the roll before every handoff | — |
 | Headless Band, managed-identity gateway | No desktop to babysit; no key to leak | One day of setup |
@@ -110,20 +127,21 @@ The operator's one commit holds the mandates, the licence and one-line README an
 | A Claude Examiner for model diversity | Not covered by our Azure credits | Same family, independence by process (1.1) |
 | Desktop sessions over RDP for Band | A second session for the seat user closed at once | Band fully headless; the desktop is only a fallback |
 | Toy rehearsal | One Azure stream stalled; Codex waited 10 min | Stream idle timeout 3 min |
-| v7 mandates in P1 | Two full gates per stage (baseline, then promoted planner); the Specialist idle ~80% | v8: experiment decided before the close candidate; idle producer takes the next obligation; one roll call |
-| Model bake-off (section 9.2) | DeepSeek-V4-Pro and V4.1-Flash were fast on the toy but failed the Exposure simulator audit on day 1–3; OpenCode was ~20% faster with gpt-6.2-sol but one of three services hung under load | Codex + gpt-6.2-sol on every seat |
-| Spec-only single agents | All failed the harness's health check: it expects `{"status":"ok"}`, which the stage-1 text does not state | Keep the harness inside the band's loop: the Examiner runs it on every candidate |
+| Sample data for reviewers | The Specialist's mandate asks run instructions to show a reviewer each state with sample data; the judged band shipped none, so a fresh dashboard is empty | The operator's `evidence/see_it_with_data.py` (README); a gap in the band's delivery, not fixed in its code |
+| v7 mandates in P1 | Two full gates per stage (baseline, then promoted planner); the Specialist spent about 292 of 339 minutes between its turns | v8: experiment decided before the close candidate; idle producer takes the next obligation; one roll call (with shorter timeboxes and a half-limit margin in the dispatch) |
+| Model bake-off (section 9.2) | DeepSeek-V4-Pro failed the Exposure simulator audit within days 1–3 on both Codex and OpenCode (V4.1-Flash was only tried on the toy); OpenCode with gpt-6.2-sol built faster, but one of its three Exposure services hung under the simulator | Codex + gpt-6.2-sol on every seat |
+| Spec-only single agents (bake-off) | Six of eight standalone Exposure stage-1 builds failed the harness's readiness check, which also checks the JSON body `{"status":"ok"}` that the stage-1 text does not spell out; two passed all eight shipped checks | Keep the harness inside the band's loop: the Examiner runs it on every candidate. (In the judged run the Builder's service returned the right body before the first harness run.) |
 
 ## 5. Measured time and spend (judged run)
 
-| Stage | Opened (HANDOFF) | Closed (STAGE CLOSED) | Wall clock | Verdicts accepted / blocked | Claimed, isolated, fresh clone |
+| Stage | Opening HANDOFF (UTC) | STAGE CLOSED (UTC) | Handoff to close | Verdicts accepted / blocked | Claimed, isolated, fresh clone |
 |---|---|---|---|---|---|
-| 1 | 16:28 | 17:00 | 35 min (from the dispatch) | 1 / 0 | yes |
-| 2 | 17:02 | 17:31 | 29 min | 1 / 0 | yes |
-| 3 | 17:31 | 18:12 | 41 min | 1 / 0 | yes |
-| 4 | 18:13 | 19:12 | 59 min | 1 / 0 | yes |
+| 1 | 16:28:34 | 17:00:42 | 32:08 (35:27 from the dispatch) | 1 / 0 | yes |
+| 2 | 17:02:14 | 17:30:55 | 28:41 | 1 / 0 | yes |
+| 3 | 17:31:35 | 18:12:11 | 40:36 | 1 / 0 | yes |
+| 4 | 18:13:21 | 19:12:39 | 59:18 | 1 / 0 | yes |
 
-Whole run: delivery 2 h 50 min (first to last seat message 16:25:40 to 19:15:50 UTC). Tokens (usage.json): 2.59 M input, 272.9 M cached input, 0.79 M output, all `gpt-6.2-sol`. Model spend **$46.86** at list price. Host: one 8-vCPU VM, about $0.40 per hour. Human messages after the dispatch: 0.
+Whole run: dispatch 16:25:15 UTC; delivery **2 h 50 min** measured from the first to the last seat text message (16:25:40.8 to 19:15:50.6 UTC). Tokens (usage.json, all `gpt-6.2-sol`): 2,588,880 input, 2,584,299 cache write, 272,906,544 cache read, 793,049 output; at the kit's list prices ($2, $2.50, $0.10, $10 per million) that is **$46.86**. Spend is measured per run, not per stage. Host: one 8-vCPU VM, about $0.40 per hour. Human messages after the dispatch: 0.
 
 ## 6. How the factory catches bad work
 
@@ -131,8 +149,9 @@ Whole run: delivery 2 h 50 min (first to last seat message 16:25:40 to 19:15:50 
 - **Tests written before the code was read:** the Examiner's independent HTTP batteries grew to 12, 23, 32 and 40 cases; browser workflows at three widths from stage 2; byte-identical replay of earlier stages' responses after every upgrade.
 - **Simulator gate:** every close played the supplied simulator at default and largest size and ran its audit.
 - **Fault seeding** (four faults per stage in throwaway copies, never committed): the band's checks caught **16 of 16**; the shipped checks caught 7 of 16 (stage 1: 0 of 4, stage 2: 1, stage 3: 3, stage 4: 3). Tables in verification/s1 to s4.
-- **One defect, end to end:** at 17:47 the Builder's full-volume timing check (300 deployments x 30 packages, 600 advisories) showed the Specialist's stage-3 planner missing the time limit; the Specialist's original selector took 12 s on the Builder's fixture. At 17:51 the Specialist delivered a fixed selector; the Builder measured 487 ms on the rerun; the Examiner's gate accepted stage 3 at 18:11. Review across seats changed the code before any verdict had to block it.
-- **Planner experiments:** pre-registered in the room before measuring; in stage 1 the selected planner lowered combined loss by 45.6% over five paired quarters on fresh inputs, against the spec's starting policy kept as the selectable floor.
+- **One defect, end to end:** at 17:47:44 the Builder reported that its full-volume timing check (300 deployments x 30 packages, 600 advisories) timed out at 12 s in the Specialist's stage-3 planner. At 17:51:24 the Specialist delivered a fixed selector (`1d76257`), which on the Builder's fixture took 175 ms (component retest). At 17:59:35 the Builder reported the integrated HTTP race at 487 ms (a different, end-to-end measurement), and the Examiner's gate accepted stage 3 at 18:11:33. Review across seats changed the code before any verdict had to block it.
+- **Planner experiments:** pre-registered in the room before measuring; in stage 1 the selected planner lowered combined loss by 45.6% (652,621,041 to 355,258,500) over five paired, generated quarters, against the spec's starting policy kept as the selectable floor.
+- **Stage-4 planner, replayed after the run (operator, not the band):** against the team's own baseline selector, on the four public simulator profiles at default size (one seed each, the seeds in verification/s4), the submitted planner's total loss was **22.86% lower** (standard 34.6%, shared 11.3%, staggered 26.7%, interrupted 23.1%); all eight replays passed the simulator's audit, and the submitted losses matched the band's records exactly. These are public scenarios; the judges' held quarters are unseen.
 
 ## 7. Host recovery
 
@@ -152,9 +171,11 @@ Only the first four lines of each mandate name the provider. Point Codex at any 
 | P1 | exposure | v7 | 4/4 stages claim on the shipped checks; fault seeding 12/12 vs 4/12 | 5:40 | $75.85 | no |
 | A (this repository) | exposure | v8 | 4/4 stages claim on the shipped checks; fault seeding 16/16 vs 7/16 | 2:50 | $46.86 | **yes** |
 
+P1 to A is two observed runs with several changes at once (two mandate files, shorter timeboxes, a half-limit margin), not a controlled comparison. List-price model spend for the three runs: $140.29.
+
 ### 9.2 Model bake-off (operator, outside the band)
 
-One agent per candidate built the toy track and Exposure stage 1 from the spec alone; the kit's harness and simulator graded the result. gpt-6.2-sol on Codex: 24/24 toy tests, 3 of 3 Exposure services clean over 6 simulated quarters each, $0.61 per toy build. gpt-6.2-astra: equal quality, slower, 3.6 times the cost. DeepSeek-V4-Pro / V4.1-Flash: fast on the toy, 0 of 6 quarters on Exposure. Details: evidence/bakeoff.md.
+One agent per candidate built from the spec alone; the kit's harness and simulator graded the result. **Toy track (all four stages):** all eight candidates reached 24/24; gpt-6.2-sol on Codex $0.61 per build, gpt-6.2-astra $2.20 (about 3.6 times) and slower. **Exposure stage 1:** gpt-6.2-sol on Codex 3 of 3 services clean over six simulated quarters each; gpt-6.2-sol on OpenCode 2 of 3 (one service hung under the simulator); DeepSeek-V4-Pro 0 of 6 quarters on both Codex and OpenCode. Astra and DeepSeek-V4.1-Flash were not tried on Exposure. Details: evidence/bakeoff.md.
 
 ## 10. Evidence index
 
