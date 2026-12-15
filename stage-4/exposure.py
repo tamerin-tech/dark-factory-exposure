@@ -1047,35 +1047,61 @@ class State:
             self.historical_summary.cache_clear()
         if self.replaying:
             return
+        if day < self.day:
+            self._correct_episodes(deployment, changed, prior_packages)
+            return
         for package in changed:
             prior = self._matching_advisories(package, prior_packages.get(package))
             current = self._matching_advisories(
                 package, deployment.packages.get(package)
             )
-            if day < self.day:
-                self._correct_episodes(deployment, package, prior, current)
-                continue
             for advisory_id in prior - current:
                 self._close(deployment, advisory_id, self.advisories[advisory_id])
             for advisory_id in current - prior:
                 self._open(deployment, advisory_id, self.advisories[advisory_id], day)
 
-    def _correct_episodes(self, deployment, package, prior, current):
-        for advisory_id in prior:
-            self._close(deployment, advisory_id, self.advisories[advisory_id])
-        if current:
-            candidates = self.historical_matches(
-                package, deployment.packages[package], self.day
-            )
-            for advisory_id, opened, _ in self.project_openings(
-                deployment.package_history[package], candidates, self.day
-            ):
-                self._open(
-                    deployment,
-                    advisory_id,
-                    self.advisories[advisory_id],
-                    opened,
+    def _correct_episodes(self, deployment, changed, prior_packages):
+        deadline_counts: Counter[int] = Counter()
+        deadline_weights: Counter[int] = Counter()
+        exploited = 0
+        for package in changed:
+            prior = self._matching_advisories(package, prior_packages.get(package))
+            installed = deployment.packages.get(package)
+            current = (
+                dict(
+                    self.project_episodes(
+                        package,
+                        deployment.package_history[package],
+                        self.historical_matches(package, installed, self.day),
+                        self.day,
+                    )
                 )
+                if installed is not None
+                else {}
+            )
+            if prior != current.keys():
+                deployment._open_ids.clear()
+            for advisory_id in prior | current.keys():
+                old = deployment.episodes.get(advisory_id)
+                new = current.get(advisory_id)
+                if old == new:
+                    continue
+                advisory = self.advisories[advisory_id]
+                weight = deployment.criticality * advisory.scaled_severity()
+                if old is not None:
+                    deadline_counts[old.fix_by] -= 1
+                    deadline_weights[old.fix_by] -= weight
+                    exploited -= int(advisory.flag_sequence is not None)
+                if new is not None:
+                    deployment.episodes[advisory_id] = new
+                    deadline_counts[new.fix_by] += 1
+                    deadline_weights[new.fix_by] += weight
+                    exploited += int(advisory.flag_sequence is not None)
+                else:
+                    del deployment.episodes[advisory_id]
+        for deadline, count in deadline_counts.items():
+            self.risk.adjust(deadline, count=count, weight=deadline_weights[deadline])
+        self.risk.exploited_count += exploited
 
     def _change(self, deployment_id, body):
         deployment = self.deployments[deployment_id]
