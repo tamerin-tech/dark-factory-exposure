@@ -1,0 +1,10 @@
+[
+ {"stage": 4, "variant": "baseline", "cpus": "2", "size": "default", "profiles": ["standard"],    "seeds": [104, 101, 1]},
+ {"stage": 4, "variant": "baseline", "cpus": "2", "size": "default", "profiles": ["shared"],      "seeds": [204, 101]},
+ {"stage": 4, "variant": "baseline", "cpus": "2", "size": "default", "profiles": ["staggered"],   "seeds": [304, 101]},
+ {"stage": 4, "variant": "baseline", "cpus": "2", "size": "default", "profiles": ["interrupted"], "seeds": [404, 101, 102]},
+ {"stage": 4, "variant": "shipped",  "cpus": "2", "size": "default", "profiles": ["standard"],    "seeds": [104, 101, 1]},
+ {"stage": 4, "variant": "shipped",  "cpus": "2", "size": "default", "profiles": ["shared"],      "seeds": [204, 101]},
+ {"stage": 4, "variant": "shipped",  "cpus": "2", "size": "default", "profiles": ["staggered"],   "seeds": [304, 101]},
+ {"stage": 4, "variant": "shipped",  "cpus": "2", "size": "default", "profiles": ["interrupted"], "seeds": [404, 101, 102]}
+]
