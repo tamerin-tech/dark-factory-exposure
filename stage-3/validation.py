@@ -132,10 +132,40 @@ def validate_reset(body):
             invalid("Every deployment needs a listed team.")
 
 
-def validate_release(body):
+def validate_yank(body):
     require_object(body, ("day", "package", "version"), ("ecosystem",))
     ecosystem, _ = require_package(body)
     require_version(ecosystem, body["version"])
+
+
+def validate_release(body):
+    require_object(body, ("day", "package", "version"), ("ecosystem", "requires"))
+    ecosystem, package = require_package(body)
+    require_version(ecosystem, body["version"])
+    requires = body.get("requires", [])
+    require_array(requires)
+    if len(requires) > 10:
+        invalid("A release can list at most ten requirements.")
+    seen = {package}
+    for requirement in requires:
+        require_object(requirement, ("package", "range"))
+        require_string(requirement["package"], PACKAGE)
+        unique(
+            requirement["package"],
+            seen,
+            "Requirements must name distinct other packages.",
+        )
+        validate_range(ecosystem, requirement["range"])
+
+
+def validate_range(ecosystem, interval):
+    require_object(interval, ("introduced", "fixed"))
+    introduced, fixed = (
+        None if interval[field] is None else require_version(ecosystem, interval[field])
+        for field in ("introduced", "fixed")
+    )
+    if introduced is not None and fixed is not None and introduced >= fixed:
+        invalid("A range's introduced version must precede its fixed version.")
 
 
 def validate_advisory(body):
@@ -152,15 +182,7 @@ def validate_advisory(body):
     if not 1 <= len(body["ranges"]) <= 10:
         invalid("An advisory must have from one to ten ranges.")
     for interval in body["ranges"]:
-        require_object(interval, ("introduced", "fixed"))
-        introduced, fixed = (
-            None
-            if interval[field] is None
-            else require_version(ecosystem, interval[field])
-            for field in ("introduced", "fixed")
-        )
-        if introduced is not None and fixed is not None and introduced >= fixed:
-            invalid("A range's introduced version must precede its fixed version.")
+        validate_range(ecosystem, interval)
 
 
 def validate_exploited(body):

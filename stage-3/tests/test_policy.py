@@ -22,6 +22,18 @@ def releases(ecosystem, name, *versions):
     return [{**package(ecosystem, name, version), "day": 0} for version in versions]
 
 
+def release(ecosystem, name, version, *requires, yanked=False):
+    return {
+        **package(ecosystem, name, version),
+        "day": 0,
+        "requires": [
+            {"package": target, "range": {"introduced": low, "fixed": high}}
+            for target, low, high in requires
+        ],
+        "yanked": yanked,
+    }
+
+
 def advisory(advisory_id, ecosystem, name, severity, *ranges, exploited_day=None):
     return {
         "advisory_id": advisory_id,
@@ -78,6 +90,40 @@ class PolicyTests(unittest.TestCase):
                 upgrade("high", "heron", "libz", "3.0"),
                 upgrade("low", "heron", "libz", "3.0"),
             ],
+        )
+
+    def test_baseline_reuses_the_walk_when_every_requirement_always_holds(self):
+        inventory = [package("wren", name, "1.0.0") for name in ("app", "lib")]
+        available = releases("wren", "lib", "1.0.0", "2.0.0", "3.0.0") + [
+            release("wren", "app", version, ("lib", "1.0.0", "4.0.0"))
+            for version in ("1.0.0", "2.0.0")
+        ]
+        risks = [advisory(name, "wren", "lib", 80, (None, "2.0.0")) for name in "ab"]
+        deployments = [deployment("a", inventory), deployment("b", inventory)]
+        snapshot = (
+            deployments,
+            available,
+            risks,
+            [
+                exposure(dep["deployment_id"], risk)
+                for dep in deployments
+                for risk in risks
+            ],
+        )
+        self.assertTrue(
+            policy.Catalog(12, available).requirements_always_hold(deployments, 12)
+        )
+        with patch.object(
+            policy.Catalog, "requirements_always_hold", return_value=False
+        ):
+            reference = plan(snapshot, 1)
+        self.assertEqual(plan(snapshot, 1), reference)
+        self.assertEqual(
+            reference, [upgrade(name, "wren", "lib", "2.0.0") for name in "ab"]
+        )
+        available.append(release("wren", "app", "3.0.0", ("lib", "1.0.0", "3.0.0")))
+        self.assertFalse(
+            policy.Catalog(12, available).requirements_always_hold(deployments, 12)
         )
 
     def test_baseline_uses_numeric_order_and_oldest_uncovered_release(self):
@@ -300,6 +346,299 @@ class PolicyTests(unittest.TestCase):
             ):
                 self.assertEqual(plan(snapshot, 1, "candidate"), expected)
         self.assertEqual(plan(snapshot, 0, "candidate"), [])
+
+
+class DependencyTests(unittest.TestCase):
+    def test_candidate_accounts_for_risk_opened_by_a_supporting_upgrade(self):
+        deployments = [
+            deployment(
+                "bundle", [package("plain", name, "1.0.0") for name in ("app", "lib")]
+            ),
+            deployment("single", [package("plain", "other", "1.0.0")]),
+        ]
+        available = [
+            release("plain", "app", "1.0.0", ("lib", None, "2.0.0")),
+            release("plain", "app", "2.0.0", ("lib", "2.0.0", None)),
+            *releases("plain", "lib", "1.0.0", "2.0.0"),
+            *releases("plain", "other", "1.0.0", "2.0.0"),
+        ]
+        lib = advisory("lib-risk", "plain", "lib", 90, (None, "2.0.0"))
+        other = advisory("other-risk", "plain", "other", 60, (None, "2.0.0"))
+        introduced = advisory("app-risk", "plain", "app", 100, ("2.0.0", None))
+        snapshot = (
+            deployments,
+            available,
+            [lib, other, introduced],
+            [exposure("bundle", lib), exposure("single", other)],
+        )
+        self.assertEqual(
+            plan(snapshot, 2, "candidate"),
+            [upgrade("single", "plain", "other", "2.0.0")],
+        )
+
+    def test_candidate_uses_the_best_compatible_alternative_to_blocked_target(self):
+        inventory = [package("heron", "app", "1"), package("heron", "lib", "1")]
+        available = releases("heron", "lib", "1", "2", "2.1", "3") + [
+            release("heron", "app", "1", ("lib", None, "3")),
+        ]
+        risk = advisory("lib-risk", "heron", "lib", 90, (None, "2"))
+        snapshot = (
+            [deployment("d", inventory)],
+            available,
+            [risk],
+            [exposure("d", risk)],
+        )
+        self.assertEqual(plan(snapshot, 1), [upgrade("d", "heron", "lib", "2")])
+        self.assertEqual(
+            plan(snapshot, 1, "candidate"), [upgrade("d", "heron", "lib", "2.1")]
+        )
+
+    def test_baseline_repeats_singletons_after_a_supporting_upgrade(self):
+        inventory = [package("plain", name, "1.0.0") for name in ("app", "lib")]
+        available = [
+            release("plain", "app", "1.0.0"),
+            release("plain", "app", "2.0.0", ("lib", "2.0.0", None)),
+            release("plain", "lib", "1.0.0"),
+            release("plain", "lib", "2.0.0"),
+        ]
+        app = advisory("app", "plain", "app", 90, (None, "2.0.0"))
+        lib = advisory("lib", "plain", "lib", 70, (None, "2.0.0"))
+        snapshot = (
+            [deployment("d", inventory)],
+            available,
+            [app, lib],
+            [exposure("d", app), exposure("d", lib)],
+        )
+        self.assertEqual(
+            plan(snapshot, 2),
+            [
+                upgrade("d", "plain", "lib", "2.0.0"),
+                upgrade("d", "plain", "app", "2.0.0"),
+            ],
+        )
+
+    def test_an_earlier_upgrade_can_add_an_incoming_requirement(self):
+        inventory = [package("plain", name, "1.0.0") for name in ("app", "lib")]
+        available = [
+            release("plain", "app", "1.0.0"),
+            release("plain", "app", "2.0.0", ("lib", None, "2.0.0")),
+            release("plain", "lib", "1.0.0"),
+            release("plain", "lib", "2.0.0"),
+        ]
+        app = advisory("app", "plain", "app", 90, (None, "2.0.0"))
+        lib = advisory("lib", "plain", "lib", 70, (None, "2.0.0"))
+        snapshot = (
+            [deployment("d", inventory)],
+            available,
+            [app, lib],
+            [exposure("d", app), exposure("d", lib)],
+        )
+        self.assertEqual(plan(snapshot, 2), [upgrade("d", "plain", "app", "2.0.0")])
+
+    def test_simultaneous_bundle_repairs_every_incoming_requirement(self):
+        inventory = [
+            package("plain", name, "1.0.0") for name in ("api", "lib", "worker")
+        ]
+        available = [
+            release("plain", "lib", "1.0.0"),
+            release("plain", "lib", "1.1.0"),
+            release("plain", "lib", "2.0.0"),
+            release("plain", "api", "1.0.0", ("lib", None, "1.1.0")),
+            release("plain", "worker", "1.0.0", ("lib", None, "1.1.0")),
+            release("plain", "api", "2.0.0", ("lib", "1.1.0", None)),
+            release("plain", "worker", "2.0.0", ("lib", "1.1.0", "2.0.0")),
+        ]
+        risk = advisory("lib-risk", "plain", "lib", 90, (None, "1.1.0"))
+        snapshot = (
+            [deployment("d", inventory)],
+            available,
+            [risk],
+            [exposure("d", risk)],
+        )
+        expected = [
+            upgrade("d", "plain", "api", "2.0.0"),
+            upgrade("d", "plain", "lib", "1.1.0"),
+            upgrade("d", "plain", "worker", "2.0.0"),
+        ]
+        for mode in ("baseline", "candidate"):
+            with self.subTest(mode=mode):
+                self.assertEqual(plan(snapshot, 2, mode), [])
+                self.assertEqual(plan(snapshot, 3, mode), expected)
+
+    def test_baseline_minimizes_bundle_size_across_root_versions(self):
+        inventory = [
+            package("plain", name, "1.0.0") for name in ("app", "lib", "helper")
+        ]
+        available = (
+            releases("plain", "lib", "1.0.0", "2.0.0")
+            + releases("plain", "helper", "1.0.0", "2.0.0")
+            + [
+                release("plain", "app", "1.0.0"),
+                release(
+                    "plain",
+                    "app",
+                    "2.0.0",
+                    ("lib", "2.0.0", None),
+                    ("helper", "2.0.0", None),
+                ),
+                release("plain", "app", "3.0.0", ("lib", "2.0.0", None)),
+            ]
+        )
+        risk = advisory("app-risk", "plain", "app", 80, (None, "2.0.0"))
+        snapshot = (
+            [deployment("d", inventory)],
+            available,
+            [risk],
+            [exposure("d", risk)],
+        )
+        self.assertEqual(
+            plan(snapshot, 3),
+            [
+                upgrade("d", "plain", "app", "3.0.0"),
+                upgrade("d", "plain", "lib", "2.0.0"),
+            ],
+        )
+
+    def test_cycle_reuses_shared_slots_for_every_deployment(self):
+        names = [f"ring-{index:02d}" for index in range(30)]
+        inventory = [package("wren", name, "1.0.0") for name in names]
+        available = []
+        for name, required in zip(names, names[1:] + names[:1]):
+            available.append(release("wren", name, "1.0.0", (required, None, "2.0.0")))
+            available.append(release("wren", name, "2.0.0", (required, "2.0.0", None)))
+        risks = [advisory(name, "wren", name, 90, (None, "2.0.0")) for name in names]
+        deployment_ids = ("a", "b")
+        snapshot = (
+            [deployment(dep, inventory) for dep in deployment_ids],
+            available,
+            risks,
+            [exposure(dep, risk) for dep in deployment_ids for risk in risks],
+        )
+        expected = [
+            upgrade(dep, "wren", name, "2.0.0")
+            for dep in deployment_ids
+            for name in names
+        ]
+        for mode in ("baseline", "candidate"):
+            with self.subTest(mode=mode):
+                self.assertEqual(plan(snapshot, 29, mode), [])
+                self.assertEqual(plan(snapshot, 31, mode), expected)
+
+    def test_bundle_restarts_the_singleton_walk_on_its_deployment(self):
+        inventory = [package("plain", name, "1.0.0") for name in "abcde"]
+        available = [release("plain", "c", "1.0.0")]
+        for name, required in (("a", "b"), ("b", "a"), ("d", "e"), ("e", "d")):
+            available.append(release("plain", name, "1.0.0", (required, None, "2.0.0")))
+            available.append(release("plain", name, "2.0.0", (required, "2.0.0", None)))
+        available.append(release("plain", "c", "2.0.0", ("b", "2.0.0", None)))
+        risks = [
+            advisory(name, "plain", name, severity, (None, "2.0.0"))
+            for name, severity in (("a", 90), ("d", 80), ("c", 70))
+        ]
+        snapshot = (
+            [deployment("dep", inventory)],
+            available,
+            risks,
+            [exposure("dep", risk) for risk in risks],
+        )
+        self.assertEqual(
+            plan(snapshot, 4),
+            [upgrade("dep", "plain", name, "2.0.0") for name in "abc"],
+        )
+
+    def test_yanked_running_alias_still_imposes_its_requirements(self):
+        inventory = [
+            package("wren", "app", "1.0.0+scan"),
+            package("wren", "lib", "1.0.0"),
+        ]
+        available = [
+            release(
+                "wren", "app", "1.0.0+published", ("lib", None, "2.0.0"), yanked=True
+            ),
+            release("wren", "app", "2.0.0", yanked=True),
+            release("wren", "lib", "1.0.0"),
+            release("wren", "lib", "2.0.0"),
+        ]
+        risk = advisory("lib-risk", "wren", "lib", 90, (None, "2.0.0"))
+        snapshot = (
+            [deployment("d", inventory)],
+            available,
+            [risk],
+            [exposure("d", risk)],
+        )
+        self.assertEqual(plan(snapshot, 20), [])
+        self.assertEqual(plan(snapshot, 20, "candidate"), [])
+
+    def test_bundle_uses_a_previously_selected_shared_slot(self):
+        available = [
+            release("wren", "lib", "1.0.0"),
+            release("wren", "lib", "2.0.0"),
+            release("wren", "app", "1.0.0", ("lib", None, "2.0.0")),
+            release("wren", "app", "2.0.0", ("lib", "2.0.0", None)),
+        ]
+        free = deployment("a", [package("wren", "lib", "1.0.0")], criticality=2)
+        constrained = deployment(
+            "b", [package("wren", "app", "1.0.0"), package("wren", "lib", "1.0.0")]
+        )
+        risk = advisory("lib-risk", "wren", "lib", 50, (None, "2.0.0"))
+        snapshot = (
+            [free, constrained],
+            available,
+            [risk],
+            [exposure("a", risk), exposure("b", risk)],
+        )
+        first = [upgrade("a", "wren", "lib", "2.0.0")]
+        self.assertEqual(plan(snapshot, 1), first)
+        self.assertEqual(
+            plan(snapshot, 2),
+            first
+            + [
+                upgrade("b", "wren", "app", "2.0.0"),
+                upgrade("b", "wren", "lib", "2.0.0"),
+            ],
+        )
+
+    def test_preexisting_broken_requirement_between_unchanged_packages_is_allowed(self):
+        inventory = [package("plain", name, "1.0.0") for name in ("app", "other")]
+        available = [
+            release("plain", "app", "1.0.0", ("missing", None, None)),
+            release("plain", "other", "1.0.0"),
+            release("plain", "other", "2.0.0"),
+        ]
+        risk = advisory("other-risk", "plain", "other", 60, (None, "2.0.0"))
+        snapshot = (
+            [deployment("d", inventory)],
+            available,
+            [risk],
+            [exposure("d", risk)],
+        )
+        self.assertEqual(plan(snapshot, 1), [upgrade("d", "plain", "other", "2.0.0")])
+
+    def test_search_backtracks_a_supporting_version_that_creates_an_impossible_requirement(
+        self,
+    ):
+        inventory = [package("plain", name, "1.0.0") for name in ("app", "lib")]
+        available = [
+            release("plain", "app", "1.0.0"),
+            release("plain", "app", "2.0.0", ("lib", "2.0.0", None)),
+            release("plain", "lib", "1.0.0"),
+            release("plain", "lib", "2.0.0", ("missing", None, None)),
+            release("plain", "lib", "3.0.0", ("app", "2.0.0", None)),
+        ]
+        risk = advisory("app-risk", "plain", "app", 60, (None, "2.0.0"))
+        snapshot = (
+            [deployment("d", inventory)],
+            available,
+            [risk],
+            [exposure("d", risk)],
+        )
+        self.assertEqual(
+            plan(snapshot, 2),
+            [
+                upgrade("d", "plain", "app", "2.0.0"),
+                upgrade("d", "plain", "lib", "3.0.0"),
+            ],
+        )
 
 
 if __name__ == "__main__":
