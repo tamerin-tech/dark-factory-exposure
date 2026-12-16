@@ -372,6 +372,7 @@ def _valid(upgrades, slots, installed):
 
 class _Maintenance:
     def __init__(self, day, slots, catalog, deployments, installations):
+        self.day = day
         self.slots = slots
         self.catalog = catalog
         self.installations = installations
@@ -585,18 +586,49 @@ class _Maintenance:
                 unassigned.setdefault(key, []).append(opportunity)
         return unassigned
 
+    def _alternative_roots(self, key, installation, preferred):
+        deployment_id, package = key[0], key[1:]
+        context = self.context(deployment_id)
+        first, end = context.root_domain(package)
+        overdue = tuple(
+            advisory
+            for _, advisory, fix_by in installation.exposures
+            if self.day > fix_by
+        )
+        premiums = _overdue_adjustments(installation, overdue)
+        targets = self.catalog.targets[package]
+        initial = (
+            self.catalog.equivalents[preferred],
+            self._price(deployment_id, package, preferred),
+        )
+        ranked: dict[tuple, tuple[tuple[int, int], int]] = {}
+        for index, premium in zip(range(installation.first, end), premiums):
+            if (
+                index < first
+                or not installation.opened & ~installation.package.coverage[index]
+            ):
+                continue
+            target = targets[index]
+            price = self._price(deployment_id, package, target)
+            signature = (self.catalog.equivalents[target], price)
+            if price > self.remaining or signature == initial:
+                continue
+            choice = ((installation.package.risk[index] + premium, -index), index)
+            if signature not in ranked or choice < ranked[signature]:
+                ranked[signature] = choice
+        return [targets[index] for _, index in sorted(ranked.values())[:6]]
+
     def add_candidates(self, proposal):
         budget = [8192]
         for upgrade in proposal:
             key = (upgrade["deployment_id"], upgrade["ecosystem"], upgrade["package"])
             deployment_id, package = key[0], key[1:]
             release = self.catalog.spelling[package][upgrade["version"]]
-            if self._price(deployment_id, package, release) > self.remaining:
-                continue
             context = self.context(deployment_id)
             if package in context.selected:
                 continue
-            if context.needs_repairs({package: release}) == {}:
+            affordable = self._price(deployment_id, package, release) <= self.remaining
+            if affordable and context.needs_repairs({package: release}) == {}:
                 self.add(deployment_id, {package: release})
                 continue
             installation = self.installations[key]
@@ -605,7 +637,14 @@ class _Maintenance:
                 budget[0]
                 and installation.opened & ~installation.package.coverage[target]
             ):
-                bundle = self._bundle(key, (release,), budget)
+                bundle = self._bundle(key, (release,), budget) if affordable else None
+                if bundle is None and budget[0]:
+                    for alternative in self._alternative_roots(
+                        key, installation, release
+                    ):
+                        bundle = self._bundle(key, (alternative,), budget)
+                        if bundle is not None or budget[0] == 0:
+                            break
                 if bundle is not None:
                     self.add(deployment_id, bundle)
 

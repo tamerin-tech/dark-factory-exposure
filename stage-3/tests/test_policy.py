@@ -315,6 +315,23 @@ class PolicyTests(unittest.TestCase):
 
 
 class DependencyTests(unittest.TestCase):
+    def test_candidate_uses_the_best_compatible_alternative_to_blocked_target(self):
+        inventory = [package("heron", "app", "1"), package("heron", "lib", "1")]
+        available = releases("heron", "lib", "1", "2", "2.1", "3") + [
+            release("heron", "app", "1", ("lib", None, "3")),
+        ]
+        risk = advisory("lib-risk", "heron", "lib", 90, (None, "2"))
+        snapshot = (
+            [deployment("d", inventory)],
+            available,
+            [risk],
+            [exposure("d", risk)],
+        )
+        self.assertEqual(plan(snapshot, 1), [upgrade("d", "heron", "lib", "2")])
+        self.assertEqual(
+            plan(snapshot, 1, "candidate"), [upgrade("d", "heron", "lib", "2.1")]
+        )
+
     def test_baseline_repeats_singletons_after_a_supporting_upgrade(self):
         inventory = [package("plain", name, "1.0.0") for name in ("app", "lib")]
         available = [
