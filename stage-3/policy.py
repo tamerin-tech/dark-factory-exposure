@@ -389,6 +389,9 @@ class _Maintenance:
         self.assigned: set[tuple[str, str, str]] = set()
         self.first_possible: dict[tuple[str, str, str], int] = {}
         self.complete_bundles: dict[tuple, dict | None] = {}
+        self.repair_shapes: dict[tuple, tuple] = {}
+        self.proposal_repairs: dict[tuple, tuple[int, dict | None]] = {}
+        self.deferred_walks: dict[str, dict] = {}
         self.exhausted = False
 
     @property
@@ -407,6 +410,7 @@ class _Maintenance:
 
     def add(self, deployment_id, bundle):
         self.context(deployment_id).apply(bundle)
+        self.repair_shapes.clear()
         for package, release in sorted(bundle.items()):
             key = (deployment_id, *package)
             slot = _slot_key(key, release.order)
@@ -439,7 +443,22 @@ class _Maintenance:
                 yield targets[index]
             index += 1
 
-    def _bundle(self, key, roots, budget=None, *, coverage=None):
+    def _repair_shape(self, deployment_id, package):
+        component = self.catalog.component(package)
+        key = (deployment_id, component)
+        if key not in self.repair_shapes:
+            context = self.context(deployment_id)
+            self.repair_shapes[key] = tuple(
+                (
+                    context.running.get(name),
+                    context.selected.get(name),
+                    tuple(self.shared.get(name, ())),
+                )
+                for name in component
+            )
+        return self.repair_shapes[key]
+
+    def _bundle(self, key, roots, *, coverage):
         deployment_id, package = key[0], key[1:]
         context = self.context(deployment_id)
         if package in context.selected:
@@ -448,20 +467,8 @@ class _Maintenance:
         def price(package, release):
             return self._price(deployment_id, package, release)
 
-        if coverage is None:
-            return context.smallest_bundle(
-                package, roots, price, self.remaining, budget=budget
-            )
         # Irrelevant packages and deployment IDs cannot change a repair in this component.
-        same_component = self.catalog.component(package)
-        shape = tuple(
-            (
-                context.running.get(name),
-                context.selected.get(name),
-                tuple(self.shared.get(name, ())),
-            )
-            for name in same_component
-        )
+        shape = self._repair_shape(deployment_id, package)
         signature = (package, coverage, shape, self.remaining)
         if signature not in self.complete_bundles:
             if len(self.complete_bundles) == 4096:
@@ -470,6 +477,28 @@ class _Maintenance:
                 package, roots, price, self.remaining
             )
         return self.complete_bundles[signature]
+
+    def _proposal_repair(self, key, release, budget):
+        deployment_id, package = key[0], key[1:]
+        # Proposals are searched before any bundles consume slots.
+        signature = (package, release, self._repair_shape(deployment_id, package))
+        cached = self.proposal_repairs.get(signature)
+        if cached is not None and cached[0] < budget[0]:
+            spent, bundle = cached
+            budget[0] -= spent
+            return bundle
+
+        def price(package, release):
+            return self._price(deployment_id, package, release)
+
+        initial = budget[0]
+        bundle = self.context(deployment_id).smallest_bundle(
+            package, (release,), price, self.remaining, budget=budget
+        )
+        # Only cache complete searches and charge their original node cost on a hit.
+        if budget[0]:
+            self.proposal_repairs[signature] = (initial - budget[0], bundle)
+        return bundle
 
     def _walk(self, opportunities):
         changed = set()
@@ -486,14 +515,17 @@ class _Maintenance:
         ) in opportunities:
             if full and not self.shared:
                 break
+            if key in self.assigned or deployment_id in self.deferred_walks:
+                continue
             package = key[1:]
-            if key in self.assigned or (full and package not in self.shared):
+            if full and package not in self.shared:
                 continue
             if package in blocked.get(deployment_id, ()):
                 continue
             context = self.context(deployment_id)
-            legal = context.legal_singletons(package)
-            if not legal or legal[-1] < self.first_possible[key]:
+            # An earlier release cannot close any ranked exposure for this package.
+            legal = context.legal_singletons(package, self.first_possible[key])
+            if not legal:
                 blocked.setdefault(deployment_id, set()).add(package)
                 continue
             if legal[-1] < first_fix:
@@ -530,31 +562,43 @@ class _Maintenance:
             packages.setdefault(deployment_id, set()).add(key[1:])
 
         def revisit(deployment_ids):
-            return merge(
-                *(
-                    per_deployment[dep]
-                    for dep in deployment_ids
-                    if not packages[dep] <= self.contexts[dep].selected.keys()
+            paid = self.shared.keys() if self.remaining == 0 else None
+            pending_walks = []
+            for deployment_id in deployment_ids:
+                remaining = (
+                    packages[deployment_id]
+                    - self.contexts[deployment_id].selected.keys()
                 )
-            )
+                if remaining and (paid is None or not remaining.isdisjoint(paid)):
+                    deferred = self.deferred_walks.pop(deployment_id, None)
+                    if deferred is not None:
+                        per_deployment[deployment_id] = _rank_exposures(
+                            self.day, deferred, self, defer_blocked=False
+                        )
+                    pending_walks.append(per_deployment[deployment_id])
+            return merge(*pending_walks)
 
         pending = opportunities
-        unassigned = None
+        bundle_opportunities = None
+        first_unassigned = 0
         while True:
             if self.remaining == 0 and not self.shared:
                 return
             changed = self._walk(pending)
             if changed:
                 # An unchanged deployment cannot gain a legal singleton as slots run out.
-                if unassigned is not None:
-                    for key in changed:
-                        unassigned.pop(key, None)
                 pending = revisit({key[0] for key in changed})
                 continue
-            if unassigned is None:
-                unassigned = self._bundle_opportunities(opportunities)
-            for opportunity in merge(*unassigned.values()):
-                _, deployment_id, _, key, installation, advisory, _ = opportunity
+            if bundle_opportunities is None:
+                bundle_opportunities = self._bundle_opportunities(opportunities)
+            for index in range(first_unassigned, len(bundle_opportunities)):
+                _, deployment_id, _, key, installation, advisory, _ = (
+                    bundle_opportunities[index]
+                )
+                if key in self.assigned:
+                    if index == first_unassigned:
+                        first_unassigned += 1
+                    continue
                 if self.remaining == 0 and key[1:] not in self.shared:
                     continue
                 bundle = self._bundle(
@@ -564,8 +608,6 @@ class _Maintenance:
                 )
                 if bundle is not None:
                     self.add(deployment_id, bundle)
-                    for package in bundle:
-                        unassigned.pop((deployment_id, *package), None)
                     pending = revisit((deployment_id,))
                     break
             else:
@@ -573,19 +615,20 @@ class _Maintenance:
                 return
 
     def _bundle_opportunities(self, opportunities):
-        unassigned: dict[tuple, list] = {}
+        ranked = []
         checked = set()
+        paid = self.shared.keys() if self.remaining == 0 else None
         # A bundle pass changes nothing before the first success. Equivalent exposure
         # ranges can therefore share that pass's search without changing its priority.
         for opportunity in opportunities:
             _, _, _, key, _, advisory, _ = opportunity
-            if key in self.assigned:
+            if key in self.assigned or (paid is not None and key[1:] not in paid):
                 continue
             signature = (key, advisory.spans)
             if signature not in checked:
                 checked.add(signature)
-                unassigned.setdefault(key, []).append(opportunity)
-        return unassigned
+                ranked.append(opportunity)
+        return ranked
 
     def _alternative_roots(self, key, installation, preferred):
         deployment_id, package = key[0], key[1:]
@@ -631,14 +674,14 @@ class _Maintenance:
             if context.needs_repairs({package: release}) == {}:
                 return {package: release}
             if budget[0]:
-                bundle = self._bundle(key, (release,), budget)
+                bundle = self._proposal_repair(key, release, budget)
                 if bundle is not None:
                     return bundle
         if budget[0]:
             for alternative in self._alternative_roots(
                 key, self.installations[key], release
             ):
-                bundle = self._bundle(key, (alternative,), budget)
+                bundle = self._proposal_repair(key, alternative, budget)
                 if bundle is not None:
                     return bundle
                 if budget[0] == 0:
@@ -689,6 +732,8 @@ class _Maintenance:
                 offers.setdefault(groups, {}).setdefault(
                     deployment_id, (package, bundle, gain)
                 )
+
+        self.proposal_repairs.clear()
 
         ranked = []
         for slots, group in offers.items():
@@ -759,13 +804,25 @@ class _Maintenance:
         return len(costs) == self.slots or self.exhausted
 
 
-def _rank_exposures(day, installed, plan):
+def _rank_exposures(day, installed, plan, *, defer_blocked=True):
     opportunities = []
     first_fixes: dict[tuple, int] = {}
-    by_deployment: dict[str, int] = {}
+    by_deployment: dict[str, dict] = {}
     for key, installation in installed.items():
         if key not in plan.assigned and installation.can_close:
-            by_deployment[key[0]] = by_deployment.get(key[0], 0) + 1
+            by_deployment.setdefault(key[0], {})[key] = installation
+    if defer_blocked:
+        for deployment_id, relevant in by_deployment.items():
+            if len(relevant) < 2:
+                continue
+            context = plan.context(deployment_id)
+            if not any(
+                installation.opened & ~installation.package.coverage[target]
+                for key, installation in relevant.items()
+                for target in context.legal_singletons(key[1:], installation.first)
+            ):
+                # Only a bundle can change this deployment before its first walk.
+                plan.deferred_walks[deployment_id] = relevant
     for key, installation in installed.items():
         if key in plan.assigned or not installation.can_close:
             continue
@@ -773,7 +830,9 @@ def _rank_exposures(day, installed, plan):
         if first >= end:
             continue
         minimum = end
-        single_package = by_deployment[key[0]] == 1
+        merge_coverage = (
+            len(by_deployment[key[0]]) == 1 or key[0] in plan.deferred_walks
+        )
         by_coverage: dict[tuple, tuple] = {}
         for advisory_id, advisory, fix_by in installation.exposures:
             lookup = (advisory, first)
@@ -788,6 +847,13 @@ def _rank_exposures(day, installed, plan):
                     * installation.criticality
                     * (5 if day > fix_by else 1)
                 )
+                if merge_coverage:
+                    previous = by_coverage.get(advisory.spans)
+                    if previous is not None and (-weight, advisory_id) >= (
+                        previous[0],
+                        previous[2],
+                    ):
+                        continue
                 opportunity = (
                     -weight,
                     key[0],
@@ -797,18 +863,15 @@ def _rank_exposures(day, installed, plan):
                     advisory,
                     first_fix,
                 )
-                if single_package:
-                    # With only one patchable package, a duplicate cannot become
-                    # legal after a different package changes in the same walk.
-                    previous = by_coverage.get(advisory.spans)
-                    if previous is None or opportunity[:3] < previous[:3]:
-                        by_coverage[advisory.spans] = opportunity
+                if merge_coverage:
+                    by_coverage[advisory.spans] = opportunity
                 else:
                     opportunities.append(opportunity)
         opportunities.extend(by_coverage.values())
         if minimum < end:
             plan.first_possible[key] = minimum
-    return sorted(opportunities)
+    opportunities.sort()
+    return opportunities
 
 
 def choose_upgrades(

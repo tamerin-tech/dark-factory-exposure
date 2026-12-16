@@ -465,6 +465,53 @@ class DependencyTests(unittest.TestCase):
             ],
         )
 
+    def test_cycle_reuses_shared_slots_for_every_deployment(self):
+        names = [f"ring-{index:02d}" for index in range(30)]
+        inventory = [package("wren", name, "1.0.0") for name in names]
+        available = []
+        for name, required in zip(names, names[1:] + names[:1]):
+            available.append(release("wren", name, "1.0.0", (required, None, "2.0.0")))
+            available.append(release("wren", name, "2.0.0", (required, "2.0.0", None)))
+        risks = [advisory(name, "wren", name, 90, (None, "2.0.0")) for name in names]
+        deployment_ids = ("a", "b")
+        snapshot = (
+            [deployment(dep, inventory) for dep in deployment_ids],
+            available,
+            risks,
+            [exposure(dep, risk) for dep in deployment_ids for risk in risks],
+        )
+        expected = [
+            upgrade(dep, "wren", name, "2.0.0")
+            for dep in deployment_ids
+            for name in names
+        ]
+        for mode in ("baseline", "candidate"):
+            with self.subTest(mode=mode):
+                self.assertEqual(plan(snapshot, 29, mode), [])
+                self.assertEqual(plan(snapshot, 31, mode), expected)
+
+    def test_bundle_restarts_the_singleton_walk_on_its_deployment(self):
+        inventory = [package("plain", name, "1.0.0") for name in "abcde"]
+        available = [release("plain", "c", "1.0.0")]
+        for name, required in (("a", "b"), ("b", "a"), ("d", "e"), ("e", "d")):
+            available.append(release("plain", name, "1.0.0", (required, None, "2.0.0")))
+            available.append(release("plain", name, "2.0.0", (required, "2.0.0", None)))
+        available.append(release("plain", "c", "2.0.0", ("b", "2.0.0", None)))
+        risks = [
+            advisory(name, "plain", name, severity, (None, "2.0.0"))
+            for name, severity in (("a", 90), ("d", 80), ("c", 70))
+        ]
+        snapshot = (
+            [deployment("dep", inventory)],
+            available,
+            risks,
+            [exposure("dep", risk) for risk in risks],
+        )
+        self.assertEqual(
+            plan(snapshot, 4),
+            [upgrade("dep", "plain", name, "2.0.0") for name in "abc"],
+        )
+
     def test_yanked_running_alias_still_imposes_its_requirements(self):
         inventory = [
             package("wren", "app", "1.0.0+scan"),
