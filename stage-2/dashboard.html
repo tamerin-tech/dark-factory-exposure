@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Exposure dashboard</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <main class="dashboard">
+    <header class="access-panel">
+      <h1>Exposure dashboard</h1>
+      <form id="access-form">
+        <div class="access-field">
+          <label for="ops-access">Ops token</label>
+          <input id="ops-access" data-testid="dashboard-token" type="text"
+                 autocomplete="off" autocapitalize="none" spellcheck="false">
+        </div>
+        <button type="submit" data-testid="dashboard-open">Open dashboard</button>
+      </form>
+    </header>
+
+    <p id="loading" class="feedback" role="status" hidden>Loading fleet…</p>
+    <p id="access-error" class="feedback error" data-testid="dashboard-error" role="alert" hidden>
+      Enter a valid ops token to view the fleet.
+    </p>
+    <p id="request-error" class="feedback error" role="alert" hidden>
+      The fleet could not be loaded. Try opening or refreshing the dashboard again.
+    </p>
+
+    <div id="fleet-actions" class="fleet-actions" hidden>
+      <div class="filter">
+        <label for="ecosystem">Ecosystem</label>
+        <select id="ecosystem" data-testid="exposures-ecosystem">
+          <option value="">All ecosystems</option>
+          <option value="plain">Plain</option>
+          <option value="wren">Wren</option>
+          <option value="heron">Heron</option>
+          <option value="crane">Crane</option>
+        </select>
+      </div>
+      <button type="button" class="secondary" data-testid="dashboard-refresh">Refresh fleet</button>
+    </div>
+
+    <div id="fleet" hidden>
+      <section aria-labelledby="summary-heading">
+        <h2 id="summary-heading">Fleet summary</h2>
+        <dl class="metrics">
+          <div><dt>Service day</dt><dd data-testid="summary-day"></dd></div>
+          <div><dt>Open exposures</dt><dd data-testid="summary-open-exposures"></dd></div>
+          <div><dt>Overdue</dt><dd data-testid="summary-overdue"></dd></div>
+          <div><dt>Exploited</dt><dd data-testid="summary-exploited-open"></dd></div>
+          <div><dt>Total exposure weight</dt><dd data-testid="summary-risk"></dd></div>
+        </dl>
+      </section>
+
+      <section class="exposure-section" aria-labelledby="exposure-heading">
+        <h2 id="exposure-heading">Open exposures</h2>
+        <p id="empty-list" class="feedback" hidden>No open exposures match this ecosystem.</p>
+        <table id="exposure-table" role="table" aria-labelledby="exposure-heading">
+          <thead role="rowgroup">
+            <tr role="row">
+              <th scope="col">Deployment and advisory</th>
+              <th scope="col">Package</th>
+              <th scope="col">Version</th>
+              <th scope="col">Fix-by day</th>
+              <th scope="col">State</th>
+            </tr>
+          </thead>
+          <tbody data-testid="exposures" role="rowgroup"></tbody>
+        </table>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
