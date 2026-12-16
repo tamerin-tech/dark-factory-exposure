@@ -335,6 +335,15 @@ class Contract(StageCase):
         self.assertEqual(answer, self.post(path, "scanner", dict(reversed(list(valid.items()))), key=key))
         self.assertEqual(day, self.state()["last_scan_day"])
 
+    def test_09_first_path_refusal_replays_when_path_appears(self):
+        path = "/advisories/future/exploited"
+        key, body = fresh(), {"day": 0}
+        first = self.ask("POST", path, "feed", body, key=key)
+        self.error(first, 404, "not_found")
+        self.post("/advisories", "feed", advisory("future", day=1), 201)
+        self.assertEqual(first, self.ask("POST", path, "feed", body, key=key))
+        self.assertIsNone(self.get("/advisories/future")["advisory"]["exploited_day"])
+
     def test_05_rotation_scoping_and_repeat_on_other_path(self):
         same_key = fresh()
         release_body = release()
@@ -621,12 +630,7 @@ class FailureBattery(StageCase):
                     self.error(self.ask("POST", "/_test/import", body=altered), 422, "validation_failed")
                     self.assertEqual(original["/summary"], self.get("/summary"))
         if OPTIONS.container:
-            for command in (("kill", "--signal", "KILL"), ("start",)):
-                reply = subprocess.run(
-                    ["docker", *command, OPTIONS.container], capture_output=True, check=False
-                )
-                self.assertEqual(0, reply.returncode, f"docker {command[0]} failed")
-            ready(self.service)
+            self.hard_restart()
             verify()
         self.reset(self.fixture)
         self.assertEqual(0, self.get("/summary")["open_exposures"])
@@ -649,13 +653,20 @@ class FailureBattery(StageCase):
         self.decoded(self.ask("POST", "/_test/import", body=exported), 204)
         verify()
         if OPTIONS.container:
-            for command in (("kill", "--signal", "KILL"), ("start",)):
-                reply = subprocess.run(
-                    ["docker", *command, OPTIONS.container], capture_output=True, check=False
-                )
-                self.assertEqual(0, reply.returncode, f"docker {command[0]} after import failed")
-            ready(self.service)
+            self.hard_restart()
             verify()
+
+    def hard_restart(self):
+        reply = subprocess.run(
+            ["docker", "kill", "--signal", "KILL", OPTIONS.container],
+            capture_output=True, check=False,
+        )
+        self.assertEqual(0, reply.returncode, "docker kill failed")
+        started = time.monotonic()
+        reply = subprocess.run(["docker", "start", OPTIONS.container], capture_output=True, check=False)
+        self.assertEqual(0, reply.returncode, "docker start failed")
+        elapsed = ready(self.service, started)
+        print(f"Hard restart first healthy response: {elapsed:.6f}s", flush=True)
 
     def test_04_capacity_and_simultaneous_conflicts(self):
         at_capacity = OPTIONS.group == "full"
@@ -664,10 +675,11 @@ class FailureBattery(StageCase):
         packages = 100 if at_capacity else 10
         versions = 30 if at_capacity else 2
         advisories = 600 if at_capacity else 30
-        self.reset(self.reset_body([
+        full_fixture = self.reset_body([
             deployment(f"rack-{n:03d}", teams[n % len(teams)], 3)
             for n in range(fleet)
-        ], teams))
+        ], teams)
+        self.reset(full_fixture)
         for package in range(packages):
             for version in range(versions):
                 self.post("/releases", "feed", release(f"p{package:03d}", f"0.0.{version}"), 201)
@@ -727,6 +739,19 @@ class FailureBattery(StageCase):
         self.assertEqual(expected_exposures, self.get("/summary")["open_exposures"])
         self.assertEqual(day, self.get("/summary")["day"])
         self.denied("/plans", "ops", {"day": day, "slots": 0}, 409, "already_planned")
+        if at_capacity:
+            self.assertEqual(500, len(self.exposures(limit=500)))
+            public_summary = self.get("/summary")
+            exported = self.get("/_test/export")
+            self.reset(full_fixture)
+            self.assertEqual(0, self.get("/summary")["open_exposures"])
+            self.decoded(self.ask("POST", "/_test/import", body=exported), 204)
+            if OPTIONS.container:
+                self.hard_restart()
+            self.assertEqual(public_summary, self.get("/summary"))
+            for (key, slots), answer in answers.items():
+                self.assertEqual(answer, self.ask("POST", "/plans", "ops",
+                                                 {"day": day, "slots": slots}, key=key))
 
     def test_05_baseline_policy(self):
         if not OPTIONS.baseline:
@@ -751,12 +776,13 @@ class FailureBattery(StageCase):
         ], plan["upgrades"])
 
 
-def ready(service):
-    started = time.monotonic()
+def ready(service, started=None):
+    if started is None:
+        started = time.monotonic()
     while time.monotonic() - started < 30:
         try:
             if service.request("GET", "/health")[0] == 200:
-                return
+                return time.monotonic() - started
         except (AssertionError, http.client.HTTPException):
             pass
         time.sleep(0.05)
