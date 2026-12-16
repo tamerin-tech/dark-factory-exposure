@@ -1,12 +1,10 @@
 import http.client
 import json
-import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier, Thread
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from core import Service
@@ -474,9 +472,7 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(exposures[0]["fix_by"], 7)
             return [upgrade]
 
-        with patch.dict(
-            sys.modules, {"policy": SimpleNamespace(choose_upgrades=choose)}
-        ):
+        with patch("core.choose_upgrades", choose):
             self.assertEqual(
                 self.request("POST", "/plans", "ops", {"day": 14, "slots": 1}, "plan"),
                 (201, {"plan": {"day": 14, "slots": 1, "upgrades": [upgrade]}}),

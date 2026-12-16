@@ -9,6 +9,7 @@ from threading import Lock
 from typing import Callable
 from urllib.parse import parse_qsl, unquote, urlsplit
 
+from policy import choose_upgrades
 from storage import Store, encode, open_archive, read_opened, read_records
 from validation import (
     ID,
@@ -555,8 +556,6 @@ class Service:
             conflict("already_planned", "A plan already exists for that day.")
         upgrades = []
         if slots and state.risk_by_deadline:
-            from policy import choose_upgrades
-
             exposures = [
                 state.exposure(deployment_id, advisory_id, opened_day, day)
                 for deployment_id in state.deployment_ids
