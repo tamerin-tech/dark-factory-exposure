@@ -44,7 +44,7 @@ def _spans(ecosystem, versions, ranges):
 @dataclass(eq=False)
 class _Advisory:
     weight: int
-    spans: list[tuple[int, int]]
+    spans: tuple[tuple[int, int], ...]
     flag: int
 
     def first_uncovered(self, start):
@@ -82,7 +82,9 @@ class _Package:
             exploited = exploited_day is not None and exploited_day <= day
             weight = advisory["severity"] * (10 if exploited else 1)
             flag = 1 << bit
-            self.advisories[advisory["advisory_id"]] = _Advisory(weight, spans, flag)
+            self.advisories[advisory["advisory_id"]] = _Advisory(
+                weight, tuple(spans), flag
+            )
             for start, stop in spans:
                 coverage_events[start] ^= flag
                 coverage_events[stop] ^= flag
@@ -382,6 +384,8 @@ class _Maintenance:
         self.used: set[tuple] = set()
         self.shared: dict[tuple[str, str], list[int]] = {}
         self.upgrades: list[dict] = []
+        self.assigned: set[tuple[str, str, str]] = set()
+        self.first_possible: dict[tuple[str, str, str], int] = {}
         self.complete_bundles: dict[tuple, dict | None] = {}
         self.exhausted = False
 
@@ -410,23 +414,26 @@ class _Maintenance:
                     index = bisect_left(self.catalog.orders[package], release.order)
                     insort(self.shared.setdefault(package, []), index)
             self.upgrades.append(_upgrade(key, release.version))
+            self.assigned.add(key)
 
     def _roots(self, key, installation, advisory):
         package = key[1:]
         targets = self.catalog.targets[package]
-        index = installation.first
+        first, end = self.context(key[0]).root_domain(package)
+        first = max(first, installation.first)
         if self.remaining == 0:
             if package[0] != "plain":
                 for index in self.shared.get(package, ()):
                     if (
-                        index >= installation.first
+                        first <= index < end
                         and advisory.first_uncovered(index) == index
                     ):
                         yield targets[index]
             return
-        while index < len(targets):
+        index = first
+        while index < end:
             index = advisory.first_uncovered(index)
-            if index < len(targets):
+            if index < end:
                 yield targets[index]
             index += 1
 
@@ -464,6 +471,8 @@ class _Maintenance:
 
     def _walk(self, opportunities):
         changed = set()
+        blocked: dict[str, set[tuple[str, str]]] = {}
+        full = self.remaining == 0
         for (
             _,
             deployment_id,
@@ -473,18 +482,21 @@ class _Maintenance:
             advisory,
             first_fix,
         ) in opportunities:
-            if self.remaining == 0 and not self.shared:
+            if full and not self.shared:
                 break
             package = key[1:]
-            if self.remaining == 0 and package not in self.shared:
+            if key in self.assigned or (full and package not in self.shared):
+                continue
+            if package in blocked.get(deployment_id, ()):
                 continue
             context = self.context(deployment_id)
-            if package in context.selected:
-                continue
             legal = context.legal_singletons(package)
-            if not legal or legal[-1] < first_fix:
+            if not legal or legal[-1] < self.first_possible[key]:
+                blocked.setdefault(deployment_id, set()).add(package)
                 continue
-            if self.remaining:
+            if legal[-1] < first_fix:
+                continue
+            if not full:
                 target = advisory.oldest_shared_fix(installation.first, legal)
             else:
                 shared = self.shared[package]
@@ -501,43 +513,77 @@ class _Maintenance:
                 self.add(
                     deployment_id, {package: self.catalog.targets[package][target]}
                 )
-                changed.add(deployment_id)
+                changed.add(key)
+                full = self.remaining == 0
+                blocked.pop(deployment_id, None)
         return changed
 
     def complete(self, opportunities):
         per_deployment: dict[str, list] = {}
+        packages: dict[str, set[tuple[str, str]]] = {}
         for opportunity in opportunities:
             per_deployment.setdefault(opportunity[1], []).append(opportunity)
+        for key in self.first_possible:
+            deployment_id = key[0]
+            packages.setdefault(deployment_id, set()).add(key[1:])
+
+        def revisit(deployment_ids):
+            return merge(
+                *(
+                    per_deployment[dep]
+                    for dep in deployment_ids
+                    if not packages[dep] <= self.contexts[dep].selected.keys()
+                )
+            )
+
         pending = opportunities
+        unassigned = None
         while True:
             if self.remaining == 0 and not self.shared:
                 return
             changed = self._walk(pending)
             if changed:
                 # An unchanged deployment cannot gain a legal singleton as slots run out.
-                pending = merge(*(per_deployment[dep] for dep in changed))
+                if unassigned is not None:
+                    for key in changed:
+                        unassigned.pop(key, None)
+                pending = revisit({key[0] for key in changed})
                 continue
-            checked = set()
-            for _, deployment_id, _, key, installation, advisory, _ in opportunities:
+            if unassigned is None:
+                unassigned = self._bundle_opportunities(opportunities)
+            for opportunity in merge(*unassigned.values()):
+                _, deployment_id, _, key, installation, advisory, _ = opportunity
                 if self.remaining == 0 and key[1:] not in self.shared:
                     continue
-                coverage = tuple(advisory.spans)
-                signature = (key, coverage)
-                if signature in checked:
-                    continue
-                checked.add(signature)
                 bundle = self._bundle(
                     key,
                     self._roots(key, installation, advisory),
-                    coverage=coverage,
+                    coverage=advisory.spans,
                 )
                 if bundle is not None:
                     self.add(deployment_id, bundle)
-                    pending = per_deployment[deployment_id]
+                    for package in bundle:
+                        unassigned.pop((deployment_id, *package), None)
+                    pending = revisit((deployment_id,))
                     break
             else:
                 self.exhausted = True
                 return
+
+    def _bundle_opportunities(self, opportunities):
+        unassigned: dict[tuple, list] = {}
+        checked = set()
+        # A bundle pass changes nothing before the first success. Equivalent exposure
+        # ranges can therefore share that pass's search without changing its priority.
+        for opportunity in opportunities:
+            _, _, _, key, _, advisory, _ = opportunity
+            if key in self.assigned:
+                continue
+            signature = (key, advisory.spans)
+            if signature not in checked:
+                checked.add(signature)
+                unassigned.setdefault(key, []).append(opportunity)
+        return unassigned
 
     def add_candidates(self, proposal):
         budget = [8192]
@@ -599,30 +645,55 @@ class _Maintenance:
         return len(costs) == self.slots or self.exhausted
 
 
-def _rank_exposures(day, installed, assigned=()):
+def _rank_exposures(day, installed, plan):
     opportunities = []
+    first_fixes: dict[tuple, int] = {}
+    by_deployment: dict[str, int] = {}
     for key, installation in installed.items():
-        if key in assigned or not installation.can_close:
+        if key not in plan.assigned and installation.can_close:
+            by_deployment[key[0]] = by_deployment.get(key[0], 0) + 1
+    for key, installation in installed.items():
+        if key in plan.assigned or not installation.can_close:
             continue
+        first, end = plan.context(key[0]).root_domain(key[1:])
+        if first >= end:
+            continue
+        minimum = end
+        single_package = by_deployment[key[0]] == 1
+        by_coverage: dict[tuple, tuple] = {}
         for advisory_id, advisory, fix_by in installation.exposures:
-            first_fix = advisory.first_uncovered(installation.first)
-            if first_fix < len(installation.package.releases):
+            lookup = (advisory, first)
+            if lookup not in first_fixes:
+                first_fixes[lookup] = advisory.first_uncovered(first)
+            first_fix = first_fixes[lookup]
+            if first_fix < end:
+                if first_fix < minimum:
+                    minimum = first_fix
                 weight = (
                     advisory.weight
                     * installation.criticality
                     * (5 if day > fix_by else 1)
                 )
-                opportunities.append(
-                    (
-                        -weight,
-                        key[0],
-                        advisory_id,
-                        key,
-                        installation,
-                        advisory,
-                        first_fix,
-                    )
+                opportunity = (
+                    -weight,
+                    key[0],
+                    advisory_id,
+                    key,
+                    installation,
+                    advisory,
+                    first_fix,
                 )
+                if single_package:
+                    # With only one patchable package, a duplicate cannot become
+                    # legal after a different package changes in the same walk.
+                    previous = by_coverage.get(advisory.spans)
+                    if previous is None or opportunity[:3] < previous[:3]:
+                        by_coverage[advisory.spans] = opportunity
+                else:
+                    opportunities.append(opportunity)
+        opportunities.extend(by_coverage.values())
+        if minimum < end:
+            plan.first_possible[key] = minimum
     return sorted(opportunities)
 
 
@@ -646,14 +717,9 @@ def choose_upgrades(
     plan = _Maintenance(day, slots, catalog, deployments, installed)
     if _valid(proposal, slots, installed):
         plan.add_candidates(proposal)
-        assigned = {
-            (deployment_id, *package)
-            for deployment_id, context in plan.contexts.items()
-            for package in context.selected
-        }
-        plan.complete(_rank_exposures(day, installed, assigned))
+        plan.complete(_rank_exposures(day, installed, plan))
         if plan.valid():
             return plan.upgrades
         plan = _Maintenance(day, slots, catalog, deployments, installed)
-    plan.complete(_rank_exposures(day, installed))
+    plan.complete(_rank_exposures(day, installed, plan))
     return plan.upgrades

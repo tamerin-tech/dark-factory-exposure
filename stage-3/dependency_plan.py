@@ -96,6 +96,7 @@ class Deployment:
         self.incoming: dict[Package, set[Package]] = {}
         self.start: dict[Package, int] = {}
         self.singletons: dict[Package, list[int]] = {}
+        self.hard_domains: dict[Package, tuple[int, int]] = {}
         for installed in packages:
             ecosystem = installed["ecosystem"]
             key = (ecosystem, installed["package"])
@@ -121,18 +122,33 @@ class Deployment:
             or self.running.get(package)
         )
 
-    def legal_singletons(self, package):
-        if package in self.singletons:
-            return self.singletons[package]
+    def _incoming_domain(self, package, *, fixed_only):
         orders = self.catalog.orders[package]
         first, end = self.start[package], len(orders)
         for source in self.incoming.get(package, ()):
+            if (
+                fixed_only
+                and source not in self.selected
+                and self.start[source] < len(self.catalog.orders.get(source, ()))
+            ):
+                continue
             requiring = self.selected.get(source) or self.running[source]
             lower, upper = requiring.requires[package]
             if lower is not None:
                 first = max(first, bisect_left(orders, lower))
             if upper is not None:
                 end = min(end, bisect_left(orders, upper))
+        return first, end
+
+    def root_domain(self, package):
+        if package not in self.hard_domains:
+            self.hard_domains[package] = self._incoming_domain(package, fixed_only=True)
+        return self.hard_domains[package]
+
+    def legal_singletons(self, package):
+        if package in self.singletons:
+            return self.singletons[package]
+        first, end = self._incoming_domain(package, fixed_only=False)
         targets = self.catalog.targets[package]
         legal = [
             index
@@ -206,6 +222,7 @@ class Deployment:
 
     def apply(self, bundle):
         self.singletons.clear()
+        self.hard_domains.clear()
         for package, release in bundle.items():
             for target in self.running[package].requires:
                 sources = self.incoming[target]
