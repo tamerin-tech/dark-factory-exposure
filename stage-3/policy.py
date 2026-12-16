@@ -2,8 +2,10 @@
 
 from bisect import bisect_left, bisect_right, insort
 from dataclasses import dataclass, field
+from heapq import merge
 from itertools import accumulate
 
+from dependency_plan import Catalog, Deployment
 from versions import parse_version
 
 
@@ -366,17 +368,292 @@ def _valid(upgrades, slots, installed):
     )
 
 
+class _Maintenance:
+    def __init__(self, day, slots, catalog, deployments, installations):
+        self.slots = slots
+        self.catalog = catalog
+        self.installations = installations
+        self.deployments = {
+            deployment["deployment_id"]: deployment
+            for deployment in deployments
+            if day % 7 in deployment["windows"]
+        }
+        self.contexts: dict[str, Deployment] = {}
+        self.used: set[tuple] = set()
+        self.shared: dict[tuple[str, str], list[int]] = {}
+        self.upgrades: list[dict] = []
+        self.complete_bundles: dict[tuple, dict | None] = {}
+        self.exhausted = False
+
+    @property
+    def remaining(self):
+        return self.slots - len(self.used)
+
+    def context(self, deployment_id):
+        if deployment_id not in self.contexts:
+            self.contexts[deployment_id] = Deployment(
+                self.catalog, self.deployments[deployment_id]["packages"]
+            )
+        return self.contexts[deployment_id]
+
+    def _price(self, deployment_id, package, release):
+        return int(_slot_key((deployment_id, *package), release.order) not in self.used)
+
+    def add(self, deployment_id, bundle):
+        self.context(deployment_id).apply(bundle)
+        for package, release in sorted(bundle.items()):
+            key = (deployment_id, *package)
+            slot = _slot_key(key, release.order)
+            if slot not in self.used:
+                self.used.add(slot)
+                if package[0] != "plain":
+                    index = bisect_left(self.catalog.orders[package], release.order)
+                    insort(self.shared.setdefault(package, []), index)
+            self.upgrades.append(_upgrade(key, release.version))
+
+    def _roots(self, key, installation, advisory):
+        package = key[1:]
+        targets = self.catalog.targets[package]
+        index = installation.first
+        if self.remaining == 0:
+            if package[0] != "plain":
+                for index in self.shared.get(package, ()):
+                    if (
+                        index >= installation.first
+                        and advisory.first_uncovered(index) == index
+                    ):
+                        yield targets[index]
+            return
+        while index < len(targets):
+            index = advisory.first_uncovered(index)
+            if index < len(targets):
+                yield targets[index]
+            index += 1
+
+    def _bundle(self, key, roots, budget=None, *, coverage=None):
+        deployment_id, package = key[0], key[1:]
+        context = self.context(deployment_id)
+        if package in context.selected:
+            return None
+
+        def price(package, release):
+            return self._price(deployment_id, package, release)
+
+        if coverage is None:
+            return context.smallest_bundle(
+                package, roots, price, self.remaining, budget=budget
+            )
+        # Irrelevant packages and deployment IDs cannot change a repair in this component.
+        same_component = self.catalog.component(package)
+        shape = tuple(
+            (
+                context.running.get(name),
+                context.selected.get(name),
+                tuple(self.shared.get(name, ())),
+            )
+            for name in same_component
+        )
+        signature = (package, coverage, shape, self.remaining)
+        if signature not in self.complete_bundles:
+            if len(self.complete_bundles) == 4096:
+                self.complete_bundles.clear()
+            self.complete_bundles[signature] = context.smallest_bundle(
+                package, roots, price, self.remaining
+            )
+        return self.complete_bundles[signature]
+
+    def _walk(self, opportunities):
+        changed = set()
+        for (
+            _,
+            deployment_id,
+            _,
+            key,
+            installation,
+            advisory,
+            first_fix,
+        ) in opportunities:
+            if self.remaining == 0 and not self.shared:
+                break
+            package = key[1:]
+            if self.remaining == 0 and package not in self.shared:
+                continue
+            context = self.context(deployment_id)
+            if package in context.selected:
+                continue
+            legal = context.legal_singletons(package)
+            if not legal or legal[-1] < first_fix:
+                continue
+            if self.remaining:
+                target = advisory.oldest_shared_fix(installation.first, legal)
+            else:
+                shared = self.shared[package]
+                target = advisory.oldest_shared_fix(installation.first, shared)
+                while target is not None:
+                    position = bisect_left(legal, target)
+                    if position == len(legal):
+                        target = None
+                        break
+                    if legal[position] == target:
+                        break
+                    target = advisory.oldest_shared_fix(legal[position], shared)
+            if target is not None:
+                self.add(
+                    deployment_id, {package: self.catalog.targets[package][target]}
+                )
+                changed.add(deployment_id)
+        return changed
+
+    def complete(self, opportunities):
+        per_deployment: dict[str, list] = {}
+        for opportunity in opportunities:
+            per_deployment.setdefault(opportunity[1], []).append(opportunity)
+        pending = opportunities
+        while True:
+            if self.remaining == 0 and not self.shared:
+                return
+            changed = self._walk(pending)
+            if changed:
+                # An unchanged deployment cannot gain a legal singleton as slots run out.
+                pending = merge(*(per_deployment[dep] for dep in changed))
+                continue
+            checked = set()
+            for _, deployment_id, _, key, installation, advisory, _ in opportunities:
+                if self.remaining == 0 and key[1:] not in self.shared:
+                    continue
+                coverage = tuple(advisory.spans)
+                signature = (key, coverage)
+                if signature in checked:
+                    continue
+                checked.add(signature)
+                bundle = self._bundle(
+                    key,
+                    self._roots(key, installation, advisory),
+                    coverage=coverage,
+                )
+                if bundle is not None:
+                    self.add(deployment_id, bundle)
+                    pending = per_deployment[deployment_id]
+                    break
+            else:
+                self.exhausted = True
+                return
+
+    def add_candidates(self, proposal):
+        budget = [8192]
+        for upgrade in proposal:
+            key = (upgrade["deployment_id"], upgrade["ecosystem"], upgrade["package"])
+            deployment_id, package = key[0], key[1:]
+            release = self.catalog.spelling[package][upgrade["version"]]
+            if self._price(deployment_id, package, release) > self.remaining:
+                continue
+            context = self.context(deployment_id)
+            if package in context.selected:
+                continue
+            if context.needs_repairs({package: release}) == {}:
+                self.add(deployment_id, {package: release})
+                continue
+            installation = self.installations[key]
+            target = installation.package.index[release.version]
+            if (
+                budget[0]
+                and installation.opened & ~installation.package.coverage[target]
+            ):
+                bundle = self._bundle(key, (release,), budget)
+                if bundle is not None:
+                    self.add(deployment_id, bundle)
+
+    def valid(self):
+        costs = set()
+        by_deployment: dict[str, dict] = {}
+        for upgrade in self.upgrades:
+            if not isinstance(upgrade, dict) or upgrade.keys() != {
+                "deployment_id",
+                "ecosystem",
+                "package",
+                "version",
+            }:
+                return False
+            if not all(isinstance(value, str) for value in upgrade.values()):
+                return False
+            key = (upgrade["deployment_id"], upgrade["ecosystem"], upgrade["package"])
+            if key[0] not in self.deployments:
+                return False
+            context = self.context(key[0])
+            package = key[1:]
+            release = self.catalog.spelling.get(package, {}).get(upgrade["version"])
+            running = context.running.get(package)
+            if release is None or running is None or release.order <= running.order:
+                return False
+            checked = by_deployment.setdefault(key[0], {})
+            if package in checked:
+                return False
+            checked[package] = release
+            costs.add(_slot_key(key, release.order))
+        if costs != self.used or len(costs) > self.slots:
+            return False
+        for deployment_id, context in self.contexts.items():
+            checked = by_deployment.get(deployment_id, {})
+            if checked != context.selected or context.needs_repairs(checked) != {}:
+                return False
+        return len(costs) == self.slots or self.exhausted
+
+
+def _rank_exposures(day, installed, assigned=()):
+    opportunities = []
+    for key, installation in installed.items():
+        if key in assigned or not installation.can_close:
+            continue
+        for advisory_id, advisory, fix_by in installation.exposures:
+            first_fix = advisory.first_uncovered(installation.first)
+            if first_fix < len(installation.package.releases):
+                weight = (
+                    advisory.weight
+                    * installation.criticality
+                    * (5 if day > fix_by else 1)
+                )
+                opportunities.append(
+                    (
+                        -weight,
+                        key[0],
+                        advisory_id,
+                        key,
+                        installation,
+                        advisory,
+                        first_fix,
+                    )
+                )
+    return sorted(opportunities)
+
+
 def choose_upgrades(
     day, slots, deployments, releases, advisories, exposures, *, policy
 ):
-    """Return a legal plan from eligible deployments and released targets."""
+    """Return only upgrades whose simultaneous application meets the plan rules."""
     if policy not in {"baseline", "candidate"}:
         raise ValueError(f"Unknown planning policy: {policy}")
     if slots == 0:
         return []
-    installed = _installed_on_day(day, deployments, releases, advisories, exposures)
-    if policy == "candidate":
-        proposal = _candidate(day, slots, installed)
+    targets = [row for row in releases if not row.get("yanked", False)]
+    installed = _installed_on_day(day, deployments, targets, advisories, exposures)
+    proposal = _candidate(day, slots, installed) if policy == "candidate" else None
+    if not any(row.get("requires") and row["day"] <= day for row in releases):
         if _valid(proposal, slots, installed):
             return proposal
-    return _baseline(day, slots, installed)
+        return _baseline(day, slots, installed)
+
+    catalog = Catalog(day, releases)
+    plan = _Maintenance(day, slots, catalog, deployments, installed)
+    if _valid(proposal, slots, installed):
+        plan.add_candidates(proposal)
+        assigned = {
+            (deployment_id, *package)
+            for deployment_id, context in plan.contexts.items()
+            for package in context.selected
+        }
+        plan.complete(_rank_exposures(day, installed, assigned))
+        if plan.valid():
+            return plan.upgrades
+        plan = _Maintenance(day, slots, catalog, deployments, installed)
+    plan.complete(_rank_exposures(day, installed))
+    return plan.upgrades

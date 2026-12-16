@@ -1,0 +1,280 @@
+"""Search and verify simultaneous upgrades on one deployment."""
+
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass
+
+from versions import parse_version
+
+
+Package = tuple[str, str]
+Bound = tuple | None
+Requirement = tuple[Bound, Bound]
+
+
+@dataclass(eq=False)
+class Release:
+    version: str
+    order: tuple
+    requires: dict[Package, Requirement]
+
+
+def holds(release, wanted):
+    if release is None:
+        return False
+    lower, upper = wanted
+    return (lower is None or lower <= release.order) and (
+        upper is None or release.order < upper
+    )
+
+
+class Catalog:
+    def __init__(self, day, releases):
+        self.all: dict[Package, dict[tuple, Release]] = {}
+        self.targets: dict[Package, list[Release]] = {}
+        self.spelling: dict[Package, dict[str, Release]] = {}
+        self.orders: dict[Package, list[tuple]] = {}
+        self.neighbors: dict[Package, set[Package]] = {}
+        self.components: dict[Package, tuple[Package, ...]] = {}
+        self.equivalents: dict[Release, tuple] = {}
+        thresholds: dict[Package, set[tuple]] = {}
+        for row in releases:
+            if row["day"] > day:
+                continue
+            ecosystem, name = row["ecosystem"], row["package"]
+            key = (ecosystem, name)
+            version = row["version"]
+            order = parse_version(ecosystem, version)
+            requires = {}
+            for requirement in row.get("requires", ()):
+                interval = requirement["range"]
+                lower, upper = interval["introduced"], interval["fixed"]
+                target = (ecosystem, requirement["package"])
+                bounds = (
+                    parse_version(ecosystem, lower) if lower is not None else None,
+                    parse_version(ecosystem, upper) if upper is not None else None,
+                )
+                requires[target] = bounds
+                thresholds.setdefault(target, set()).update(
+                    value for value in bounds if value is not None
+                )
+                self.neighbors.setdefault(key, set()).add(target)
+                self.neighbors.setdefault(target, set()).add(key)
+            release = Release(version, order, requires)
+            self.all.setdefault(key, {})[order] = release
+            if not row.get("yanked", False):
+                self.targets.setdefault(key, []).append(release)
+                self.spelling.setdefault(key, {})[version] = release
+        for key, targets in self.targets.items():
+            targets.sort(key=lambda release: release.order)
+            self.orders[key] = [release.order for release in targets]
+            breaks = sorted(thresholds.get(key, ()))
+            for release in targets:
+                self.equivalents[release] = (
+                    bisect_right(breaks, release.order),
+                    tuple(sorted(release.requires.items())),
+                )
+
+    def component(self, package):
+        if package not in self.components:
+            seen = {package}
+            pending = [package]
+            while pending:
+                more = self.neighbors.get(pending.pop(), set()) - seen
+                pending.extend(more)
+                seen.update(more)
+            component = tuple(sorted(seen))
+            for name in component:
+                self.components[name] = component
+        return self.components[package]
+
+
+class Deployment:
+    def __init__(self, catalog, packages):
+        self.catalog = catalog
+        self.running: dict[Package, Release] = {}
+        self.selected: dict[Package, Release] = {}
+        self.incoming: dict[Package, set[Package]] = {}
+        self.start: dict[Package, int] = {}
+        self.singletons: dict[Package, list[int]] = {}
+        for installed in packages:
+            ecosystem = installed["ecosystem"]
+            key = (ecosystem, installed["package"])
+            order = parse_version(ecosystem, installed["version"])
+            # The live API supplies the catalog entry, even for yanked versions.
+            release = catalog.all.get(key, {}).get(order)
+            if release is None:
+                release = Release(installed["version"], order, {})
+            self.running[key] = release
+            self.start[key] = bisect_right(catalog.orders.get(key, ()), order)
+            for target in release.requires:
+                self.incoming.setdefault(target, set()).add(key)
+
+    def newer(self, package):
+        if package in self.selected or package not in self.running:
+            return ()
+        return self.catalog.targets.get(package, [])[self.start[package] :]
+
+    def _version(self, package, added):
+        return (
+            added.get(package)
+            or self.selected.get(package)
+            or self.running.get(package)
+        )
+
+    def legal_singletons(self, package):
+        if package in self.singletons:
+            return self.singletons[package]
+        orders = self.catalog.orders[package]
+        first, end = self.start[package], len(orders)
+        for source in self.incoming.get(package, ()):
+            requiring = self.selected.get(source) or self.running[source]
+            lower, upper = requiring.requires[package]
+            if lower is not None:
+                first = max(first, bisect_left(orders, lower))
+            if upper is not None:
+                end = min(end, bisect_left(orders, upper))
+        targets = self.catalog.targets[package]
+        legal = [
+            index
+            for index in range(first, end)
+            if all(
+                holds(self.selected.get(target) or self.running.get(target), required)
+                for target, required in targets[index].requires.items()
+            )
+        ]
+        self.singletons[package] = legal
+        return legal
+
+    def _compatible_with_fixed(self, package, release, added):
+        for target, requirement in release.requires.items():
+            if target not in self.running:
+                return False
+            fixed = added.get(target) or self.selected.get(target)
+            if fixed is not None and not holds(fixed, requirement):
+                return False
+        for source, fixed in added.items():
+            if package in fixed.requires and not holds(
+                release, fixed.requires[package]
+            ):
+                return False
+        for source in self.incoming.get(package, ()):
+            fixed = self.selected.get(source)
+            if fixed is not None and not holds(release, fixed.requires[package]):
+                return False
+        return True
+
+    def needs_repairs(self, added):
+        """Return forced upgrades, or None when a requirement cannot be repaired."""
+        forced: dict[Package, list[tuple]] = {}
+        for source, release in added.items():
+            for target, requirement in release.requires.items():
+                if holds(self._version(target, added), requirement):
+                    continue
+                if (
+                    target in added
+                    or target in self.selected
+                    or target not in self.running
+                ):
+                    return None
+                forced.setdefault(target, []).append((None, requirement))
+
+        for target, release in added.items():
+            for source in self.incoming.get(target, ()):
+                if source in added:
+                    continue
+                requiring = self.selected.get(source) or self.running[source]
+                wanted = requiring.requires[target]
+                if holds(release, wanted):
+                    continue
+                if source in self.selected:
+                    return None
+                forced.setdefault(source, []).append((target, release))
+        return forced
+
+    def _repair_choices(self, package, constraints, added, price, remaining):
+        for release in self.newer(package):
+            if price(package, release) > remaining:
+                continue
+            if all(
+                holds(release, value)
+                if target is None
+                else target not in release.requires
+                or holds(value, release.requires[target])
+                for target, value in constraints
+            ) and self._compatible_with_fixed(package, release, added):
+                yield release
+
+    def apply(self, bundle):
+        self.singletons.clear()
+        for package, release in bundle.items():
+            for target in self.running[package].requires:
+                sources = self.incoming[target]
+                sources.remove(package)
+                if not sources:
+                    del self.incoming[target]
+            for target in release.requires:
+                self.incoming.setdefault(target, set()).add(package)
+            self.selected[package] = release
+
+    def smallest_bundle(self, package, roots, price, remaining, *, budget=None):
+        """Repair any new incompatibility until the whole set is simultaneously legal."""
+        smallest: dict[Package, Release] | None = None
+
+        def search(added, left):
+            nonlocal smallest
+            if budget is not None:
+                if budget[0] == 0:
+                    return
+                budget[0] -= 1
+            if smallest is not None and len(added) >= len(smallest):
+                return
+            forced = self.needs_repairs(added)
+            if forced is None:
+                return
+            if not forced:
+                smallest = added.copy()
+                return
+            if smallest is not None and len(added) + len(forced) >= len(smallest):
+                return
+
+            # Each violation has a fixed endpoint. The other must move in any completion.
+            chosen, alternatives = None, None
+            for key, constraints in sorted(forced.items()):
+                choices = list(
+                    self._repair_choices(key, constraints, added, price, left)
+                )
+                if not choices:
+                    return
+                if alternatives is None or len(choices) < len(alternatives):
+                    chosen, alternatives = key, choices
+            tried = set()
+            for release in alternatives or ():
+                cost = price(chosen, release)
+                if budget is None:
+                    signature = (self.catalog.equivalents[release], cost)
+                    if signature in tried:
+                        continue
+                    tried.add(signature)
+                added[chosen] = release
+                search(added, left - cost)
+                del added[chosen]
+                if budget is not None and budget[0] == 0:
+                    break
+
+        tried_roots = set()
+        for release in roots:
+            cost = price(package, release)
+            if cost > remaining:
+                continue
+            if budget is None:
+                # All requirements see these releases identically at the same slot cost.
+                signature = (self.catalog.equivalents[release], cost)
+                if signature in tried_roots:
+                    continue
+                tried_roots.add(signature)
+            search({package: release}, remaining - cost)
+            if (smallest is not None and len(smallest) == 1) or (
+                budget is not None and budget[0] == 0
+            ):
+                break
+        return smallest
