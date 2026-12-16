@@ -99,6 +99,7 @@ class Timeline:
             dict
         )
         self.inventory_entries: dict[tuple[str, str, str], tuple[Package, str]] = {}
+        self.coverage_cache: dict[tuple[Package, str, int], int] = {}
 
     @classmethod
     def load(cls, database, metadata):
@@ -232,6 +233,22 @@ class Timeline:
                 result[advisory_id] = until
         return result
 
+    def covered_package(self, state, package, version, phase, active):
+        if version is None or not phase:
+            return 0
+        key = package, version, phase
+        if key not in self.coverage_cache:
+            if len(self.coverage_cache) >= 32768:
+                self.coverage_cache.clear()
+            parsed = parse_version(package[0], version)
+            self.coverage_cache[key] = sum(
+                state.advisory_bits[advisory_id]
+                for advisory_id in state.advisories_by_package[package]
+                if (revision := active[advisory_id]) is not None
+                and contains(revision.ranges, parsed)
+            )
+        return self.coverage_cache[key]
+
     def correct_openings(self, state, deployment_id, start):
         frontier = state.day
         opening = OpeningDays(
@@ -243,6 +260,12 @@ class Timeline:
             advisory_id: self.advisory_at(advisory_id, start - 1)
             for advisory_id in state.advisories
         }
+        phases: dict[Package, int] = defaultdict(int)
+        for revision in active.values():
+            if revision is not None:
+                phases[revision.package] = max(
+                    phases[revision.package], revision.sequence
+                )
 
         def covered(mask, advisory_id, revision, version):
             bit = state.advisory_bits[advisory_id]
@@ -273,16 +296,14 @@ class Timeline:
                         new = new_inventory.get(package)
                         if inventory.get(package) == new:
                             continue
-                        version = (
-                            parse_version(package[0], new) if new is not None else None
+                        current &= ~state.package_masks[package]
+                        current |= self.covered_package(
+                            state, package, new, phases[package], active
                         )
-                        for advisory_id in state.advisories_by_package[package]:
-                            current = covered(
-                                current, advisory_id, active[advisory_id], version
-                            )
                     inventory = new_inventory
                 else:
                     active[event.advisory_id] = event
+                    phases[event.package] = event.sequence
                     running = inventory.get(event.package)
                     version = (
                         parse_version(event.package[0], running)

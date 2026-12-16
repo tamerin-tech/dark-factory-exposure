@@ -104,6 +104,7 @@ class State:
         self.advisory_order: list[str] = []
         self.advisory_bits: dict[str, int] = {}
         self.ecosystem_masks = defaultdict(int)
+        self.package_masks = defaultdict(int)
         self.ranges = {}
         self.fix_intervals = {}
         self.opened = {}
@@ -217,6 +218,7 @@ class State:
         self.advisory_order.append(advisory_id)
         self.advisory_bits[advisory_id] = bit
         self.ecosystem_masks[package[0]] |= bit
+        self.package_masks[package] |= bit
         self.ranges[advisory_id] = (
             compile_ranges(package[0], advisory["ranges"])
             if advisory["withdrawn_day"] is None
