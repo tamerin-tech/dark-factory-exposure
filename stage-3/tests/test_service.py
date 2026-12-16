@@ -763,7 +763,7 @@ class ServiceTests(unittest.TestCase):
         graph = {
             "api": [dependency("bridge")],
             "bridge": [dependency("lib-a", "2.0.0")],
-            "lib-a": [],
+            "lib-a": [dependency("bridge")],
             "worker": [dependency("lib-a")],
             "cycle-a": [dependency("cycle-b")],
             "cycle-b": [dependency("cycle-a")],
@@ -868,6 +868,7 @@ class ServiceTests(unittest.TestCase):
             ],
             200,
         )
+        scan(5, "1.0.0", "1.0.0", "different-provenance")
         self.assert_error(self.scan(100, "7.0.0"), 409, "unknown_release")
         self.assertEqual(self.release("3.0.0", day=20)[0], 201)
 
@@ -900,6 +901,10 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(
             (new["via"], new["opened_day"], new["fix_by"]), (["lib-a"], 2, 9)
         )
+        changed = get("/exposures?as_of=5")["exposures"][0]
+        self.assertEqual(
+            (changed["via"], changed["opened_day"], changed["fix_by"]), (["api"], 2, 9)
+        )
         self.assertEqual(get("/summary?as_of=1")["risk"], 270)
         self.assertEqual(checks["/summary?as_of=3"]["risk"], 450)
         self.assertEqual(get("/summary?as_of=9")["risk"], 4500)
@@ -920,6 +925,9 @@ class ServiceTests(unittest.TestCase):
                 self.request("GET", path, "ops"), 422, "validation_failed"
             )
 
+        large_day = 2**80 + 13
+        self.assertEqual(self.release("4.0.0", day=large_day)[0], 201)
+        self.assertEqual(get(f"/summary?as_of={large_day - 1}")["day"], large_day - 1)
         snapshot = get("/_test/export")
         self.stop()
         self.start()
