@@ -24,12 +24,12 @@ All prior specification rows apply unless amended below. [Stage 3 close](s3-clos
 | Earlier IDs | Stage 4 treatment |
 | --- | --- |
 | O1.1–2, O1.5 and O1.901–907 | Amended by O4.301–309, O4.401–405 and O4.606–608. Recompute installed and covered state by effective moment. A continuous exposure keeps its opening day while its fix-by follows the advisory's applicable severity. Accepted exposures have no overdue flag or weight during acceptance. |
-| O1.3–4, O2.301–304, O3.301–303 | Same eligibility and simultaneous bundle constraints. O4.609 excludes currently accepted exposures from the closure requirement. Verify actual state only from scans even when a planned upgrade fails by O4.701–702. |
+| O1.3–4, O2.301–304, O3.301–305 | Same eligibility and simultaneous bundle constraints, including the concrete three-package example. O4.609 excludes currently accepted exposures from the closure requirement. Verify actual state only from scans even when a planned upgrade fails by O4.701–702. |
 | O1.301–305 and O1.406 | Amended by O4.401–405 for a scan's limited tardiness and by O4.804 for the Stage 3 import floor. All other mutation date checks continue. Accepted late scans do not reduce the highest day. |
 | O1.501 and O1.504, O1.506–507 | Existing roles continue with feed advisory amendments and withdrawals, and team/ops acceptance of risk. Own-deployment concealment applies. |
 | O1.701–708 | Amended by O4.101–109 and O4.201–204. Advisory records add amendment and withdrawal fields and exploited day can be before the flag request. |
 | O1.801–807 and O3.409–412 | Current and historical deployment reads follow effective scan dates and same-date acceptance order, and present last_scan_day is the highest scan date. |
-| O1.908–912, O1.1101–1105, O2.109–110, O3.401–406 and O3.408 | O4.301–309, O4.501–504 and O4.606–608 add revised history, a knowledge cutoff, and accepted risk. Existing filters and cursor/validation order continue. |
+| O1.908–912, O1.1101–1106, O2.109–110, O3.401–406 and O3.408 | O4.301–309, O4.501–504 and O4.606–608 add revised history, a knowledge cutoff and accepted risk. Existing filters, cursor/validation order and daily loss calculations continue with the revised weights. |
 | O1.1201–1207 | Amended to cover advisory amendments, withdrawals and acceptances, plus the optional flag `since`. Earlier wire response bytes remain exact. |
 | O1.1301–1305, O2.601–603 and O3.501–506 | O4.801–805 add actual Stage 3 imports with new scan and known floors. Keep continued predecessor and native transfer behavior, including direct Stage 1 history and Stage 2's as_of floor. |
 | O1.1401–1404, O2.801–804 and O3.601–606 | O4.901 excludes accepted exposures from the Stage 3 baseline ranking and bundle walks. |
@@ -125,3 +125,18 @@ All prior specification rows apply unless amended below. [Stage 3 close](s3-clos
 | H4.14 | Once all seats finish and final offline check agrees, commit the final four-stage report and post it to every seat as the last room message. | Lead | Verify evidence on main and final chat delivery. |
 
 No checker-derived requirements or Stage 4 verdicts at opening.
+
+
+## Examiner audit amendments
+
+Examiner audited all 49 specification rows and 14 house rows in [verification/s4/ledger-audit.md](../verification/s4/ledger-audit.md) at `db39f30cd451459be6422ff63bfeb2c45f08c0dc`. The independent suite `b15cef80494f91f6cd9b1e01dce18c088a6ad1a3` predates product inspection. The gate repeats exact tree and pure-copy checks, including the copy's 18 additions.
+
+- O4.101–109 and O1.406, O1.1201–1207 exercise each amendment shape, role and path priority, replay before stale or withdrawn state, and withdrawal precedence on an advisory already flagged.
+- O4.201–204 compare ordinary and known histories across late exploit discovery. A refused future request neither raises the highest accepted day nor creates a knowledge cutoff.
+- O4.301–309, O4.401–405 and O3.409–412 cover event order, same-day rescans, late boundary 14 versus 15, current high scan day, exact historical spelling and all severity tiers.
+- O4.501–504 confirm the first accepted later-day request cuts off recording order even if a subsequent scan has an earlier effective day. Check bounds and validation priority with paging, filters and current caller scope.
+- O4.601–609 and O1.1101–1106 verify inclusive overlapping acceptances, maximum accepted_until, continuity through reopen, retained open/exploited counts, and zero overdue and weight while accepted. Exercise scoped 50-way conflicts and replay after SIGKILL.
+- O4.609 and O4.901 permit a package with an accepted exposure to support a legal bundle closing another unaccepted exposure. Check the concrete Stage 3 bundle and the 30-package ring.
+- O4.801–805 preserve all genuine predecessor and native archive behavior. Stage 3 donor scan and known floors coexist with any inherited Stage 2 as_of floor. Exercise an intermediate Stage 3 import of Stage 2 so the two floors differ, and confirm direct Stage 1 ordinary history survives.
+- H4.7 and H4.10 use Standard, Shared, Staggered and Interrupted at the profile-specific largest size and default. The gate verifies 24 audited HTTP runs with fresh post-pin seeds, including ordered known-prefix reads. Capture raw losses, scores and latency per profile.
+- H4.8–14 include isolated verification across all four suites, continued browser and sample load, disposable fault catches and the final separate fresh-main offline check after the close record.
