@@ -121,6 +121,7 @@ class _Installation:
     accepted: int = 0
     exposures: list = field(default_factory=list)
     acceptances: list[_Advisory] = field(default_factory=list)
+    preferred_fix: tuple[int, int] | None = None
 
     @property
     def can_close(self):
@@ -348,6 +349,7 @@ def _candidate(day, slots, installed):
             current_risk += 4 * sum(advisory.weight for advisory in overdue)
             fixes[profile] = _best_fix(installation, overdue, current_risk)
         gain, target = fixes[profile]
+        installation.preferred_fix = gain, target
         slot_key = _slot_key(key, target)
         bundles.setdefault(slot_key, []).append((key, gain * installation.criticality))
 
@@ -400,11 +402,14 @@ def _valid(upgrades, slots, installed):
 
 
 class _Maintenance:
-    def __init__(self, day, slots, catalog, deployments, installations):
+    def __init__(
+        self, day, slots, catalog, deployments, installations, *, compatible=False
+    ):
         self.day = day
         self.slots = slots
         self.catalog = catalog
         self.installations = installations
+        self.compatible = compatible
         self.deployments = {
             deployment["deployment_id"]: deployment
             for deployment in deployments
@@ -429,7 +434,9 @@ class _Maintenance:
     def context(self, deployment_id):
         if deployment_id not in self.contexts:
             self.contexts[deployment_id] = Deployment(
-                self.catalog, self.deployments[deployment_id]["packages"]
+                self.catalog,
+                self.deployments[deployment_id]["packages"],
+                compatible=self.compatible,
             )
         return self.contexts[deployment_id]
 
@@ -721,6 +728,10 @@ class _Maintenance:
         for package, release in bundle.items():
             installation = self.installations[(deployment_id, *package)]
             target = installation.package.index[release.version]
+            preferred = installation.preferred_fix
+            if preferred is not None and preferred[1] == target:
+                gain += preferred[0] * installation.criticality
+                continue
             coverage = installation.package.coverage[target]
             old_risk, new_risk = 0, installation.package.risk[target]
             new_risk -= sum(
@@ -756,12 +767,15 @@ class _Maintenance:
                 continue
             gain = self._bundle_gain(deployment_id, bundle)
             if gain > 0:
-                groups = tuple(
-                    sorted(
-                        _slot_key((deployment_id, *name), move.order)
-                        for name, move in bundle.items()
+                if len(bundle) == 1:
+                    groups = (_slot_key(key, bundle[package].order),)
+                else:
+                    groups = tuple(
+                        sorted(
+                            _slot_key((deployment_id, *name), move.order)
+                            for name, move in bundle.items()
+                        )
                     )
-                )
                 offers.setdefault(groups, {}).setdefault(
                     deployment_id, (package, bundle, gain)
                 )
@@ -771,7 +785,8 @@ class _Maintenance:
         ranked = []
         for slots, group in offers.items():
             gain = sum(offer[2] for offer in group.values())
-            ranked.append((-Fraction(gain, len(slots)), -gain, slots))
+            rank = -gain if len(slots) == 1 else -Fraction(gain, len(slots))
+            ranked.append((rank, -gain, slots))
         for _, _, slots in sorted(ranked):
             for deployment_id, (package, bundle, _) in offers[slots].items():
                 context = self.context(deployment_id)
@@ -924,14 +939,22 @@ def choose_upgrades(
         return _baseline(day, slots, installed)
 
     catalog = Catalog(day, releases)
-    if policy == "baseline" and catalog.requirements_always_hold(deployments, day):
+    valid_proposal = _valid(proposal, slots, installed)
+    compatible = (
+        policy == "baseline" or valid_proposal
+    ) and catalog.requirements_always_hold(deployments, day)
+    if policy == "baseline" and compatible:
         return _baseline(day, slots, installed)
-    plan = _Maintenance(day, slots, catalog, deployments, installed)
-    if _valid(proposal, slots, installed):
+    plan = _Maintenance(
+        day, slots, catalog, deployments, installed, compatible=compatible
+    )
+    if valid_proposal:
         plan.add_candidates(proposal)
         plan.complete(_rank_exposures(day, installed, plan))
         if plan.valid():
             return plan.upgrades
-        plan = _Maintenance(day, slots, catalog, deployments, installed)
+        plan = _Maintenance(
+            day, slots, catalog, deployments, installed, compatible=compatible
+        )
     plan.complete(_rank_exposures(day, installed, plan))
     return plan.upgrades
