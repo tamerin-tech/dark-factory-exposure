@@ -132,3 +132,14 @@ The separate full plan archive held all 180 plan days in 1,906,102 bytes. Sample
 The timed exact-revision checks ran from 16:37:48 to 17:35:45 UTC, a wall time of 57 minutes 57 seconds including time queued on the heavy lock. Completion was 171 minutes 8 seconds after Stage 4 opened. Product work ended within its 120-minute cutoff.
 
 All independent commands ran from `/srv/df/b/starfield-buildathon-2026` under `/srv/df/b/band-work/locks/heavy.lock` with bytecode writes disabled. The named acceptance command used `--repo /srv/df/b/band-work/scratch/examiner/s4-t2-10f1a84 --stage 4 --mode isolated`. The independent runner used the four product folders in that clone and the recorded seeds. Its `contracts` and `workloads` phases ran separately. The 180-day capacity runs used Builder's `stage4_capacity.py` and `stage3_ring.py` against the clone-built image, and the plan archive used `stage4_plan_archive.py --policy candidate --days 5`. The exact check logs, status files and timing markers use the prefix `/srv/df/b/band-work/scratch/examiner/s4-t2-10f1a84-`.
+
+## Post-acceptance fault comparison
+
+Both mutations ran in throwaway copies of the accepted product. The comparison finished in 65.494 s within the 120 s budget and exited 0.
+
+| Seeded change | IDs | Supplied isolated suites | Independent check |
+| --- | --- | --- | --- |
+| Allow only 13 days of late scans | O4.401–402 | Suite 4 caught one failure. Suites 1–3 passed. | Caught by the 14-day scan and accepted-prefix fixture. |
+| Exclude the acceptance end day from exposure records | O4.606–608 | All four suites passed. | Caught by the explicit final-day acceptance and overdue assertions. |
+
+The product and frozen predecessors retain their accepted trees. The raw comparison is `/srv/df/b/band-work/scratch/examiner/s4-t2-10f1a84-faults.log`.
