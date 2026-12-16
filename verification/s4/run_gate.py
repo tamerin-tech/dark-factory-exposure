@@ -18,6 +18,7 @@ def arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     for stage in range(1, 5):
         parser.add_argument(f"--stage{stage}-directory", required=True, type=Path)
+    parser.add_argument("--pre-plan-directory", type=Path)
     parser.add_argument("--tier", type=int, choices=(1, 2), required=True)
     parser.add_argument(
         "--phase", choices=("all", "contracts", "workloads"), default="all"
@@ -47,6 +48,10 @@ def main():
     network = f"{name}-internal"
     stages = (4,) if args.phase == "workloads" else (1, 2, 3, 4)
     images = {stage: f"{name}:stage{stage}" for stage in stages}
+    directories = {stage: getattr(args, f"stage{stage}_directory") for stage in stages}
+    if args.pre_plan_directory:
+        images["pre-plan"] = f"{name}:pre-plan"
+        directories["pre-plan"] = args.pre_plan_directory
     flags = ("--pull", "--no-cache") if args.tier == 2 else ()
     results = []
     try:
@@ -57,7 +62,7 @@ def main():
                 *flags,
                 "--tag",
                 image,
-                str(getattr(args, f"stage{stage}_directory")),
+                str(directories[stage]),
                 capture=False,
             )
             print(
@@ -80,6 +85,8 @@ def main():
                     donors.extend(
                         (f"--stage{stage}-url", start(f"stage{stage}", stage))
                     )
+                if args.pre_plan_directory:
+                    donors.extend(("--pre-plan-url", start("pre-plan", "pre-plan")))
                 battery = [
                     str(HERE / "http_suite.py"),
                     candidate,
