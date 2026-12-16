@@ -325,13 +325,14 @@ def main():
     parser.add_argument("url")
     parser.add_argument("--screenshot-dir", type=Path)
     parser.add_argument("--browser", help="Chromium executable path if supplied separately")
+    parser.add_argument("--smoke", action="store_true", help="run the desktop keyboard checks")
     args = parser.parse_args()
     if args.screenshot_dir:
         args.screenshot_dir.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=args.browser)
         try:
-            for width, height, method in VIEWPORTS:
+            for width, height, method in (VIEWPORTS[:1] if args.smoke else VIEWPORTS):
                 scenario(browser, args.url, width, height, method, args.screenshot_dir)
         finally:
             browser.close()
