@@ -358,6 +358,9 @@ class Contract(s1.StageCase):
         self.post("/deployments/D:a/changes", "ops", {"day": 31, "criticality": 4})
         self.summary(30, 2, 14250, overdue=1, exploited=2)
         self.summary(31, 2, 28500, overdue=2, exploited=2)
+        final = self.exposures(as_of=30, deployment_id="D.z")[0]
+        self.assertEqual(30, final["accepted_until"])
+        self.assertFalse(final["overdue"])
         self.assertIsNone(self.exposures(deployment_id="D.z")[0]["accepted_until"])
 
     def test_07_failed_plan_leaves_inventory_until_next_observed_scan(self):
