@@ -1,0 +1,743 @@
+import base64
+import hashlib
+import http.client
+import json
+import tempfile
+import unittest
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+from threading import Barrier, Thread
+from unittest.mock import patch
+
+from core import Service
+from server import ExposureServer
+from storage import LEGACY_FORMAT, Store, encode
+
+
+def fixture_token(caller):
+    return f"fixture/{caller}"
+
+
+def reset_data():
+    return {
+        "teams": [
+            {"team_id": team, "token": fixture_token(team)} for team in ("red", "blue")
+        ],
+        "deployments": [
+            {
+                "deployment_id": deployment,
+                "team_id": team,
+                "criticality": 3,
+                "windows": [0, 2, 6],
+            }
+            for deployment, team in (("d.b", "blue"), ("d.a", "red"))
+        ],
+        **{f"{role}_token": fixture_token(role) for role in ("feed", "scanner", "ops")},
+    }
+
+
+class ServiceTests(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.filename = Path(directory) / "state.db"
+        self.start()
+        self.addCleanup(self.stop)
+        self.assertEqual(
+            self.request("POST", "/_test/reset", body=reset_data()), (204, None)
+        )
+
+    def start(self):
+        self.service = Service(self.filename)
+        self.server = ExposureServer(("127.0.0.1", 0), self.service)
+        self.port = self.server.server_address[1]
+        self.thread = Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.01}
+        )
+        self.thread.start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join()
+        self.service.store.db.close()
+
+    def request(self, method, path, caller=None, body=None, key=None, *, raw=False):
+        headers = {}
+        if caller is not None:
+            headers["Authorization"] = f"Bearer {fixture_token(caller)}"
+        if key is not None:
+            headers["Idempotency-Key"] = key
+        data = (
+            body
+            if isinstance(body, bytes) or body is None
+            else json.dumps(body).encode()
+        )
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            connection.request(method, path, body=data, headers=headers)
+            response = connection.getresponse()
+            payload = response.read()
+            if raw:
+                return response.status, payload
+            return response.status, json.loads(payload) if payload else None
+        finally:
+            connection.close()
+
+    def release(self, version, day=0, package="lib-a"):
+        body = {"package": package, "version": version, "day": day}
+        return self.request(
+            "POST", "/releases", "feed", body, f"release/{package}/{version}"
+        )
+
+    def advisory(self, advisory_id, day=0, severity=90, fixed="1.10.0"):
+        body = {
+            "advisory_id": advisory_id,
+            "package": "lib-a",
+            "ranges": [{"introduced": "1.0.0", "fixed": fixed}],
+            "severity": severity,
+            "likelihood": 1000,
+            "day": day,
+        }
+        return self.request(
+            "POST", "/advisories", "feed", body, f"advisory/{advisory_id}"
+        )
+
+    def scan(self, day, version, deployment="d.a", key=None, caller="scanner"):
+        packages = [] if version is None else [{"package": "lib-a", "version": version}]
+        return self.request(
+            "POST",
+            f"/deployments/{deployment}/scans",
+            caller,
+            {"day": day, "packages": packages},
+            key or f"scan/{deployment}/{day}",
+        )
+
+    def assert_error(self, result, status, code):
+        actual_status, body = result
+        self.assertEqual(actual_status, status)
+        self.assertEqual(body["error"]["code"], code)
+        self.assertTrue(body["error"]["message"])
+
+    def test_precedence_and_strict_bodies(self):
+        path = "/deployments/no-such-deployment/scans"
+        self.assert_error(self.request("POST", path, body=b"{"), 401, "unauthenticated")
+        self.assert_error(self.request("POST", path, "feed", b"{"), 403, "forbidden")
+        self.assert_error(self.request("POST", path, "scanner", b"{"), 404, "not_found")
+        self.assert_error(
+            self.request("GET", "/deployments/d.b", "red"), 404, "not_found"
+        )
+        self.assert_error(
+            self.request("GET", "/advisories/missing", "red"), 403, "forbidden"
+        )
+        self.assertEqual(self.release("1.0.0", 7)[0], 201)
+        for day in (True, 1.5, -1, "7"):
+            with self.subTest(day=day):
+                result = self.request(
+                    "POST",
+                    "/releases",
+                    "feed",
+                    {
+                        "day": day,
+                        "package": "lib-a",
+                        "version": "1.0.1",
+                    },
+                    "bad-day",
+                )
+                self.assert_error(result, 422, "validation_failed")
+        for version in ("01.0.0", "1.0.0\n", "1.0.1000000000", "1.0.0-beta", "1.0.٠"):
+            with self.subTest(version=version):
+                result = self.request(
+                    "POST",
+                    "/releases",
+                    "feed",
+                    {
+                        "day": 7,
+                        "package": "lib-a",
+                        "version": version,
+                    },
+                    "bad-version",
+                )
+                self.assert_error(result, 422, "validation_failed")
+        self.assert_error(
+            self.request(
+                "POST",
+                "/deployments/d.a/scans",
+                "scanner",
+                {
+                    "day": 2,
+                    "packages": [
+                        {"package": "unknown", "version": "0.0.0", "extra": 0}
+                    ],
+                },
+                "nested",
+            ),
+            422,
+            "validation_failed",
+        )
+        self.assert_error(
+            self.request(
+                "POST",
+                "/releases",
+                "feed",
+                {
+                    "day": 2,
+                    "package": "lib-a",
+                    "version": "1.0.0",
+                },
+                "stale",
+            ),
+            409,
+            "stale_time",
+        )
+        self.assert_error(
+            self.request(
+                "POST",
+                "/plans",
+                "ops",
+                b'{"day":7,"day":7,"slots":0}',
+                "duplicate-key",
+            ),
+            422,
+            "validation_failed",
+        )
+        self.assert_error(
+            self.request(
+                "POST",
+                "/plans",
+                "ops",
+                {"day": 7, "slots": 0},
+                "a" * 201,
+            ),
+            422,
+            "validation_failed",
+        )
+        self.assertEqual(self.request("GET", "/summary", "ops")[1]["day"], 7)
+
+    def test_exposure_lifecycle_weight_and_fixed_boundary(self):
+        for version in ("1.0.0", "1.9.0", "1.10.0"):
+            self.assertEqual(self.release(version)[0], 201)
+        self.assertEqual(self.advisory("A-first", severity=70)[0], 201)
+        self.assertEqual(self.scan(2, "1.0.0")[0], 200)
+        self.assertEqual(self.advisory("A-late", 3)[0], 201)
+        self.assertEqual(self.scan(4, "1.9.0")[0], 200)
+
+        _, body = self.request("GET", "/exposures?limit=1", "red")
+        self.assertEqual(
+            body,
+            {
+                "exposures": [
+                    {
+                        "deployment_id": "d.a",
+                        "advisory_id": "A-first",
+                        "ecosystem": "plain",
+                        "package": "lib-a",
+                        "version": "1.9.0",
+                        "opened_day": 2,
+                        "fix_by": 32,
+                        "exploited": False,
+                        "overdue": False,
+                    }
+                ],
+                "has_more": True,
+            },
+        )
+        _, page = self.request("GET", "/exposures?after=d.a%2FA-first", "red")
+        self.assertEqual(page["exposures"][0]["fix_by"], 10)
+        self.assertFalse(page["has_more"])
+        self.assertEqual(self.request("GET", "/exposures", "blue")[1]["exposures"], [])
+        self.assert_error(
+            self.request("GET", "/exposures?deployment_id=d.b&limit=0", "red"),
+            404,
+            "not_found",
+        )
+
+        self.assertEqual(
+            self.request(
+                "POST",
+                "/advisories/A-late/exploited",
+                "feed",
+                {"day": 5},
+                "exploited",
+            )[0],
+            200,
+        )
+        self.assertEqual(
+            self.request(
+                "POST",
+                "/deployments/d.a/changes",
+                "ops",
+                {
+                    "day": 10,
+                    "criticality": 5,
+                    "windows": [1, 4],
+                },
+                "change",
+            )[0],
+            200,
+        )
+        self.assertEqual(
+            self.request("GET", "/summary", "ops")[1],
+            {
+                "day": 10,
+                "open_exposures": 2,
+                "overdue": 0,
+                "exploited_open": 1,
+                "risk": 4850,
+            },
+        )
+        self.assertEqual(self.release("2.0.0", day=11)[0], 201)
+        self.assertEqual(
+            self.request("GET", "/summary", "ops")[1],
+            {
+                "day": 11,
+                "open_exposures": 2,
+                "overdue": 1,
+                "exploited_open": 1,
+                "risk": 22850,
+            },
+        )
+        self.assertEqual(self.scan(11, "1.10.0")[0], 200)
+        self.assertEqual(self.request("GET", "/summary", "ops")[1]["open_exposures"], 0)
+        self.stop()
+        self.start()
+        self.assertEqual(self.request("GET", "/summary", "ops")[1]["open_exposures"], 0)
+        self.assertEqual(self.scan(12, "1.0.0")[0], 200)
+        _, body = self.request("GET", "/exposures", "ops")
+        self.assertEqual([row["opened_day"] for row in body["exposures"]], [12, 12])
+        self.assertEqual([row["fix_by"] for row in body["exposures"]], [42, 19])
+        self.assertTrue(body["exposures"][1]["exploited"])
+
+        large_day = 2**80 + 71
+        self.assertEqual(self.release("3.0.0", large_day)[0], 201)
+        summary = {
+            "day": large_day,
+            "open_exposures": 2,
+            "overdue": 2,
+            "exploited_open": 1,
+            "risk": 24250,
+        }
+        self.assertEqual(self.request("GET", "/summary", "ops"), (200, summary))
+        self.stop()
+        self.start()
+        self.assertEqual(self.request("GET", "/summary", "ops"), (200, summary))
+
+    def test_all_mutations_require_valid_key_bounds(self):
+        self.release("1.0.0")
+        self.advisory("A")
+        day = {"day": 0}
+        operations = (
+            ("/releases", "feed", {**day, "package": "lib-a", "version": "1.1.0"}, 201),
+            (
+                "/advisories",
+                "feed",
+                {
+                    **day,
+                    "advisory_id": "B",
+                    "package": "lib-a",
+                    "ranges": [{"introduced": None, "fixed": None}],
+                    "severity": 0,
+                    "likelihood": 0,
+                },
+                201,
+            ),
+            ("/advisories/A/exploited", "feed", day, 200),
+            ("/deployments/d.a/scans", "scanner", {**day, "packages": []}, 200),
+            ("/deployments/d.a/changes", "ops", {**day, "criticality": 5}, 200),
+            ("/plans", "ops", {**day, "slots": 0}, 201),
+            (
+                "/tokens",
+                "ops",
+                {**day, "team_id": "red", "token": fixture_token("next")},
+                200,
+            ),
+        )
+        for index, (path, caller, body, expected) in enumerate(operations):
+            with self.subTest(path=path):
+                for key in (None, "", "a" * 201):
+                    result = self.request("POST", path, caller, body, key)
+                    self.assert_error(result, 422, "validation_failed")
+                key = chr(ord("a") + index) * 200
+                self.assertEqual(
+                    self.request("POST", path, caller, body, key)[0], expected
+                )
+
+    def test_keyed_missing_advisory_remains_a_refusal_after_publication(self):
+        path = "/advisories/A-later/exploited"
+        request = {"day": 0}
+        refusal = self.request("POST", path, "feed", request, "missing-advisory")
+        self.assert_error(refusal, 404, "not_found")
+        reused = self.request("POST", path, "feed", {"day": 7}, "missing-advisory")
+        self.assert_error(reused, 404, "not_found")
+        self.assertEqual(self.advisory("A-later", day=1)[0], 201)
+        self.assertEqual(
+            self.request("POST", path, "feed", request, "missing-advisory"), refusal
+        )
+        self.assert_error(
+            self.request("POST", path, "feed", {"day": 7}, "missing-advisory"),
+            409,
+            "idempotency_key_reuse",
+        )
+        self.assertEqual(
+            self.request("GET", "/advisories/A-later", "ops")[1]["advisory"][
+                "exploited_day"
+            ],
+            None,
+        )
+        self.assertEqual(
+            self.request("POST", path, "feed", {"day": 1}, "valid-advisory")[0], 200
+        )
+
+    def test_replays_refusals_across_rotation_restart_and_import(self):
+        refusal = self.scan(4, "1.0.0", key="remember-failure")
+        self.assert_error(refusal, 409, "unknown_release")
+        self.assertEqual(self.release("1.0.0", 5)[0], 201)
+        self.assertEqual(self.scan(5, "1.0.0")[0], 200)
+        replacement = {"role": "scanner", "token": fixture_token("next-scan"), "day": 5}
+        self.assertEqual(
+            self.request("POST", "/tokens", "ops", replacement, "rotate"),
+            (200, {"token": {"role": "scanner", "day": 5}}),
+        )
+        self.assert_error(self.scan(5, None), 401, "unauthenticated")
+        self.assertEqual(
+            self.scan(4, "1.0.0", key="remember-failure", caller="next-scan"), refusal
+        )
+        self.assert_error(
+            self.scan(4, "1.0.0", "d.b", "remember-failure", "next-scan"),
+            409,
+            "idempotency_key_reuse",
+        )
+
+        self.stop()
+        self.start()
+        self.assertEqual(
+            self.scan(4, "1.0.0", key="remember-failure", caller="next-scan"), refusal
+        )
+        _, snapshot = self.request("GET", "/_test/export")
+        original = self.filename
+        self.stop()
+        self.filename = original.with_name("restored.db")
+        self.start()
+        self.assertEqual(
+            self.request("POST", "/_test/import", body=snapshot), (204, None)
+        )
+        self.assertEqual(
+            self.scan(4, "1.0.0", key="remember-failure", caller="next-scan"), refusal
+        )
+        self.assert_error(
+            self.request(
+                "POST",
+                "/tokens",
+                "ops",
+                {
+                    **replacement,
+                    "token": fixture_token("scanner"),
+                },
+                "retired",
+            ),
+            409,
+            "token_taken",
+        )
+        bad_snapshot = {**snapshot, "sha256": "0" * 64}
+        self.assert_error(
+            self.request("POST", "/_test/import", body=bad_snapshot),
+            422,
+            "validation_failed",
+        )
+        self.assertEqual(self.request("GET", "/summary", "ops")[1]["day"], 5)
+        self.stop()
+        self.start()
+        self.assertEqual(
+            self.scan(4, "1.0.0", key="remember-failure", caller="next-scan"), refusal
+        )
+        continued = self.scan(6, None, caller="next-scan")
+        self.assertEqual(continued[0], 200)
+        self.stop()
+        self.filename = original
+        self.start()
+        self.assertEqual(self.scan(6, None, caller="next-scan"), continued)
+
+    def test_reset_validation_preserves_previous_state(self):
+        self.assertEqual(self.release("1.0.0", 88)[0], 201)
+        config = reset_data()
+        config["deployments"][0]["windows"] = [0, 0]
+        self.assert_error(
+            self.request("POST", "/_test/reset", body=config), 422, "validation_failed"
+        )
+        self.assertEqual(self.request("GET", "/summary", "ops")[1]["day"], 88)
+
+    def test_plan_has_day_specific_read_only_inputs(self):
+        self.release("1.0.0")
+        self.release("1.10.0")
+        self.release("1.11.0")
+        self.advisory("A")
+        self.scan(0, "1.0.0")
+        self.scan(0, "1.0.0", "d.b")
+        self.assertEqual(
+            self.request(
+                "POST",
+                "/yanks",
+                "feed",
+                {
+                    "day": 0,
+                    "package": "lib-a",
+                    "version": "1.11.0",
+                },
+                "yank",
+            )[0],
+            200,
+        )
+        self.assertEqual(
+            self.request(
+                "POST",
+                "/freezes",
+                "blue",
+                {
+                    "deployment_id": "d.b",
+                    "day": 0,
+                    "from": 14,
+                    "until": 14,
+                },
+                "freeze",
+            )[0],
+            201,
+        )
+        upgrade = {
+            "deployment_id": "d.a",
+            "ecosystem": "plain",
+            "package": "lib-a",
+            "version": "1.10.0",
+        }
+
+        def choose(day, slots, deployments, releases, advisories, exposures, *, policy):
+            self.assertEqual((day, slots, policy), (14, 1, "candidate"))
+            self.assertEqual([row["deployment_id"] for row in deployments], ["d.a"])
+            self.assertEqual({row["version"] for row in releases}, {"1.0.0", "1.10.0"})
+            self.assertEqual(advisories[0]["exploited_day"], None)
+            self.assertEqual([row["deployment_id"] for row in exposures], ["d.a"])
+            self.assertTrue(exposures[0]["overdue"])
+            self.assertEqual(exposures[0]["fix_by"], 7)
+            return [upgrade]
+
+        with patch("core.choose_upgrades", choose):
+            self.assertEqual(
+                self.request("POST", "/plans", "ops", {"day": 14, "slots": 1}, "plan"),
+                (201, {"plan": {"day": 14, "slots": 1, "upgrades": [upgrade]}}),
+            )
+        self.assert_error(
+            self.request("POST", "/plans", "ops", {"day": 14, "slots": 0}, "another"),
+            409,
+            "already_planned",
+        )
+        self.assertEqual(
+            self.request("GET", "/deployments/d.a", "ops")[1]["deployment"]["packages"],
+            [{"ecosystem": "plain", "package": "lib-a", "version": "1.0.0"}],
+        )
+
+    def test_candidate_receives_fleet_even_without_open_exposures(self):
+        self.release("1.0.0")
+        self.release("2.0.0")
+        self.scan(0, "1.0.0")
+        upgrade = {
+            "deployment_id": "d.a",
+            "ecosystem": "plain",
+            "package": "lib-a",
+            "version": "2.0.0",
+        }
+
+        def choose(day, slots, deployments, releases, advisories, exposures, *, policy):
+            self.assertEqual((day, slots, policy), (0, 1, "candidate"))
+            self.assertEqual(len(deployments), 2)
+            self.assertEqual(len(releases), 2)
+            self.assertEqual(exposures, [])
+            return [upgrade]
+
+        with patch("core.choose_upgrades", choose):
+            self.assertEqual(
+                self.request(
+                    "POST", "/plans", "ops", {"day": 0, "slots": 1}, "preventive"
+                ),
+                (201, {"plan": {"day": 0, "slots": 1, "upgrades": [upgrade]}}),
+            )
+
+    def test_ecosystem_identity_and_original_version_text(self):
+        heron = {"ecosystem": "heron", "package": "lib-a", "version": "1.0"}
+        crane = {"ecosystem": "crane", "package": "lib-a", "version": "01.00"}
+        for entry in (heron, crane):
+            release = {**entry, "day": 1}
+            self.assertEqual(
+                self.request("POST", "/releases", "feed", release, entry["ecosystem"]),
+                (201, {"release": release}),
+            )
+        alias = {**heron, "version": "0!1.0.0", "day": 1}
+        self.assert_error(
+            self.request("POST", "/releases", "feed", alias, "duplicate"),
+            409,
+            "already_released",
+        )
+        self.assert_error(
+            self.request(
+                "POST", "/releases", "feed", {**alias, "ecosystem": []}, "bad"
+            ),
+            422,
+            "validation_failed",
+        )
+        self.assertEqual(
+            self.request("POST", "/yanks", "feed", alias, "yank"),
+            (200, {"yank": {**heron, "day": 1}}),
+        )
+        self.assert_error(
+            self.request("POST", "/yanks", "feed", alias, "another-yank"),
+            409,
+            "already_yanked",
+        )
+        running = {**heron, "version": "1"}
+        scan = {"day": 1, "packages": [running, crane]}
+        status, response = self.request(
+            "POST", "/deployments/d.a/scans", "scanner", scan, "scan"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(response["deployment"]["packages"], [crane, running])
+
+        for ecosystem in ("crane", "heron"):
+            advisory = {
+                "day": 2,
+                "advisory_id": f"A-{ecosystem}",
+                "ecosystem": ecosystem,
+                "package": "lib-a",
+                "ranges": [{"introduced": None, "fixed": None}],
+                "severity": 90,
+                "likelihood": 1,
+            }
+            self.assertEqual(
+                self.request("POST", "/advisories", "feed", advisory, f"A-{ecosystem}")[
+                    0
+                ],
+                201,
+            )
+        status, page = self.request("GET", "/exposures?ecosystem=heron&limit=1", "ops")
+        self.assertEqual(status, 200)
+        self.assertFalse(page["has_more"])
+        self.assertEqual(page["exposures"][0]["version"], "1")
+        self.assertEqual(page["exposures"][0]["ecosystem"], "heron")
+        self.assert_error(
+            self.request("GET", "/exposures?ecosystem=unknown", "ops"),
+            422,
+            "validation_failed",
+        )
+
+    def test_freeze_authority_bounds_and_retry(self):
+        freeze = {"deployment_id": "d.a", "day": 7, "from": 7, "until": 12}
+        self.assert_error(
+            self.request("POST", "/freezes", "scanner", b"{", "role"), 403, "forbidden"
+        )
+        self.assert_error(
+            self.request("POST", "/freezes", "blue", freeze, "other"), 404, "not_found"
+        )
+        self.assert_error(
+            self.request("POST", "/freezes", "red", {**freeze, "from": 6}, "from"),
+            422,
+            "validation_failed",
+        )
+        self.assert_error(
+            self.request("POST", "/freezes", "red", {**freeze, "until": 0}, "until"),
+            422,
+            "validation_failed",
+        )
+        self.assertEqual(
+            self.request("POST", "/freezes", "red", freeze, "own"),
+            (201, {"freeze": freeze}),
+        )
+        self.assertEqual(self.release("1.0.0", 15)[0], 201)
+        self.assertEqual(
+            self.request("POST", "/freezes", "red", freeze, "own"),
+            (201, {"freeze": freeze}),
+        )
+        self.assert_error(
+            self.request("POST", "/freezes", "red", freeze, "late"), 409, "stale_time"
+        )
+
+    def test_legacy_import_preserves_historical_response_bytes(self):
+        previous = Store(":memory:")
+        release = {"day": 0, "package": "lib-a", "version": "1.0.0"}
+        old_response = encode({"release": release})
+        with closing(previous.db):
+            with previous.db:
+                previous.put("metadata", "day", 6)
+                for role in ("feed", "scanner", "ops"):
+                    previous.put("token", role, fixture_token(role))
+                previous.put("release", "lib-a/1.0.0", release)
+                previous.remember(
+                    "feed",
+                    "legacy-release",
+                    "/releases",
+                    encode(release),
+                    201,
+                    old_response,
+                )
+            compressed = zlib.compress(previous.db.serialize(), level=1)
+            snapshot = {
+                "format": LEGACY_FORMAT,
+                "data": base64.b64encode(compressed).decode("ascii"),
+                "sha256": hashlib.sha256(compressed).hexdigest(),
+            }
+        self.assertEqual(
+            self.request("POST", "/_test/import", body=snapshot), (204, None)
+        )
+        self.assertEqual(
+            self.request(
+                "POST", "/releases", "feed", release, "legacy-release", raw=True
+            ),
+            (201, old_response),
+        )
+        self.assert_error(
+            self.request(
+                "POST",
+                "/releases",
+                "feed",
+                {**release, "ecosystem": "plain"},
+                "legacy-release",
+            ),
+            409,
+            "idempotency_key_reuse",
+        )
+        self.assertEqual(self.request("GET", "/summary", "ops")[1]["day"], 6)
+        self.assert_error(
+            self.request("POST", "/releases", "feed", {**release, "day": 6}, "new-key"),
+            409,
+            "already_released",
+        )
+        self.assertEqual(self.release("2.0.0", 6)[1]["release"]["ecosystem"], "plain")
+        self.stop()
+        self.start()
+        self.assertEqual(
+            self.request(
+                "POST", "/releases", "feed", release, "legacy-release", raw=True
+            ),
+            (201, old_response),
+        )
+
+    def test_concurrent_retries_commit_one_plan(self):
+        barrier = Barrier(50)
+
+        def plan(index):
+            barrier.wait(timeout=5)
+            return self.request(
+                "POST", "/plans", "ops", {"day": 7, "slots": 0}, "same-plan"
+            )
+
+        with ThreadPoolExecutor(max_workers=50) as pool:
+            outcomes = list(pool.map(plan, range(50)))
+        self.assertEqual(
+            outcomes, [(201, {"plan": {"day": 7, "slots": 0, "upgrades": []}})] * 50
+        )
+        self.assert_error(
+            self.request("POST", "/plans", "ops", {"day": 7, "slots": 0}, "different"),
+            409,
+            "already_planned",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
