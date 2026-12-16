@@ -2,9 +2,17 @@ import os
 import re
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 from core import Service
 from storage import encode
+
+
+DASHBOARD_FILES = {
+    "/dashboard": ("dashboard.html", "text/html; charset=utf-8"),
+    "/dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
+    "/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8"),
+}
 
 
 class ExposureServer(ThreadingHTTPServer):
@@ -12,6 +20,12 @@ class ExposureServer(ThreadingHTTPServer):
 
     def __init__(self, address, service):
         self.service = service
+        folder = Path(__file__).resolve().parent
+        self.assets = {
+            path: (content_type, (folder / filename).read_bytes())
+            for path, (filename, content_type) in DASHBOARD_FILES.items()
+            if (folder / filename).is_file()
+        }
         super().__init__(address, RequestHandler)
 
     def handle_error(self, request, client_address):
@@ -74,24 +88,36 @@ class RequestHandler(BaseHTTPRequestHandler):
         except (ValueError, OSError, OverflowError):
             self.close_connection = True
             body = b""
-        try:
-            status, response = self.server.service.handle(
-                self.command, self.path, self.headers, body
-            )
-        except Exception as error:
-            print(
-                f"Service operation failed ({type(error).__name__}).", file=sys.stderr
-            )
-            status = 500
-            response = encode(
-                {"error": {"code": "internal_error", "message": "The request failed."}}
-            )
+        content_type = "application/json; charset=utf-8"
+        path = self.path.partition("?")[0]
+        if self.command == "GET" and path in self.server.assets:
+            content_type, response = self.server.assets[path]
+            status = 200
+        else:
+            try:
+                status, response = self.server.service.handle(
+                    self.command, self.path, self.headers, body
+                )
+            except Exception as error:
+                print(
+                    f"Service operation failed ({type(error).__name__}).",
+                    file=sys.stderr,
+                )
+                status = 500
+                response = encode(
+                    {
+                        "error": {
+                            "code": "internal_error",
+                            "message": "The request failed.",
+                        }
+                    }
+                )
 
         self.send_response(status)
         if self.close_connection:
             self.send_header("Connection", "close")
         if status != 204:
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(response)))
         self.end_headers()
         if response:
