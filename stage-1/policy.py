@@ -15,11 +15,13 @@ def _spans(versions, ranges):
     for interval in ranges:
         low, high = interval["introduced"], interval["fixed"]
         start = bisect_left(versions, _version(low)) if low is not None else 0
-        stop = bisect_left(versions, _version(high)) if high is not None else len(versions)
+        stop = (
+            bisect_left(versions, _version(high)) if high is not None else len(versions)
+        )
         if start < stop:
             spans.append((start, stop))
 
-    merged = []
+    merged: list[tuple[int, int]] = []
     for start, stop in sorted(spans):
         if merged and start <= merged[-1][1]:
             previous_start, previous_stop = merged[-1]
@@ -85,15 +87,18 @@ class _Installation:
 
     @property
     def can_close(self):
-        return self.package.coverage[self.current] != self.package.suffix_coverage[self.current]
+        return (
+            self.package.coverage[self.current]
+            != self.package.suffix_coverage[self.current]
+        )
 
 
 def _installed_on_day(day, deployments, releases, advisories, exposures):
-    release_groups = {}
+    release_groups: dict[str, list[str]] = {}
     for row in releases:
         if row["day"] <= day:
             release_groups.setdefault(row["package"], []).append(row["version"])
-    advisory_groups = {}
+    advisory_groups: dict[str, list[dict]] = {}
     for row in advisories:
         if row["published_day"] <= day:
             advisory_groups.setdefault(row["package"], []).append(row)
@@ -115,9 +120,15 @@ def _installed_on_day(day, deployments, releases, advisories, exposures):
             current = package.index.get(row["version"])
             if current is not None and current + 1 < len(package.releases):
                 key = (deployment["deployment_id"], name)
-                installed[key] = _Installation(package, current, deployment["criticality"])
+                installed[key] = _Installation(
+                    package, current, deployment["criticality"]
+                )
 
-    closable = {key: installation for key, installation in installed.items() if installation.can_close}
+    closable = {
+        key: installation
+        for key, installation in installed.items()
+        if installation.can_close
+    }
     for row in exposures:
         installation = closable.get((row["deployment_id"], row["package"]))
         if installation is not None:
@@ -140,7 +151,9 @@ def _baseline(day, slots, installed):
             fix = advisory.first_fix(installation.current)
             if fix == len(installation.package.releases):
                 continue
-            weight = advisory.weight * installation.criticality * (5 if day > fix_by else 1)
+            weight = (
+                advisory.weight * installation.criticality * (5 if day > fix_by else 1)
+            )
             entry = (-weight, key[0], advisory_id, key[1], fix)
             if best is None or entry < best:
                 best = entry
@@ -174,7 +187,9 @@ def _best_fix(installation, overdue):
         # Every other newer release holds the same advisories or a superset.
         # Their weights are nonnegative, so the latest release wins the tie too.
         gain = package.risk[current] - package.risk[-1]
-        gain += 4 * sum(advisory.weight for advisory in overdue if not latest & advisory.flag)
+        gain += 4 * sum(
+            advisory.weight for advisory in overdue if not latest & advisory.flag
+        )
         return gain, package.releases[-1]
 
     adjustments = _overdue_adjustments(installation, overdue)
@@ -194,7 +209,11 @@ def _candidate(day, slots, installed):
     fixes = {}
     for key, installation in installed.items():
         if installation.can_close:
-            overdue = tuple(advisory for _, advisory, fix_by in installation.exposures if day > fix_by)
+            overdue = tuple(
+                advisory
+                for _, advisory, fix_by in installation.exposures
+                if day > fix_by
+            )
             # Identical installed and overdue advisories imply the same per-unit gain.
             profile = (installation.package, installation.current, overdue)
             if profile not in fixes:
@@ -209,7 +228,11 @@ def _valid(upgrades, slots, installed):
         return False
     seen = set()
     for upgrade in upgrades:
-        if not isinstance(upgrade, dict) or upgrade.keys() != {"deployment_id", "package", "version"}:
+        if not isinstance(upgrade, dict) or upgrade.keys() != {
+            "deployment_id",
+            "package",
+            "version",
+        }:
             return False
         if not all(isinstance(value, str) for value in upgrade.values()):
             return False
@@ -223,11 +246,14 @@ def _valid(upgrades, slots, installed):
         seen.add(key)
 
     return len(upgrades) == slots or all(
-        not installation.can_close or key in seen for key, installation in installed.items()
+        not installation.can_close or key in seen
+        for key, installation in installed.items()
     )
 
 
-def choose_upgrades(day, slots, deployments, releases, advisories, exposures, *, policy):
+def choose_upgrades(
+    day, slots, deployments, releases, advisories, exposures, *, policy
+):
     """Return a legal plan without changing the request snapshot or installed versions."""
     if policy not in {"baseline", "candidate"}:
         raise ValueError(f"Unknown planning policy: {policy}")
