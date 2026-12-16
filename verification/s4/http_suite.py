@@ -817,6 +817,39 @@ class Contract(s1.StageCase):
         self.summary(4, known=4)
         self.summary(5)
 
+    def test_17_replay_plans_from_before_plan_storage_change(self):
+        if not s1.OPTIONS.pre_plan_url:
+            self.skipTest("requires the Stage 4 build before plan storage changed")
+        target = self.service
+        self.service = s1.Service(s1.OPTIONS.pre_plan_url)
+        self.reset(self.fixture)
+        self.package()
+        self.publish()
+        self.scan(0, "1.0.0")
+        recorded = []
+        for day, slots, status in ((1, 1, 201), (1, 0, 409), (2, 1, 201), (3, 0, 201)):
+            body = {"day": day, "slots": slots}
+            key = s1.fresh()
+            reply = self.ask("POST", "/plans", "ops", body, key=key)
+            self.decoded(reply, status)
+            recorded.append((body, key, reply))
+        archived = self.ask("GET", "/_test/export")
+        self.assertEqual(200, archived[0])
+        self.service = target
+        self.decoded(self.ask("POST", "/_test/import", raw=archived[1]), 204)
+        self.summary(3, 1, 285)
+        for body, key, reply in recorded:
+            self.assertEqual(reply, self.ask("POST", "/plans", "ops", body, key=key))
+        native = self.ask("GET", "/_test/export")
+        self.assertEqual(200, native[0])
+        self.reset(self.fixture)
+        self.decoded(self.ask("POST", "/_test/import", raw=native[1]), 204)
+        if s1.OPTIONS.container:
+            s1.FailureBattery.hard_restart(self)
+        for body, key, reply in recorded:
+            self.assertEqual(reply, self.ask("POST", "/plans", "ops", body, key=key))
+        self.summary(3, 1, 285)
+
 
 class StageOneContract(s1.Contract):
     def test_04_precedence_and_refusals(self):
@@ -923,6 +956,7 @@ def main():
         "stage1-url",
         "stage2-url",
         "stage3-url",
+        "pre-plan-url",
         "import-url",
         "container",
         "import-container",
