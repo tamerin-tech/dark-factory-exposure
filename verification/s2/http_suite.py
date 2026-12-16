@@ -82,7 +82,7 @@ class Contract(s1.StageCase):
         second = self.get("/exposures", limit=2, after="D.z/case:heron")
         self.assertFalse(second["has_more"])
         self.assertEqual(["plain", "wren"], [row["ecosystem"] for row in second["exposures"]])
-        self.error(self.ask("GET", "/exposures?ecosystem=plain&deployment_id=D%3Az", "B"),
+        self.error(self.ask("GET", "/exposures?ecosystem=plain&deployment_id=D.z", "B"),
                    404, "not_found")
         default_body = s1.release("just-plain", "1.0.0", 2)
         self.assertEqual({"release": {"ecosystem": "plain", **default_body}},
