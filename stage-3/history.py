@@ -3,7 +3,8 @@ from bisect import bisect_right
 from collections import defaultdict
 from operator import itemgetter
 
-from storage import read_records, unpack
+from storage import put_record, read_records, unpack
+from versions import parse_version
 
 
 def at_day(timeline, day, default):
@@ -62,6 +63,10 @@ class History:
                 "SELECT response FROM retries WHERE sequence = ?", (sequence,)
             ).fetchone()
             record = json.loads(unpack(response))["deployment"]
+            record["packages"] = [
+                row if "ecosystem" in row else {**row, "ecosystem": "plain"}
+                for row in record["packages"]
+            ]
             if len(self.record_cache) >= 2048:
                 self.record_cache.clear()
             self.record_cache[sequence] = record
@@ -81,3 +86,131 @@ class History:
 
     def risk_at(self, day):
         return at_day(self.risk, day, ())
+
+
+def restore_stage_one_history(database, state, contains):
+    history = state.history
+    criticalities = {
+        deployment_id: row["criticality"] for deployment_id, row in history.base.items()
+    }
+    openings: dict[str, dict[int, int]] = defaultdict(dict)
+    current_masks: dict[str, int] = defaultdict(int)
+    changed: set[str] = set()
+    coverage: dict[tuple[str, str], int] = {}
+    publications = read_records(database, "publication_openings")
+    published = exploited = 0
+    weights = {
+        state.advisory_bits[advisory_id]: (
+            state.fix_intervals[advisory_id],
+            advisory["severity"],
+        )
+        for advisory_id, advisory in state.advisories.items()
+    }
+    mask_risk: dict[int, dict[int, list[int]]] = {}
+
+    def affected(package, version):
+        key = package, version
+        if key not in coverage:
+            parsed = parse_version("plain", version)
+            coverage[key] = sum(
+                state.advisory_bits[advisory_id]
+                for advisory_id in state.advisories_by_package["plain", package]
+                if contains(state.ranges[advisory_id], parsed)
+            )
+        return coverage[key]
+
+    def replace_openings(deployment_id, mask, day):
+        previous = current_masks[deployment_id]
+        if previous == mask:
+            return
+        days = openings[deployment_id]
+        removed = previous & ~mask
+        if removed:
+            for opened_day, opened_mask in tuple(days.items()):
+                remaining = opened_mask & ~removed
+                if remaining:
+                    days[opened_day] = remaining
+                else:
+                    del days[opened_day]
+        added = mask & ~previous
+        if added:
+            days[day] = days.get(day, 0) | added
+        current_masks[deployment_id] = mask
+        changed.add(deployment_id)
+
+    def risk_for(mask):
+        if mask not in mask_risk:
+            risk: dict[int, list[int]] = defaultdict(lambda: [0, 0, 0])
+            remaining = mask
+            while remaining:
+                bit = remaining & -remaining
+                interval, severity = weights[bit]
+                flagged = bool(exploited & bit)
+                values = risk[interval]
+                values[0] += 1
+                values[1] += flagged
+                values[2] += severity * (10 if flagged else 1)
+                remaining ^= bit
+            mask_risk[mask] = risk
+        return mask_risk[mask]
+
+    def save_checkpoint(day):
+        risk: dict[int, list[int]] = defaultdict(lambda: [0, 0, 0])
+        for deployment_id, days in openings.items():
+            for opened_day, mask in days.items():
+                for interval, (count, flagged, weight) in risk_for(mask).items():
+                    values = risk[opened_day + interval]
+                    values[0] += count
+                    values[1] += flagged
+                    values[2] += weight * criticalities[deployment_id]
+        checkpoint = {
+            "openings": {
+                deployment_id: tuple(openings[deployment_id].items())
+                for deployment_id in changed
+            },
+            "risk": [(deadline, *values) for deadline, values in risk.items()],
+        }
+        put_record(database, "history_day", str(day), checkpoint)
+        history.append_checkpoint(day, checkpoint)
+        changed.clear()
+
+    # The retry sequence records the accepted order even within a single day.
+    # Keep the original replies in place and point history at their row IDs.
+    rows = database.execute(
+        "SELECT sequence, path, request FROM retries "
+        "WHERE status IN (200, 201) AND (path = '/advisories' "
+        "OR path GLOB '/advisories/*/exploited' OR path GLOB '/deployments/*') "
+        "ORDER BY sequence"
+    )
+    previous_day = 0
+    for sequence, path, request in rows:
+        body = json.loads(unpack(request))
+        day = body["day"]
+        if day > previous_day:
+            save_checkpoint(previous_day)
+            previous_day = day
+        if path == "/advisories":
+            advisory_id = body["advisory_id"]
+            bit = state.advisory_bits[advisory_id]
+            published |= bit
+            for deployment_id in publications.get(advisory_id, ()):
+                replace_openings(deployment_id, current_masks[deployment_id] | bit, day)
+        else:
+            _, resource, record_id, action = path.split("/")
+            if resource == "advisories":
+                exploited |= state.advisory_bits[record_id]
+                mask_risk.clear()
+                continue
+            if action == "scans":
+                mask = 0
+                for row in body["packages"]:
+                    mask |= affected(row["package"], row["version"])
+                replace_openings(record_id, mask & published, day)
+            elif "criticality" in body:
+                criticalities[record_id] = body["criticality"]
+            history.add_revision(record_id, day, sequence)
+    if previous_day < state.day:
+        save_checkpoint(previous_day)
+    for deployment_id, revisions in history.revisions.items():
+        for day, sequence in revisions:
+            put_record(database, "history_revision", f"{deployment_id}/{day}", sequence)

@@ -33,7 +33,8 @@ documents from `GET /_test/export` include test credentials and should be handle
 backups. Submit the document unchanged to `POST /_test/import`. Stage 1 and Stage 2
 exports are also accepted. Releases in those exports require nothing. The service puts
 Stage 1 packages in `plain` and retains the original bytes of completed replies.
-Historical reads after importing an older archive start at the imported day.
+Stage 1 imports reconstruct earlier fleet history from accepted requests. After a Stage 2
+import, historical reads start at the imported day.
 
 Run all unit tests after building the image.
 

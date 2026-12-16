@@ -10,10 +10,11 @@ from threading import Lock
 from typing import Callable
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from history import History
+from history import History, restore_stage_one_history
 from policy import choose_upgrades
 from storage import (
     FORMAT,
+    LEGACY_FORMAT,
     Store,
     encode,
     open_archive,
@@ -672,7 +673,10 @@ class Service:
             with closing(open_archive(body)) as incoming:
                 try:
                     state = State.load(incoming)
-                    if body["format"] != FORMAT:
+                    if body["format"] == LEGACY_FORMAT:
+                        with incoming:
+                            restore_stage_one_history(incoming, state, contains)
+                    elif body["format"] != FORMAT:
                         self.bootstrap_history(incoming, state)
                 except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
                     invalid("The exported state records are invalid.")

@@ -745,9 +745,7 @@ class ServiceTests(unittest.TestCase):
             "idempotency_key_reuse",
         )
         self.assertEqual(self.request("GET", "/summary", "ops")[1]["day"], 6)
-        self.assert_error(
-            self.request("GET", "/summary?as_of=5", "ops"), 422, "validation_failed"
-        )
+        self.assertEqual(self.request("GET", "/summary?as_of=5", "ops")[1]["day"], 5)
         self.assertEqual(self.request("GET", "/summary?as_of=6", "ops")[1]["day"], 6)
         self.assert_error(
             self.request("POST", "/releases", "feed", {**release, "day": 6}, "new-key"),
@@ -763,6 +761,139 @@ class ServiceTests(unittest.TestCase):
             ),
             (201, old_response),
         )
+
+    def test_stage_one_import_rebuilds_end_of_day_history(self):
+        previous = Store(":memory:")
+        config = reset_data()
+        initial = config["deployments"][1]
+        package = {"package": "lib-a", "version": "1.0.0"}
+        advised = {
+            "advisory_id": "A",
+            "package": "lib-a",
+            "ranges": [{"introduced": None, "fixed": None}],
+            "severity": 90,
+            "likelihood": 0,
+        }
+        first_scan = {"day": 2, "packages": [package]}
+        first_deployment = {**initial, "packages": [package], "last_scan_day": 2}
+        final_deployment = {**first_deployment, "criticality": 5, "last_scan_day": 5}
+        original_scan_bytes = encode({"deployment": first_deployment})
+
+        def mutation(caller, path, key, request, status, response):
+            previous.remember(
+                caller, key, path, encode(request), status, encode(response)
+            )
+
+        with closing(previous.db):
+            with previous.db:
+                previous.put("metadata", "reset", config)
+                previous.put("metadata", "day", 7)
+                for role in ("feed", "scanner", "ops"):
+                    previous.put("token", role, fixture_token(role))
+                previous.put("release", "lib-a/1.0.0", {**package, "day": 1})
+                previous.put(
+                    "advisory", "A", {**advised, "published_day": 3, "exploited_day": 6}
+                )
+                previous.put("publication_openings", "A", ["d.a"])
+                previous.put("deployment", "d.a", final_deployment)
+                previous.put(
+                    "deployment",
+                    "d.b",
+                    {**config["deployments"][0], "packages": [], "last_scan_day": None},
+                )
+                previous.save_scan_exposures("d.a", ["A"], [], 5)
+                path = "/deployments/d.a/scans"
+                mutation(
+                    "scanner",
+                    path,
+                    "first-scan",
+                    first_scan,
+                    200,
+                    {"deployment": first_deployment},
+                )
+                mutation(
+                    "feed",
+                    "/advisories",
+                    "publish",
+                    {**advised, "day": 3},
+                    201,
+                    {"advisory": advised},
+                )
+                mutation(
+                    "ops",
+                    "/deployments/d.a/changes",
+                    "change",
+                    {"day": 4, "criticality": 5},
+                    200,
+                    {"deployment": {**first_deployment, "criticality": 5}},
+                )
+                mutation(
+                    "scanner",
+                    path,
+                    "close",
+                    {"day": 5, "packages": []},
+                    200,
+                    {"deployment": {**final_deployment, "packages": []}},
+                )
+                mutation(
+                    "scanner",
+                    path,
+                    "reopen",
+                    {"day": 5, "packages": [package]},
+                    200,
+                    {"deployment": final_deployment},
+                )
+                mutation(
+                    "feed",
+                    "/advisories/A/exploited",
+                    "exploit",
+                    {"day": 6},
+                    200,
+                    {"advisory": advised},
+                )
+            compressed = zlib.compress(previous.db.serialize(), level=1)
+        snapshot = {
+            "format": LEGACY_FORMAT,
+            "data": base64.b64encode(compressed).decode("ascii"),
+            "sha256": hashlib.sha256(compressed).hexdigest(),
+        }
+        self.assertEqual(
+            self.request("POST", "/_test/import", body=snapshot), (204, None)
+        )
+
+        def past(path, day):
+            status, response = self.request("GET", f"{path}?as_of={day}", "ops")
+            self.assertEqual(status, 200)
+            return response
+
+        self.assertIsNone(past("/deployments/d.a", 0)["deployment"]["last_scan_day"])
+        self.assertEqual(past("/deployments/d.a", 3)["deployment"]["criticality"], 3)
+        self.assertEqual(
+            past("/deployments/d.a", 3)["deployment"]["packages"],
+            [{**package, "ecosystem": "plain"}],
+        )
+        self.assertEqual(
+            [past("/summary", day)["risk"] for day in range(8)],
+            [0, 0, 0, 270, 450, 450, 4500, 4500],
+        )
+        self.assertEqual(past("/exposures", 3)["exposures"][0]["opened_day"], 3)
+        exposition = past("/exposures", 5)["exposures"][0]
+        self.assertEqual(
+            (exposition["opened_day"], exposition["via"], exposition["exploited"]),
+            (5, ["lib-a"], False),
+        )
+        self.assertEqual(
+            self.request("POST", path, "scanner", first_scan, "first-scan", raw=True),
+            (200, original_scan_bytes),
+        )
+        self.assertEqual(self.release("2.0.0", 8)[0], 201)
+        _, native = self.request("GET", "/_test/export")
+        self.assertEqual(
+            self.request("POST", "/_test/import", body=native), (204, None)
+        )
+        self.stop()
+        self.start()
+        self.assertEqual(past("/exposures", 5)["exposures"], [exposition])
 
     def test_release_requirements_validate_other_unique_package_ranges(self):
         requirement = {
