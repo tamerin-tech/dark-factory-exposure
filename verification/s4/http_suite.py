@@ -3,6 +3,7 @@
 import argparse
 import concurrent.futures
 import importlib.util
+import json
 import sys
 import threading
 import unittest
@@ -222,6 +223,7 @@ class Contract(s1.StageCase):
         )
         self.assertEqual(20, self.get("/summary")["day"])
         self.summary(8)
+        self.summary(8, 1, 285, known=8)
         self.summary(8, 1, 285, known=19)
         self.summary(8, known=20)
         self.post("/deployments/D:a/changes", "ops", {"day": 22, "criticality": 5})
@@ -397,8 +399,18 @@ class Contract(s1.StageCase):
         else:
             self.reset(self.fixture)
         self.decoded(self.ask("POST", "/_test/import", raw=archive[1]), 204)
-        if s1.OPTIONS.container and not s1.OPTIONS.import_url:
-            s1.FailureBattery.hard_restart(self)
+        restart_container = (
+            s1.OPTIONS.import_container
+            if s1.OPTIONS.import_url
+            else s1.OPTIONS.container
+        )
+        if restart_container:
+            original_container = s1.OPTIONS.container
+            s1.OPTIONS.container = restart_container
+            try:
+                s1.FailureBattery.hard_restart(self)
+            finally:
+                s1.OPTIONS.container = original_container
         self.summary(8, known=20)
         self.summary(8, 1, 285, known=22)
         for route, role, body, key, raw in saved:
@@ -508,15 +520,217 @@ class Contract(s1.StageCase):
                 )
                 self.assertEqual(reply, self.ask("POST", path, "A", body, key=key))
 
+    def test_11_late_ties_follow_acceptance_order(self):
+        self.package()
+        self.publish(severity=30)
+        self.scan(2, "1.0.0")
+        self.scan(8, "1.0.0")
+        self.post("/advisories/notice/amendments", "feed", {"day": 8, "severity": 85})
+        self.post("/deployments/D:a/changes", "ops", {"day": 20, "criticality": 4})
+        self.scan(8, "2.0.0")
+        self.summary(8)
+        self.scan(8, "1.0.0")
+        self.summary(8, 1, 255)
+        for query, expected in (
+            ({"as_of": 7}, (2, 182)),
+            ({"as_of": 8, "known": 19}, (2, 32)),
+            ({"as_of": 8, "known": 20}, (8, 38)),
+        ):
+            row = self.exposure(**query)
+            self.assertEqual(expected, (row["opened_day"], row["fix_by"]))
+
+    def test_12_accepted_package_can_support_required_shared_upgrade(self):
+        deployments = [s1.deployment("first"), s1.deployment("second")]
+        self.reset(self.reset_body(deployments))
+        for name, version, requirements in (
+            ("leaf", "1", []),
+            ("leaf", "2", []),
+            ("root", "1", [s3.requirement("leaf", fixed="2")]),
+            ("root", "2", [s3.requirement("leaf", introduced="2")]),
+        ):
+            self.post(
+                "/releases",
+                "feed",
+                {
+                    **s2.artifact("heron", name, version),
+                    "requires": requirements,
+                },
+                201,
+            )
+        for package in ("leaf", "root"):
+            entry = s2.alert("heron", package, package, fixed="2")
+            self.post("/advisories", "feed", entry, 201)
+        for item in deployments:
+            dep = item["deployment_id"]
+            self.post(
+                f"/deployments/{dep}/scans",
+                "scanner",
+                s2.reading(0, ("heron", "leaf", "1"), ("heron", "root", "1")),
+            )
+            self.accept(0, 5, dep, "root")
+        plan = self.post("/plans", "ops", {"day": 0, "slots": 3}, 201)["plan"]
+        self.assertEqual(
+            {
+                (item["deployment_id"], "heron", package, "2")
+                for item in deployments
+                for package in ("root", "leaf")
+            },
+            s3.plan_items(plan),
+        )
+        self.assertEqual(4, len(plan["upgrades"]))
+
+    def test_13_stage3_donor_can_carry_a_different_stage2_floor(self):
+        if not (s1.OPTIONS.stage2_url and s1.OPTIONS.stage3_url):
+            self.skipTest("requires the actual accepted Stage 2 and 3 services")
+        candidate = self.service
+        self.service = s1.Service(s1.OPTIONS.stage2_url)
+        self.reset(self.fixture)
+        self.post("/releases", "feed", s1.release(), 201)
+        self.post("/advisories", "feed", s1.advisory("notice", day=1), 201)
+        self.scan(2, "1.0.0")
+        self.post("/deployments/D:a/changes", "ops", {"day": 7, "criticality": 4})
+        first = self.ask("GET", "/_test/export")
+        self.assertEqual(200, first[0])
+        self.service = s1.Service(s1.OPTIONS.stage3_url)
+        self.decoded(self.ask("POST", "/_test/import", raw=first[1]), 204)
+        self.post("/deployments/D:a/changes", "ops", {"day": 12, "criticality": 3})
+        second = self.ask("GET", "/_test/export")
+        self.assertEqual(200, second[0])
+        self.service = candidate
+        self.decoded(self.ask("POST", "/_test/import", raw=second[1]), 204)
+        self.summary(7, 1, 270)
+        self.summary(7, 1, 270, known=12)
+        self.error(
+            self.ask("GET", "/summary?as_of=6&known=12", "ops"),
+            422,
+            "validation_failed",
+        )
+        self.error(
+            self.ask("GET", "/summary?as_of=7&known=11", "ops"),
+            422,
+            "validation_failed",
+        )
+        self.denied(
+            "/deployments/D.z/scans", "scanner", s1.scan([], 11), 409, "stale_time"
+        )
+
+    def test_14_sustained_late_scans_and_known_reads_at_capacity(self):
+        if s1.OPTIONS.group != "full":
+            self.skipTest("requires the full 180-day workload")
+        teams = tuple(f"team-{n:02}" for n in range(20))
+        fleet = [
+            s1.deployment(f"node-{n:03}", teams[n % len(teams)]) for n in range(300)
+        ]
+        self.reset(self.reset_body(fleet, teams))
+        for package in range(100):
+            for version in range(30):
+                body = s2.artifact("heron", f"pkg-{package:03}", f"0.{version}")
+                self.post("/releases", "feed", body, 201)
+        for index in range(600):
+            row = s2.alert(
+                "heron", f"pkg-{index % 30:03}", f"advisory-{index:03}", fixed="0.29"
+            )
+            self.post("/advisories", "feed", row, 201)
+        paths = [f"/deployments/{row['deployment_id']}/scans" for row in fleet]
+
+        def reading(day):
+            packages = [
+                (
+                    "heron",
+                    f"pkg-{index:03}",
+                    "0.29" if index == 0 and day % 2 else "0.28",
+                )
+                for index in range(30)
+            ]
+            return s2.reading(day, *packages)
+
+        def scan_wave(pool, day):
+            body = reading(day)
+            for start in range(0, len(paths), 50):
+                barrier = threading.Barrier(50)
+
+                def send(path):
+                    barrier.wait(timeout=5)
+                    return self.ask("POST", path, "scanner", body, key=s1.fresh())
+
+                for response in pool.map(send, paths[start : start + 50]):
+                    self.assertEqual(200, response[0])
+
+        def check_rosters(accepted_day):
+            effective = accepted_day - 1
+            current = self.get("/summary", as_of=effective)
+            earlier = self.get("/summary", as_of=effective, known=effective)
+            self.assertEqual(180000 - 6000 * (effective % 2), current["open_exposures"])
+            self.assertEqual(
+                180000 - 6000 * (max(0, effective - 1) % 2), earlier["open_exposures"]
+            )
+            self.assertEqual(effective, self.state("node-000")["last_scan_day"])
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=50) as pool:
+            scan_wave(pool, 0)
+            for day in range(1, 180):
+                self.post("/plans", "ops", {"day": day, "slots": 0}, 201)
+                scan_wave(pool, day - 1)
+                if day in (1, 14, 15, 30, 60, 90, 120, 150, 179):
+                    check_rosters(day)
+                    print(
+                        f"Stage 4 sustained scan workload reached day {day}", flush=True
+                    )
+        archive = self.ask("GET", "/_test/export")
+        self.assertEqual(200, archive[0])
+        if s1.OPTIONS.import_url:
+            self.service = s1.Service(s1.OPTIONS.import_url)
+        else:
+            self.reset(self.fixture)
+        self.decoded(self.ask("POST", "/_test/import", raw=archive[1]), 204)
+        check_rosters(179)
+
+
+def project(value):
+    if isinstance(value, dict):
+        fields = {"accepted_until", "amended_day", "withdrawn_day"}
+        return {key: project(item) for key, item in value.items() if key not in fields}
+    if isinstance(value, list):
+        return [project(item) for item in value]
+    return value
+
+
+class PreviousView(s1.Service):
+    def request(self, method, path, *args, **kwargs):
+        status, raw = super().request(method, path, *args, **kwargs)
+        if not raw or path == "/health" or path.startswith("/_test/"):
+            return status, raw
+        stage = s1.OPTIONS.legacy
+        data = project(json.loads(raw))
+        if stage < 3:
+            data = s3.previous_projection(data)
+        if stage == 1:
+            data = s2.plain_view(data)
+        return status, json.dumps(data).encode("utf-8")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("url")
-    for option in ("stage1-url", "stage2-url", "stage3-url", "import-url", "container"):
+    for option in (
+        "stage1-url",
+        "stage2-url",
+        "stage3-url",
+        "import-url",
+        "container",
+        "import-container",
+    ):
         parser.add_argument(f"--{option}")
     parser.add_argument("--baseline", action="store_true")
+    parser.add_argument(
+        "--group", choices=("contract", "smoke", "full"), default="smoke"
+    )
+    parser.add_argument("--legacy", choices=(1, 2, 3), type=int)
     parser.add_argument("--select", action="append", default=[], metavar="CLASS.TEST")
     s1.OPTIONS = args = parser.parse_args()
+    args.previous_url = args.stage1_url
+    if args.legacy:
+        s1.Service = PreviousView
     loader = unittest.TestLoader()
     s1.ready(s1.Service(args.url))
     if args.select:
@@ -525,7 +739,10 @@ def main():
             for name in args.select
         )
     else:
-        suite = loader.loadTestsFromTestCase(Contract)
+        legacy = {1: s1.Contract, 2: s2.Contract, 3: s3.Contract}
+        suite = loader.loadTestsFromTestCase(legacy.get(args.legacy, Contract))
+        if args.legacy == 1 and args.group != "contract":
+            suite.addTests(loader.loadTestsFromTestCase(s1.FailureBattery))
     result = unittest.TextTestRunner(verbosity=2).run(suite)
     print("Slowest response by route (seconds):")
     for route, seconds in sorted(s1.Service.timings.items()):
