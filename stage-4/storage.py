@@ -12,10 +12,11 @@ import zstandard
 from validation import RequestError, invalid, require_object
 
 
-FORMAT = "exposure.sqlite.zstd.v3"
-PREVIOUS_FORMAT = "exposure.sqlite.zstd.v2"
+FORMAT = "exposure.sqlite.zstd.v4"
+PREVIOUS_FORMAT = "exposure.sqlite.zstd.v3"
 LEGACY_FORMAT = "exposure.sqlite.v1"
-ZLIB_FORMATS = (LEGACY_FORMAT, "exposure.sqlite.v2")
+STAGE_TWO_FORMATS = ("exposure.sqlite.zstd.v2", "exposure.sqlite.v2")
+ZSTD_FORMATS = (FORMAT, PREVIOUS_FORMAT, STAGE_TWO_FORMATS[0])
 APPLICATION_ID = 0x4558504F
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS records ("
@@ -124,11 +125,14 @@ class Store:
                 (deployment_id, advisory_id, opened_day) for advisory_id in opened
             ]
             rows.extend((deployment_id, advisory_id, None) for advisory_id in closed)
-            self.db.executemany(
-                "INSERT OR REPLACE INTO scan_exposures (deployment_id, advisory_id, opened_day) "
-                "VALUES (?, ?, ?)",
-                rows,
-            )
+            self.save_opening_rows(rows)
+
+    def save_opening_rows(self, rows):
+        self.db.executemany(
+            "INSERT OR REPLACE INTO scan_exposures (deployment_id, advisory_id, opened_day) "
+            "VALUES (?, ?, ?)",
+            rows,
+        )
 
     def clear(self):
         self.clear_retry_cache()
@@ -151,9 +155,12 @@ class Store:
 
 def open_archive(body):
     require_object(body, ("format", "data", "sha256"))
-    if body["format"] not in (FORMAT, PREVIOUS_FORMAT, *ZLIB_FORMATS) or any(
-        type(body[key]) is not str for key in ("data", "sha256")
-    ):
+    if body["format"] not in (
+        FORMAT,
+        PREVIOUS_FORMAT,
+        LEGACY_FORMAT,
+        *STAGE_TWO_FORMATS,
+    ) or any(type(body[key]) is not str for key in ("data", "sha256")):
         invalid("Expected an exported state document.")
     if len(body["sha256"]) != 64 or not body["sha256"].isascii():
         invalid("The exported state checksum is invalid.")
@@ -167,7 +174,7 @@ def open_archive(body):
             invalid("The exported state checksum is invalid.")
         codec = (
             zstandard.ZstdDecompressor().decompressobj()
-            if body["format"] in (FORMAT, PREVIOUS_FORMAT)
+            if body["format"] in ZSTD_FORMATS
             else zlib.decompressobj()
         )
         data = codec.decompress(compressed)

@@ -238,6 +238,7 @@ class ServiceTests(unittest.TestCase):
                         "fix_by": 32,
                         "exploited": False,
                         "overdue": False,
+                        "accepted_until": None,
                         "via": ["lib-a"],
                     }
                 ],
@@ -557,6 +558,7 @@ class ServiceTests(unittest.TestCase):
                         "fix_by": 7,
                         "exploited": False,
                         "overdue": True,
+                        "accepted_until": None,
                     }
                 ],
             )
@@ -699,6 +701,221 @@ class ServiceTests(unittest.TestCase):
         self.assert_error(
             self.request("POST", "/freezes", "red", freeze, "late"), 409, "stale_time"
         )
+
+    def test_late_scans_correct_event_time_and_preserve_known_prefix(self):
+        self.release("1.0.0")
+        self.release("2.0.0")
+        self.assertEqual(self.scan(1, "1.0.0")[0], 200)
+        self.advisory("A", day=2)
+        self.assertEqual(self.scan(6, "2.0.0")[0], 200)
+        self.assertEqual(self.scan(10, "1.0.0")[0], 200)
+        self.assertEqual(
+            self.request("POST", "/plans", "ops", {"day": 20, "slots": 0}, "advance")[
+                0
+            ],
+            201,
+        )
+
+        def exposures(clock):
+            status, result = self.request("GET", f"/exposures{clock}", "ops")
+            self.assertEqual(status, 200)
+            return result["exposures"]
+
+        self.assertEqual(exposures("?as_of=8"), [])
+        self.assertEqual(exposures("")[0]["opened_day"], 10)
+        self.assert_error(self.scan(5, "1.0.0", key="too-old"), 409, "stale_time")
+        late = self.scan(7, "1.0.0", key="late-vulnerable")
+        self.assertEqual(late[0], 200)
+        self.assertEqual(late[1]["deployment"]["last_scan_day"], 10)
+        self.assertEqual(exposures("")[0]["opened_day"], 7)
+        self.assertEqual(exposures("?as_of=8")[0]["opened_day"], 7)
+        self.assertEqual(exposures("?as_of=8&known=19"), [])
+        self.assertEqual(exposures("?as_of=10&known=19")[0]["opened_day"], 10)
+        marked = self.request("GET", "/summary?as_of=8&known=20", "ops")
+        self.assertEqual(
+            marked,
+            (
+                200,
+                {
+                    "day": 8,
+                    "open_exposures": 1,
+                    "overdue": 0,
+                    "exploited_open": 0,
+                    "risk": 270,
+                },
+            ),
+        )
+
+        self.assertEqual(self.scan(10, "2.0.0", key="same-day-wins")[0], 200)
+        self.assertEqual(exposures(""), [])
+        self.assertEqual(exposures("?as_of=10&known=19")[0]["version"], "1.0.0")
+        self.assertEqual(exposures("?as_of=10&known=20"), [])
+        self.assertEqual(exposures("?as_of=8")[0]["opened_day"], 7)
+        self.assertEqual(self.scan(7, "1.0.0", key="late-vulnerable"), late)
+        self.assertEqual(self.scan(6, "2.0.0", key="fourteen")[0], 200)
+        deployment = self.request("GET", "/deployments/d.a?as_of=8", "ops")[1][
+            "deployment"
+        ]
+        self.assertEqual(
+            (deployment["last_scan_day"], deployment["packages"][0]["version"]),
+            (7, "1.0.0"),
+        )
+        self.release("3.0.0", 21)
+        self.assertEqual(exposures("?as_of=20"), [])
+        _, native = self.request("GET", "/_test/export")
+        self.assertEqual(
+            self.request("POST", "/_test/import", body=native), (204, None)
+        )
+        self.stop()
+        self.start()
+        self.assertEqual(exposures("?as_of=8&known=19"), [])
+        self.assertEqual(exposures("?as_of=8")[0]["opened_day"], 7)
+        self.assertEqual(exposures("?as_of=10&known=19")[0]["opened_day"], 10)
+        self.assertEqual(exposures("?as_of=10&known=20"), [])
+        for clock in (
+            "?known=20",
+            "?as_of=8&known=7",
+            "?as_of=8&known=22",
+            "?as_of=8&known=20&known=20",
+        ):
+            self.assert_error(
+                self.request("GET", f"/summary{clock}", "ops"), 422, "validation_failed"
+            )
+            self.assert_error(
+                self.request("GET", f"/exposures{clock}", "ops"),
+                422,
+                "validation_failed",
+            )
+
+    def test_advisory_revisions_exploit_facts_and_risk_acceptance(self):
+        self.release("1.0.0")
+        self.assertEqual(self.scan(1, "1.0.0")[0], 200)
+        published = self.advisory("A", day=2, severity=70)
+        self.assertIsNone(published[1]["advisory"]["amended_day"])
+        self.assertIsNone(published[1]["advisory"]["withdrawn_day"])
+
+        def feed(suffix, body, key):
+            return self.request("POST", f"/advisories/A/{suffix}", "feed", body, key)
+
+        def exposure(day, known=None):
+            query = f"as_of={day}" if known is None else f"as_of={day}&known={known}"
+            return self.request("GET", f"/exposures?{query}", "ops")[1]["exposures"][0]
+
+        self.assert_error(
+            feed("exploited", {"day": 5, "since": 1}, "early-claim"),
+            409,
+            "before_publication",
+        )
+        self.assert_error(
+            feed("exploited", {"day": 5, "since": 6}, "future-claim"),
+            422,
+            "validation_failed",
+        )
+        self.assert_error(
+            feed("amendments", {"day": 5}, "empty-amendment"), 422, "validation_failed"
+        )
+        self.assertEqual(
+            feed("amendments", {"day": 6, "severity": 95}, "increase")[0], 200
+        )
+        self.assertEqual(exposure(5)["fix_by"], 32)
+        self.assertEqual(exposure(6)["fix_by"], 9)
+        self.assertEqual(exposure(6)["opened_day"], 2)
+
+        accepted = {"deployment_id": "d.a", "advisory_id": "A", "day": 7, "until": 16}
+        self.assert_error(
+            self.request("POST", "/acceptances", "blue", accepted, "other-team"),
+            404,
+            "not_found",
+        )
+        self.assert_error(
+            self.request(
+                "POST",
+                "/acceptances",
+                "red",
+                {**accepted, "advisory_id": "None"},
+                "missing",
+            ),
+            409,
+            "not_exposed",
+        )
+        acceptance = self.request(
+            "POST", "/acceptances", "red", accepted, "first-acceptance"
+        )
+        self.assertEqual(
+            acceptance,
+            (
+                201,
+                {
+                    "acceptance": {
+                        "deployment_id": "d.a",
+                        "advisory_id": "A",
+                        "from": 7,
+                        "until": 16,
+                    }
+                },
+            ),
+        )
+        self.assertEqual(
+            self.request(
+                "POST",
+                "/acceptances",
+                "ops",
+                {**accepted, "day": 8, "until": 12},
+                "short",
+            )[0],
+            201,
+        )
+        self.assertEqual(exposure(8)["accepted_until"], 16)
+
+        exclusion = [{"introduced": "2.0.0", "fixed": None}]
+        inclusion = [{"introduced": None, "fixed": "2.0.0"}]
+        self.assertEqual(
+            feed("amendments", {"day": 9, "ranges": exclusion}, "exclude")[0], 200
+        )
+        self.assertEqual(
+            feed("amendments", {"day": 9, "ranges": inclusion}, "include")[0], 200
+        )
+        self.assertEqual((exposure(9)["opened_day"], exposure(9)["fix_by"]), (9, 16))
+        self.assertEqual(
+            feed("exploited", {"day": 14, "since": 4}, "late-claim")[1]["advisory"][
+                "exploited_day"
+            ],
+            4,
+        )
+        self.assertTrue(exposure(5)["exploited"])
+        self.assertFalse(exposure(5, 13)["exploited"])
+        self.assertTrue(exposure(5, 14)["exploited"])
+        self.assertEqual(
+            self.request("GET", "/summary", "ops")[1],
+            {
+                "day": 14,
+                "open_exposures": 1,
+                "overdue": 0,
+                "exploited_open": 1,
+                "risk": 0,
+            },
+        )
+
+        self.release("3.0.0", 17)
+        self.assertEqual(exposure(16)["accepted_until"], 16)
+        self.assertIsNone(exposure(17)["accepted_until"])
+        self.assertTrue(exposure(17)["overdue"])
+        self.assertEqual(self.request("GET", "/summary", "ops")[1]["risk"], 14250)
+        self.assertEqual(
+            self.request("POST", "/acceptances", "red", accepted, "first-acceptance"),
+            acceptance,
+        )
+        withdrawn = feed("withdrawal", {"day": 19}, "withdraw")
+        self.assertEqual(withdrawn[1]["advisory"]["withdrawn_day"], 19)
+        self.assertEqual(exposure(18)["opened_day"], 9)
+        self.assertEqual(self.request("GET", "/exposures", "ops")[1]["exposures"], [])
+        for suffix, body in (
+            ("withdrawal", {"day": 19}),
+            ("amendments", {"day": 19, "severity": 5}),
+            ("exploited", {"day": 19}),
+        ):
+            self.assert_error(feed(suffix, body, f"repeat-{suffix}"), 409, "withdrawn")
+        self.assertEqual(feed("withdrawal", {"day": 19}, "withdraw"), withdrawn)
 
     def test_legacy_import_preserves_historical_response_bytes(self):
         previous = Store(":memory:")

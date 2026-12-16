@@ -10,11 +10,12 @@ from threading import Lock
 from typing import Callable
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from history import History, restore_stage_one_history
+from history import History, decode_openings, restore_legacy_history
 from policy import choose_upgrades
 from storage import (
-    FORMAT,
     LEGACY_FORMAT,
+    PREVIOUS_FORMAT,
+    STAGE_TWO_FORMATS,
     Store,
     encode,
     open_archive,
@@ -22,6 +23,7 @@ from storage import (
     read_records,
     read_scan_exposures,
 )
+from temporal import Timeline, compile_ranges, contains, remedy_days, summarize
 from validation import (
     ID,
     RequestError,
@@ -33,7 +35,9 @@ from validation import (
     require_ecosystem,
     require_integer,
     require_string,
+    validate_acceptance,
     validate_advisory,
+    validate_amendment,
     validate_change,
     validate_exploited,
     validate_freeze,
@@ -42,6 +46,7 @@ from validation import (
     validate_reset,
     validate_scan,
     validate_token,
+    validate_withdrawal,
     validate_yank,
 )
 from versions import parse_version
@@ -49,16 +54,6 @@ from versions import parse_version
 
 def team_caller(team_id):
     return f"team:{team_id}"
-
-
-def remedy_days(severity):
-    if severity >= 90:
-        return 7
-    if severity >= 70:
-        return 30
-    if severity >= 40:
-        return 90
-    return 180
 
 
 def name_ecosystem(record):
@@ -87,29 +82,10 @@ def parse_query(query):
         invalid("The query parameters are invalid.")
 
 
-def compile_ranges(ecosystem, intervals):
-    return tuple(
-        tuple(
-            None
-            if interval[field] is None
-            else parse_version(ecosystem, interval[field])
-            for field in ("introduced", "fixed")
-        )
-        for interval in intervals
-    )
-
-
-def contains(intervals, version):
-    return any(
-        (introduced is None or introduced <= version)
-        and (fixed is None or version < fixed)
-        for introduced, fixed in intervals
-    )
-
-
 class State:
     def __init__(self):
         self.day = 0
+        self.sequence = 0
         self.tokens = {}
         self.callers = {}
         self.used_tokens = set()
@@ -134,8 +110,9 @@ class State:
         self.opening_masks = {}
         self.dirty_openings: set[str] = set()
         self.plans = {}
-        self.risk_by_deadline = {}
         self.history = History()
+        self.timeline = Timeline()
+        self.summaries = {}
 
     @classmethod
     def load(cls, database):
@@ -143,8 +120,17 @@ class State:
         metadata = read_records(database, "metadata")
         state.day = metadata.get("day", 0)
         require_integer(state.day, 0)
+        (state.sequence,) = database.execute(
+            "SELECT COALESCE(MAX(sequence), 0) FROM retries"
+        ).fetchone()
         state.history = History.load(database, metadata)
-        require_integer(state.history.floor, 0, state.day)
+        for floor in (
+            state.history.floor,
+            state.history.known_floor,
+            state.history.scan_floor,
+        ):
+            require_integer(floor, 0, state.day)
+        state.timeline = Timeline.load(database, metadata)
         for caller, token in read_records(database, "token").items():
             if not isinstance(token, str) or token in state.callers:
                 invalid("The exported callers are invalid.")
@@ -189,7 +175,6 @@ class State:
                 state.opened[deployment_id][advisory_id] = day
         for deployment_id, exposures in state.opened.items():
             for advisory_id, opened_day in exposures.items():
-                state.adjust_risk(deployment_id, advisory_id, opened_day, 1)
                 state.adjust_opening_mask(deployment_id, advisory_id, opened_day, True)
         state.deployment_ids = sorted(state.deployments)
         state.dirty_openings.update(state.deployment_ids)
@@ -221,6 +206,8 @@ class State:
         return release
 
     def add_advisory(self, advisory):
+        advisory.setdefault("amended_day", None)
+        advisory.setdefault("withdrawn_day", None)
         advisory_id = advisory["advisory_id"]
         package = package_key(advisory)
         self.advisories[advisory_id] = advisory
@@ -230,7 +217,11 @@ class State:
         self.advisory_order.append(advisory_id)
         self.advisory_bits[advisory_id] = bit
         self.ecosystem_masks[package[0]] |= bit
-        self.ranges[advisory_id] = compile_ranges(package[0], advisory["ranges"])
+        self.ranges[advisory_id] = (
+            compile_ranges(package[0], advisory["ranges"])
+            if advisory["withdrawn_day"] is None
+            else ()
+        )
         self.fix_intervals[advisory_id] = remedy_days(advisory["severity"])
 
     def add_deployment(self, deployment):
@@ -291,20 +282,6 @@ class State:
         index = bisect_right(intervals, day, key=itemgetter(0)) - 1
         return index >= 0 and day <= intervals[index][1]
 
-    def adjust_risk(self, deployment_id, advisory_id, opened_day, sign):
-        advisory = self.advisories[advisory_id]
-        deadline = opened_day + self.fix_intervals[advisory_id]
-        criticality = self.deployments[deployment_id]["criticality"]
-        exploited = advisory["exploited_day"] is not None
-        counts = self.risk_by_deadline.setdefault(deadline, [0, 0, 0])
-        counts[0] += sign
-        counts[1] += sign * exploited
-        counts[2] += (
-            sign * criticality * advisory["severity"] * (10 if exploited else 1)
-        )
-        if counts[0] == 0:
-            del self.risk_by_deadline[deadline]
-
     def adjust_opening_mask(self, deployment_id, advisory_id, opened_day, is_open):
         masks = self.opening_masks[deployment_id]
         bit = self.advisory_bits[advisory_id]
@@ -322,10 +299,6 @@ class State:
                 key: tuple(self.opening_masks[key].items())
                 for key in self.dirty_openings
             },
-            "risk": [
-                (deadline, *counts)
-                for deadline, counts in self.risk_by_deadline.items()
-            ],
         }
 
     def update_exposure(self, deployment_id, advisory_id, is_open, day):
@@ -334,30 +307,46 @@ class State:
             return False
         if is_open:
             opened[advisory_id] = day
-            self.adjust_risk(deployment_id, advisory_id, day, 1)
             self.adjust_opening_mask(deployment_id, advisory_id, day, True)
         else:
             opened_day = opened.pop(advisory_id)
-            self.adjust_risk(deployment_id, advisory_id, opened_day, -1)
             self.adjust_opening_mask(deployment_id, advisory_id, opened_day, False)
         return True
 
-    def exposure_facts(self, advisory_id, day):
+    def exposure_facts(self, advisory_id, day, known=None):
         advisory = self.advisories[advisory_id]
         exploited_day = advisory["exploited_day"]
+        fix_interval = self.fix_intervals[advisory_id]
+        if day < self.day:
+            revision = self.timeline.advisory_at(advisory_id, day)
+            if revision is not None:
+                fix_interval = remedy_days(revision.severity)
         return (
             package_key(advisory),
-            self.fix_intervals[advisory_id],
-            exploited_day is not None and exploited_day <= day,
+            fix_interval,
+            exploited_day is not None
+            and exploited_day <= day
+            and (
+                known is None
+                or self.timeline.exploit_reports.get(advisory_id, 0) <= known
+            ),
         )
 
     def exposure(
-        self, deployment_id, advisory_id, opened_day, day, inventory=None, via=None
+        self,
+        deployment_id,
+        advisory_id,
+        opened_day,
+        day,
+        inventory=None,
+        via=None,
+        known=None,
     ):
         (ecosystem, package), fix_interval, exploited = self.exposure_facts(
-            advisory_id, day
+            advisory_id, day, known
         )
         deadline = opened_day + fix_interval
+        accepted_until = self.timeline.accepted_until(deployment_id, advisory_id, day)
         if inventory is None:
             inventory = self.inventory[deployment_id]
         result = {
@@ -369,7 +358,8 @@ class State:
             "opened_day": opened_day,
             "fix_by": deadline,
             "exploited": exploited,
-            "overdue": day > deadline,
+            "overdue": accepted_until is None and day > deadline,
+            "accepted_until": accepted_until,
         }
         if via is not None:
             result["via"] = via[ecosystem, package]
@@ -385,6 +375,7 @@ class State:
         exposures = []
         for deployment_id in deployment_ids:
             inventory = self.inventory[deployment_id]
+            accepted = self.timeline.accepted_on(deployment_id, day)
             for advisory_id, opened_day in sorted(self.opened[deployment_id].items()):
                 package, fix_interval, exploited = advisory_inputs[advisory_id]
                 deadline = opened_day + fix_interval
@@ -398,7 +389,8 @@ class State:
                         "opened_day": opened_day,
                         "fix_by": deadline,
                         "exploited": exploited,
-                        "overdue": day > deadline,
+                        "overdue": advisory_id not in accepted and day > deadline,
+                        "accepted_until": accepted.get(advisory_id),
                     }
                 )
         return exposures
@@ -410,13 +402,16 @@ class Route:
     pattern: re.Pattern[str]
     roles: tuple[str, ...]
     handler: str
-    validator: Callable[[dict], None] | None = None
+    validator: Callable[..., None] | None = None
     resource: str | None = None
 
-    def validate_mutation(self, headers, raw_body):
+    def validate_mutation(self, headers, raw_body, record=None):
         assert self.validator is not None
         body = decode_body(raw_body)
-        self.validator(body)
+        if self.validator is validate_amendment:
+            validate_amendment(body, None if record is None else record["ecosystem"])
+        else:
+            self.validator(body)
         require_integer(body["day"], 0)
         keys = headers.get_all("Idempotency-Key", [])
         if len(keys) != 1 or not 1 <= len(keys[0]) <= 200:
@@ -451,6 +446,29 @@ ROUTES = (
         "flag_exploited",
         validate_exploited,
         "advisories",
+    ),
+    Route(
+        "POST",
+        re.compile(r"/advisories/([^/]+)/amendments"),
+        ("feed",),
+        "amend_advisory",
+        validate_amendment,
+        "advisories",
+    ),
+    Route(
+        "POST",
+        re.compile(r"/advisories/([^/]+)/withdrawal"),
+        ("feed",),
+        "withdraw_advisory",
+        validate_withdrawal,
+        "advisories",
+    ),
+    Route(
+        "POST",
+        re.compile(r"/acceptances"),
+        ("ops", "team"),
+        "accept_risk",
+        validate_acceptance,
     ),
     Route(
         "GET",
@@ -565,7 +583,7 @@ class Service:
             result = getattr(self, route.handler)(team_id, query, record)
             return 200, encode(result)
 
-        body, key = route.validate_mutation(headers, raw_body)
+        body, key = route.validate_mutation(headers, raw_body, record)
         return self.write(caller, key, path, body, route.handler, record)
 
     def remember_missing_record(self, caller, path, route, headers, raw_body, refusal):
@@ -577,7 +595,7 @@ class Service:
             return
         if self.store.retry(caller, key) is None:
             with self.store.db:
-                self.store.remember(
+                self.state.sequence = self.store.remember(
                     caller,
                     key,
                     path,
@@ -605,10 +623,11 @@ class Service:
                 checkpoint = None
                 previous_dirty = self.state.dirty_openings
                 try:
-                    if day < self.state.day:
-                        conflict(
-                            "stale_time", "The day precedes the highest accepted day."
-                        )
+                    earliest = self.state.day
+                    if handler == "report_scan":
+                        earliest = max(self.state.history.scan_floor, earliest - 14)
+                    if day < earliest:
+                        conflict("stale_time", "The day precedes the allowed window.")
                     if day > self.state.day:
                         checkpoint = self.state.checkpoint()
                         self.state.dirty_openings = set()
@@ -627,12 +646,11 @@ class Service:
                 sequence = self.store.remember(
                     caller, key, path, request, status, response
                 )
-                if status == 200 and handler in ("report_scan", "change_deployment"):
-                    deployment_id = result["deployment"]["deployment_id"]
-                    self.store.put(
-                        "history_revision", f"{deployment_id}/{day}", sequence
-                    )
-                    self.state.history.add_revision(deployment_id, day, sequence)
+                self.state.sequence = sequence
+                if status in (200, 201):
+                    if handler != "report_scan":
+                        self.state.timeline.record(sequence, path, body, self.state.day)
+                    self.state.summaries.clear()
         except Exception:
             # The transaction rolled back. Rebuild the derived state before
             # releasing the lock so a later caller sees the committed snapshot.
@@ -644,6 +662,7 @@ class Service:
     def reset(self, body):
         validate_reset(body)
         state = State()
+        state.timeline = Timeline(body)
         with self.store.db:
             self.store.clear()
             self.store.put("metadata", "reset", body)
@@ -656,9 +675,6 @@ class Service:
                 state.add_deployment(record)
                 self.save_deployment(record)
         state.deployment_ids = sorted(state.deployments)
-        state.history.base = {
-            key: value.copy() for key, value in state.deployments.items()
-        }
         self.state = state
         self.archive_cache = self.import_cache = None
 
@@ -673,11 +689,25 @@ class Service:
             with closing(open_archive(body)) as incoming:
                 try:
                     state = State.load(incoming)
-                    if body["format"] == LEGACY_FORMAT:
+                    archive_format = body["format"]
+                    if (
+                        archive_format == LEGACY_FORMAT
+                        or archive_format in STAGE_TWO_FORMATS
+                    ):
                         with incoming:
-                            restore_stage_one_history(incoming, state, contains)
-                    elif body["format"] != FORMAT:
-                        self.bootstrap_history(incoming, state)
+                            restore_legacy_history(incoming, state)
+                            if archive_format in STAGE_TWO_FORMATS:
+                                state.history.floor = state.day
+                                put_record(
+                                    incoming, "metadata", "history_floor", state.day
+                                )
+                    elif archive_format == PREVIOUS_FORMAT:
+                        with incoming:
+                            state.history.known_floor = state.history.scan_floor = (
+                                state.day
+                            )
+                            put_record(incoming, "metadata", "known_floor", state.day)
+                            put_record(incoming, "metadata", "scan_floor", state.day)
                 except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
                     invalid("The exported state records are invalid.")
                 with self.lock:
@@ -686,15 +716,6 @@ class Service:
                     self.state = state
                     self.archive_cache = None
                     self.import_cache = raw_body
-
-    def bootstrap_history(self, database, state):
-        history = state.history
-        history.floor = state.day
-        history.base = {key: record.copy() for key, record in state.deployments.items()}
-        with database:
-            put_record(database, "metadata", "history_floor", history.floor)
-            for key, record in history.base.items():
-                put_record(database, "history_base", key, record)
 
     def save_token(self, state, caller, token):
         state.set_token(caller, token)
@@ -779,24 +800,83 @@ class Service:
         return 201, {"advisory": advisory}
 
     def flag_exploited(self, body, advisory, _caller):
-        state = self.state
+        self.require_active_advisory(advisory)
+        since = body.get("since", body["day"])
+        if since < advisory["published_day"]:
+            conflict("before_publication", "The exploit date precedes publication.")
         if advisory["exploited_day"] is not None:
             conflict(
                 "already_exploited", "That advisory is already flagged as exploited."
             )
+        advisory["exploited_day"] = since
+        self.store.put("advisory", advisory["advisory_id"], advisory)
+        return 200, {"advisory": advisory}
+
+    def require_active_advisory(self, advisory):
+        if advisory["withdrawn_day"] is not None:
+            conflict("withdrawn", "That advisory has been withdrawn.")
+
+    def amend_advisory(self, body, advisory, _caller):
+        self.require_active_advisory(advisory)
         advisory_id = advisory["advisory_id"]
-        affected = [
-            (deployment_id, opened[advisory_id])
-            for deployment_id, opened in state.opened.items()
-            if advisory_id in opened
-        ]
-        for deployment_id, opened_day in affected:
-            state.adjust_risk(deployment_id, advisory_id, opened_day, -1)
-        advisory["exploited_day"] = body["day"]
-        for deployment_id, opened_day in affected:
-            state.adjust_risk(deployment_id, advisory_id, opened_day, 1)
+        day = body["day"]
+        if "severity" in body:
+            advisory["severity"] = body["severity"]
+            self.state.fix_intervals[advisory_id] = remedy_days(body["severity"])
+        if "ranges" in body:
+            advisory["ranges"] = body["ranges"]
+            self.state.ranges[advisory_id] = compile_ranges(
+                advisory["ecosystem"], body["ranges"]
+            )
+            self.refresh_advisory_openings(advisory, day)
+        advisory["amended_day"] = day
         self.store.put("advisory", advisory_id, advisory)
         return 200, {"advisory": advisory}
+
+    def withdraw_advisory(self, body, advisory, _caller):
+        self.require_active_advisory(advisory)
+        advisory_id = advisory["advisory_id"]
+        day = body["day"]
+        advisory["withdrawn_day"] = day
+        self.state.ranges[advisory_id] = ()
+        self.refresh_advisory_openings(advisory, day)
+        self.store.put("advisory", advisory_id, advisory)
+        return 200, {"advisory": advisory}
+
+    def refresh_advisory_openings(self, advisory, day):
+        state = self.state
+        advisory_id = advisory["advisory_id"]
+        package = package_key(advisory)
+        ranges = state.ranges[advisory_id]
+        rows = []
+        for deployment_id in state.deployments_by_package[package]:
+            current = state.inventory[deployment_id][package]
+            is_open = contains(ranges, parse_version(package[0], current))
+            if state.update_exposure(deployment_id, advisory_id, is_open, day):
+                rows.append((deployment_id, advisory_id, str(day) if is_open else None))
+        self.store.save_opening_rows(rows)
+
+    def accept_risk(self, body, _record, caller):
+        state = self.state
+        deployment_id, advisory_id = body["deployment_id"], body["advisory_id"]
+        deployment = state.deployments.get(deployment_id)
+        if deployment is None or caller not in (
+            "ops",
+            team_caller(deployment["team_id"]),
+        ):
+            raise not_found()
+        if advisory_id not in state.opened[deployment_id]:
+            conflict(
+                "not_exposed", "The deployment has no open exposure to that advisory."
+            )
+        return 201, {
+            "acceptance": {
+                "deployment_id": deployment_id,
+                "advisory_id": advisory_id,
+                "from": body["day"],
+                "until": body["until"],
+            }
+        }
 
     def report_scan(self, body, deployment, _caller):
         state = self.state
@@ -810,12 +890,20 @@ class Service:
                     "The scan references an unreleased package version.",
                 )
 
-        previous = state.inventory[deployment_id]
-        for package in previous.keys() - inventory.keys():
-            state.deployments_by_package[package].remove(deployment_id)
-        for package in inventory.keys() - previous.keys():
-            state.deployments_by_package[package].add(deployment_id)
         day = body["day"]
+        state.timeline.add_scan(
+            deployment_id, day, state.sequence + 1, max(state.day, day), packages
+        )
+        if day < state.day:
+            self.correct_late_scan(deployment_id, day)
+            if (
+                deployment["last_scan_day"] is None
+                or day >= deployment["last_scan_day"]
+            ):
+                self.install_scan(deployment, packages, inventory, day)
+            return 200, {"deployment": deployment}
+
+        previous = state.inventory[deployment_id]
         opened: list[str] = []
         closed: list[str] = []
         for package in previous.keys() | inventory.keys():
@@ -832,26 +920,47 @@ class Service:
                 if state.update_exposure(deployment_id, advisory_id, is_open, day):
                     (opened if is_open else closed).append(advisory_id)
         self.store.save_scan_exposures(deployment_id, opened, closed, day)
+        self.install_scan(deployment, packages, inventory, day)
+        return 200, {"deployment": deployment}
+
+    def correct_late_scan(self, deployment_id, day):
+        state = self.state
+        masks, patch = state.timeline.correct_openings(state, deployment_id, day)
+        state.history.save_patch(self.store.db, deployment_id, state.day, patch)
+        if masks != state.opening_masks[deployment_id]:
+            opened = decode_openings(masks.items(), state.advisory_order)
+            previous = state.opened[deployment_id]
+            self.store.save_opening_rows(
+                [
+                    (
+                        deployment_id,
+                        advisory_id,
+                        str(opened[advisory_id]) if advisory_id in opened else None,
+                    )
+                    for advisory_id in previous.keys() | opened.keys()
+                    if previous.get(advisory_id) != opened.get(advisory_id)
+                ]
+            )
+            state.opened[deployment_id] = opened
+            state.opening_masks[deployment_id] = masks
+            state.dirty_openings.add(deployment_id)
+
+    def install_scan(self, deployment, packages, inventory, day):
+        state = self.state
+        deployment_id = deployment["deployment_id"]
+        previous = state.inventory[deployment_id]
+        for package in previous.keys() - inventory.keys():
+            state.deployments_by_package[package].remove(deployment_id)
+        for package in inventory.keys() - previous.keys():
+            state.deployments_by_package[package].add(deployment_id)
         if inventory != previous:
             state.via.pop(deployment_id, None)
         state.inventory[deployment_id] = inventory
         deployment.update(packages=packages, last_scan_day=day)
         self.save_deployment(deployment)
-        return 200, {"deployment": deployment}
 
     def change_deployment(self, body, deployment, _caller):
-        state = self.state
-        deployment_id = deployment["deployment_id"]
-        criticality = body.get("criticality", deployment["criticality"])
-        if criticality != deployment["criticality"]:
-            opened = state.opened[deployment_id]
-            for advisory_id, opened_day in opened.items():
-                state.adjust_risk(deployment_id, advisory_id, opened_day, -1)
-            deployment["criticality"] = criticality
-            for advisory_id, opened_day in opened.items():
-                state.adjust_risk(deployment_id, advisory_id, opened_day, 1)
-        if "windows" in body:
-            deployment["windows"] = body["windows"]
+        deployment.update({key: value for key, value in body.items() if key != "day"})
         self.save_deployment(deployment)
         return 200, {"deployment": deployment}
 
@@ -875,7 +984,11 @@ class Service:
                     {**release, "yanked": key in state.yanked}
                     for key, release in state.releases.items()
                 ],
-                list(state.advisories.values()),
+                [
+                    advisory
+                    for advisory in state.advisories.values()
+                    if advisory["withdrawn_day"] is None
+                ],
                 state.planning_exposures(eligible_ids, day),
                 policy=self.policy_mode,
             )
@@ -898,11 +1011,39 @@ class Service:
             invalid("The as_of day is outside the available history.")
         return day
 
+    def read_time(self, as_of, known):
+        day = self.as_of(as_of)
+        state = self.state
+        if not known:
+            return day, state.day
+        if (
+            not as_of
+            or len(known) != 1
+            or not known[0].isascii()
+            or not known[0].isdecimal()
+        ):
+            invalid("Specify one integer known day together with as_of.")
+        knowledge_day = int(known[0])
+        if not max(day, state.history.known_floor) <= knowledge_day <= state.day:
+            invalid("The known day is outside the available history.")
+        return day, knowledge_day
+
     def deployment_at(self, deployment_id, day):
         state = self.state
         if day == state.day:
             return state.deployments[deployment_id]
-        return state.history.deployment_at(self.store.db, deployment_id, day)
+        observation = state.timeline.scan_at(deployment_id, day, state.day)
+        settings = state.timeline.settings_at(deployment_id, day)
+        return {
+            **settings,
+            "packages": [
+                {"ecosystem": ecosystem, "package": name, "version": version}
+                for (ecosystem, name), version in observation.inventory
+            ]
+            if observation
+            else [],
+            "last_scan_day": observation.day if observation else None,
+        }
 
     def get_deployment(self, _team_id, query, record):
         day = self.as_of(
@@ -920,13 +1061,15 @@ class Service:
             if deployment is None or (team_id and deployment["team_id"] != team_id):
                 raise not_found()
         as_of_values = [value for name, value in pairs if name == "as_of"]
-        as_of_duplicates = max(0, len(as_of_values) - 1)
-        if len(params) + as_of_duplicates != len(pairs) or params.keys() - {
+        known_values = [value for name, value in pairs if name == "known"]
+        clock_duplicates = max(0, len(as_of_values) - 1) + max(0, len(known_values) - 1)
+        if len(params) + clock_duplicates != len(pairs) or params.keys() - {
             "deployment_id",
             "after",
             "limit",
             "ecosystem",
             "as_of",
+            "known",
         }:
             invalid("The exposure query has unexpected or repeated parameters.")
         limit = params.get("limit", "100")
@@ -947,7 +1090,7 @@ class Service:
                 require_string(part, ID)
             cursor_deployment, cursor_advisory = parts
 
-        day = self.as_of(as_of_values)
+        day, known = self.read_time(as_of_values, known_values)
         historical = day != state.day
         ecosystem_mask = (
             None if ecosystem is None else state.ecosystem_masks.get(ecosystem, 0)
@@ -963,8 +1106,10 @@ class Service:
             if team_id and state.deployments[current_id]["team_id"] != team_id:
                 continue
             if historical:
-                opened = state.history.openings_at(
-                    current_id, day, state.advisory_order, ecosystem_mask
+                opened = decode_openings(
+                    state.history.masks_at(current_id, day, known),
+                    state.advisory_order,
+                    ecosystem_mask,
                 )
                 advisory_ids = sorted(opened)
             else:
@@ -985,9 +1130,8 @@ class Service:
             if remaining == 0:
                 return {"exposures": exposures, "has_more": True}
             if historical:
-                inventory = package_inventory(
-                    self.deployment_at(current_id, day)["packages"]
-                )
+                observation = state.timeline.scan_at(current_id, day, known)
+                inventory = dict(observation.inventory) if observation else {}
                 via = state.derive_via(inventory)
             else:
                 inventory = state.inventory[current_id]
@@ -1001,6 +1145,7 @@ class Service:
                         day,
                         inventory,
                         via,
+                        known,
                     )
                 )
             if start + remaining < len(advisory_ids):
@@ -1009,26 +1154,13 @@ class Service:
 
     def get_summary(self, _team_id, query, _record):
         state = self.state
-        day = self.as_of(
-            [value for name, value in parse_query(query) if name == "as_of"]
+        pairs = parse_query(query)
+        clock = self.read_time(
+            [value for name, value in pairs if name == "as_of"],
+            [value for name, value in pairs if name == "known"],
         )
-        risk_rows = (
-            ((deadline, *counts) for deadline, counts in state.risk_by_deadline.items())
-            if day == state.day
-            else state.history.risk_at(day)
-        )
-        open_exposures = overdue = exploited = risk = 0
-        for deadline, count, exploited_count, weight in risk_rows:
-            open_exposures += count
-            exploited += exploited_count
-            if day > deadline:
-                overdue += count
-                weight *= 5
-            risk += weight
-        return {
-            "day": day,
-            "open_exposures": open_exposures,
-            "overdue": overdue,
-            "exploited_open": exploited,
-            "risk": risk,
-        }
+        if clock not in state.summaries:
+            if len(state.summaries) >= 128:
+                state.summaries.clear()
+            state.summaries[clock] = summarize(state, *clock)
+        return state.summaries[clock]
