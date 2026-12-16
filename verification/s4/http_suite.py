@@ -585,7 +585,7 @@ class Contract(s1.StageCase):
         candidate = self.service
         self.service = s1.Service(s1.OPTIONS.stage2_url)
         self.reset(self.fixture)
-        self.post("/releases", "feed", s1.release(), 201)
+        self.post("/releases", "feed", s1.release(version="1.0.0"), 201)
         self.post("/advisories", "feed", s1.advisory("notice", day=1), 201)
         self.scan(2, "1.0.0")
         self.post("/deployments/D:a/changes", "ops", {"day": 7, "criticality": 4})
@@ -686,6 +686,81 @@ class Contract(s1.StageCase):
         check_rosters(179)
 
 
+class StageOneContract(s1.Contract):
+    def test_04_precedence_and_refusals(self):
+        day = 20
+        path = "/deployments/D.z/scans"
+        gone = "/deployments/missing/scans"
+        self.post("/releases", "feed", s1.release(day=day), 201)
+        valid = s1.scan([("example", "1.9.0")], day)
+        key = s1.fresh()
+        answer = self.post(path, "scanner", valid, key=key)
+        invalid = {**valid, "unknown": 1}
+        self.denied(gone, None, invalid, 401, "unauthenticated", key=key)
+        self.denied(gone, "feed", invalid, 403, "forbidden", key=key)
+        self.denied(gone, "scanner", invalid, 404, "not_found", key=key)
+        self.denied(path, "scanner", invalid, 422, "validation_failed", key=key)
+        self.denied(
+            path,
+            "scanner",
+            {"day": 0, "packages": []},
+            409,
+            "idempotency_key_reuse",
+            key=key,
+        )
+        self.denied(
+            path,
+            "scanner",
+            s1.scan([("unreleased", "1.9.0")], day - 15),
+            409,
+            "stale_time",
+        )
+        self.denied(
+            path,
+            "scanner",
+            s1.scan([("unreleased", "1.9.0")], day - 14),
+            409,
+            "unknown_release",
+        )
+        self.denied(
+            path,
+            "scanner",
+            s1.scan([("example", "1.9.7")], day + 100),
+            409,
+            "unknown_release",
+        )
+        self.assertEqual(day, self.get("/summary")["day"])
+        self.denied("/releases", "feed", s1.release(day=0), 409, "stale_time")
+        self.denied("/releases", "feed", s1.release(day=day), 409, "already_released")
+        self.denied(
+            "/tokens",
+            "ops",
+            {"team_id": "missing", "token": s1.fresh(), "day": 0},
+            409,
+            "stale_time",
+        )
+        self.denied(
+            "/tokens",
+            "ops",
+            {"team_id": "missing", "token": s1.fresh(), "day": day},
+            404,
+            "not_found",
+        )
+        refusal = s1.fresh()
+        wanted = s1.scan([("later", "1.0.0")], day)
+        refused = self.ask("POST", path, "scanner", wanted, key=refusal)
+        self.error(refused, 409, "unknown_release")
+        self.post("/releases", "feed", s1.release("later", "1.0.0", day + 1), 201)
+        self.assertEqual(
+            refused, self.ask("POST", path, "scanner", wanted, key=refusal)
+        )
+        self.assertEqual(
+            answer,
+            self.post(path, "scanner", dict(reversed(list(valid.items()))), key=key),
+        )
+        self.assertEqual(day, self.state()["last_scan_day"])
+
+
 def project(value):
     if isinstance(value, dict):
         fields = {"accepted_until", "amended_day", "withdrawn_day"}
@@ -739,7 +814,7 @@ def main():
             for name in args.select
         )
     else:
-        legacy = {1: s1.Contract, 2: s2.Contract, 3: s3.Contract}
+        legacy = {1: StageOneContract, 2: s2.Contract, 3: s3.Contract}
         suite = loader.loadTestsFromTestCase(legacy.get(args.legacy, Contract))
         if args.legacy == 1 and args.group != "contract":
             suite.addTests(loader.loadTestsFromTestCase(s1.FailureBattery))
