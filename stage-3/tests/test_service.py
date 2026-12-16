@@ -85,8 +85,8 @@ class ServiceTests(unittest.TestCase):
         finally:
             connection.close()
 
-    def release(self, version, day=0, package="lib-a"):
-        body = {"package": package, "version": version, "day": day}
+    def release(self, version, day=0, package="lib-a", **fields):
+        body = {"package": package, "version": version, "day": day, **fields}
         return self.request(
             "POST", "/releases", "feed", body, f"release/{package}/{version}"
         )
@@ -238,6 +238,7 @@ class ServiceTests(unittest.TestCase):
                         "fix_by": 32,
                         "exploited": False,
                         "overdue": False,
+                        "via": ["lib-a"],
                     }
                 ],
                 "has_more": True,
@@ -513,7 +514,11 @@ class ServiceTests(unittest.TestCase):
         def choose(day, slots, deployments, releases, advisories, exposures, *, policy):
             self.assertEqual((day, slots, policy), (14, 1, "candidate"))
             self.assertEqual([row["deployment_id"] for row in deployments], ["d.a"])
-            self.assertEqual({row["version"] for row in releases}, {"1.0.0", "1.10.0"})
+            self.assertEqual(
+                {row["version"]: row["yanked"] for row in releases},
+                {"1.0.0": False, "1.10.0": False, "1.11.0": True},
+            )
+            self.assertTrue(all(row["requires"] == [] for row in releases))
             self.assertEqual(advisories[0]["exploited_day"], None)
             self.assertEqual([row["deployment_id"] for row in exposures], ["d.a"])
             self.assertTrue(exposures[0]["overdue"])
@@ -568,7 +573,7 @@ class ServiceTests(unittest.TestCase):
             release = {**entry, "day": 1}
             self.assertEqual(
                 self.request("POST", "/releases", "feed", release, entry["ecosystem"]),
-                (201, {"release": release}),
+                (201, {"release": {**release, "requires": []}}),
             )
         alias = {**heron, "version": "0!1.0.0", "day": 1}
         self.assert_error(
@@ -704,6 +709,10 @@ class ServiceTests(unittest.TestCase):
         )
         self.assertEqual(self.request("GET", "/summary", "ops")[1]["day"], 6)
         self.assert_error(
+            self.request("GET", "/summary?as_of=5", "ops"), 422, "validation_failed"
+        )
+        self.assertEqual(self.request("GET", "/summary?as_of=6", "ops")[1]["day"], 6)
+        self.assert_error(
             self.request("POST", "/releases", "feed", {**release, "day": 6}, "new-key"),
             409,
             "already_released",
@@ -717,6 +726,211 @@ class ServiceTests(unittest.TestCase):
             ),
             (201, old_response),
         )
+
+    def test_release_requirements_validate_other_unique_package_ranges(self):
+        requirement = {
+            "package": "future",
+            "range": {"introduced": "2.0", "fixed": "3"},
+        }
+        body = {"day": 0, "ecosystem": "heron", "package": "client", "version": "1.0"}
+        cases = (
+            None,
+            [requirement, requirement],
+            [{**requirement, "package": "client"}],
+            [{**requirement, "ecosystem": "crane"}],
+            [{**requirement, "range": {"introduced": "2.0", "fixed": "0!2"}}],
+            [{**requirement, "range": {"introduced": "not-version", "fixed": None}}],
+            [{**requirement, "package": f"item-{index}"} for index in range(11)],
+        )
+        for index, requires in enumerate(cases):
+            result = self.request(
+                "POST", "/releases", "feed", {**body, "requires": requires}, str(index)
+            )
+            self.assert_error(result, 422, "validation_failed")
+        body["requires"] = [requirement]
+        self.assertEqual(
+            self.request("POST", "/releases", "feed", body, "valid-dependency"),
+            (201, {"release": body}),
+        )
+
+    def test_via_walks_installed_edges_even_if_a_range_does_not_hold(self):
+        def dependency(target, introduced=None):
+            return {
+                "package": target,
+                "range": {"introduced": introduced, "fixed": None},
+            }
+
+        graph = {
+            "api": [dependency("bridge")],
+            "bridge": [dependency("lib-a", "2.0.0")],
+            "lib-a": [],
+            "worker": [dependency("lib-a")],
+            "cycle-a": [dependency("cycle-b")],
+            "cycle-b": [dependency("cycle-a")],
+        }
+        for package, requires in graph.items():
+            self.assertEqual(
+                self.release("1.0.0", package=package, requires=requires)[0], 201
+            )
+        self.advisory("A-lib")
+        self.assertEqual(
+            self.request(
+                "POST",
+                "/advisories",
+                "feed",
+                {
+                    "day": 0,
+                    "advisory_id": "A-cycle",
+                    "package": "cycle-a",
+                    "ranges": [{"introduced": None, "fixed": None}],
+                    "severity": 10,
+                    "likelihood": 0,
+                },
+                "cycle",
+            )[0],
+            201,
+        )
+        self.assertEqual(
+            self.request(
+                "POST",
+                "/deployments/d.a/scans",
+                "scanner",
+                {
+                    "day": 0,
+                    "packages": [
+                        {"package": package, "version": "1.0.0"} for package in graph
+                    ],
+                },
+                "graph",
+            )[0],
+            200,
+        )
+        _, response = self.request("GET", "/exposures", "ops")
+        self.assertEqual(
+            {row["advisory_id"]: row["via"] for row in response["exposures"]},
+            {"A-cycle": [], "A-lib": ["api", "worker"]},
+        )
+
+    def test_history_uses_final_same_day_reopening_and_original_weights(self):
+        self.release("1.0.0")
+        self.release("2.0.0")
+        self.release(
+            "1.0.0",
+            package="api",
+            requires=[
+                {
+                    "package": "lib-a",
+                    "range": {"introduced": None, "fixed": None},
+                }
+            ],
+        )
+        self.release("1.1.0", package="api")
+        self.advisory("A", fixed="2.0.0")
+
+        def scan(day, api, lib, key):
+            self.assertEqual(
+                self.request(
+                    "POST",
+                    "/deployments/d.a/scans",
+                    "scanner",
+                    {
+                        "day": day,
+                        "packages": [
+                            {"package": "api", "version": api},
+                            {"package": "lib-a", "version": lib},
+                        ],
+                    },
+                    key,
+                )[0],
+                200,
+            )
+
+        scan(1, "1.0.0", "1.0.0", "initial")
+        self.assertEqual(
+            self.request(
+                "POST",
+                "/deployments/d.a/changes",
+                "ops",
+                {
+                    "day": 2,
+                    "criticality": 5,
+                    "windows": [2],
+                },
+                "new-window",
+            )[0],
+            200,
+        )
+        scan(2, "1.1.0", "2.0.0", "closed")
+        scan(2, "1.1.0", "1.0.0", "reopened")
+        self.assertEqual(
+            self.request("POST", "/advisories/A/exploited", "feed", {"day": 4}, "flag")[
+                0
+            ],
+            200,
+        )
+        self.assert_error(self.scan(100, "7.0.0"), 409, "unknown_release")
+        self.assertEqual(self.release("3.0.0", day=20)[0], 201)
+
+        def get(path, caller="ops"):
+            status, payload = self.request("GET", path, caller)
+            self.assertEqual(status, 200)
+            return payload
+
+        first = get("/deployments/d.a?as_of=0", "red")["deployment"]
+        self.assertIsNone(first["last_scan_day"])
+        self.assertEqual((first["criticality"], first["windows"]), (3, [0, 2, 6]))
+        second = get("/deployments/d.a?as_of=2")["deployment"]
+        self.assertEqual(
+            (second["criticality"], second["windows"], second["last_scan_day"]),
+            (5, [2], 2),
+        )
+        checks = {
+            "/exposures?as_of=1": get("/exposures?as_of=1"),
+            "/exposures?as_of=2&ecosystem=plain&limit=1": get(
+                "/exposures?as_of=2&ecosystem=plain&limit=1"
+            ),
+            "/deployments/d.a?as_of=1": get("/deployments/d.a?as_of=1"),
+            "/summary?as_of=3": get("/summary?as_of=3"),
+        }
+        old = checks["/exposures?as_of=1"]["exposures"][0]
+        new = checks["/exposures?as_of=2&ecosystem=plain&limit=1"]["exposures"][0]
+        self.assertEqual(
+            (old["via"], old["fix_by"], old["exploited"]), (["api"], 8, False)
+        )
+        self.assertEqual(
+            (new["via"], new["opened_day"], new["fix_by"]), (["lib-a"], 2, 9)
+        )
+        self.assertEqual(get("/summary?as_of=1")["risk"], 270)
+        self.assertEqual(checks["/summary?as_of=3"]["risk"], 450)
+        self.assertEqual(get("/summary?as_of=9")["risk"], 4500)
+        self.assertEqual(get("/summary?as_of=10")["risk"], 22500)
+        self.assertEqual(
+            get("/exposures?as_of=2&after=d.a%2FA"),
+            {"exposures": [], "has_more": False},
+        )
+        self.assert_error(
+            self.request("GET", "/deployments/d.b?as_of=bad", "red"), 404, "not_found"
+        )
+        for path in (
+            "/summary?as_of=100",
+            "/summary?as_of=",
+            "/summary?as_of=1&as_of=2",
+        ):
+            self.assert_error(
+                self.request("GET", path, "ops"), 422, "validation_failed"
+            )
+
+        snapshot = get("/_test/export")
+        self.stop()
+        self.start()
+        self.assertEqual({path: get(path) for path in checks}, checks)
+        self.assertEqual(
+            self.request("POST", "/_test/reset", body=reset_data()), (204, None)
+        )
+        self.assertEqual(
+            self.request("POST", "/_test/import", body=snapshot), (204, None)
+        )
+        self.assertEqual({path: get(path) for path in checks}, checks)
 
     def test_concurrent_retries_commit_one_plan(self):
         barrier = Barrier(50)

@@ -12,7 +12,8 @@ import zstandard
 from validation import RequestError, invalid, require_object
 
 
-FORMAT = "exposure.sqlite.zstd.v2"
+FORMAT = "exposure.sqlite.zstd.v3"
+PREVIOUS_FORMAT = "exposure.sqlite.zstd.v2"
 LEGACY_FORMAT = "exposure.sqlite.v1"
 ZLIB_FORMATS = (LEGACY_FORMAT, "exposure.sqlite.v2")
 APPLICATION_ID = 0x4558504F
@@ -63,6 +64,13 @@ def read_scan_exposures(database):
     )
 
 
+def put_record(database, kind, name, value):
+    database.execute(
+        "INSERT OR REPLACE INTO records (kind, name, value) VALUES (?, ?, ?)",
+        (kind, name, encode(value)),
+    )
+
+
 class Store:
     def __init__(self, filename):
         if filename != ":memory:":
@@ -75,10 +83,7 @@ class Store:
             self.db.execute(statement)
 
     def put(self, kind, name, value):
-        self.db.execute(
-            "INSERT OR REPLACE INTO records (kind, name, value) VALUES (?, ?, ?)",
-            (kind, name, encode(value)),
-        )
+        put_record(self.db, kind, name, value)
 
     def retry(self, caller, key):
         row = self.db.execute(
@@ -91,11 +96,13 @@ class Store:
         return path, unpack(request), status, unpack(response)
 
     def remember(self, caller, key, path, request, status, response):
-        self.db.execute(
+        sequence = self.db.execute(
             "INSERT INTO retries (caller, key, path, request, status, response) "
             "VALUES (?, ?, ?, ?, ?, ?)",
             (caller, key, path, pack(request), status, pack(response)),
-        )
+        ).lastrowid
+        assert sequence is not None
+        return sequence
 
     def save_scan_exposures(
         self, deployment_id: str, opened: list[str], closed: list[str], day: int
@@ -132,7 +139,7 @@ class Store:
 
 def open_archive(body):
     require_object(body, ("format", "data", "sha256"))
-    if body["format"] not in (FORMAT, *ZLIB_FORMATS) or any(
+    if body["format"] not in (FORMAT, PREVIOUS_FORMAT, *ZLIB_FORMATS) or any(
         type(body[key]) is not str for key in ("data", "sha256")
     ):
         invalid("Expected an exported state document.")
@@ -148,7 +155,7 @@ def open_archive(body):
             invalid("The exported state checksum is invalid.")
         codec = (
             zstandard.ZstdDecompressor().decompressobj()
-            if body["format"] == FORMAT
+            if body["format"] in (FORMAT, PREVIOUS_FORMAT)
             else zlib.decompressobj()
         )
         data = codec.decompress(compressed)
