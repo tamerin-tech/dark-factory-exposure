@@ -118,7 +118,9 @@ class _Installation:
     first: int
     criticality: int
     opened: int = 0
+    accepted: int = 0
     exposures: list = field(default_factory=list)
+    acceptances: list[_Advisory] = field(default_factory=list)
 
     @property
     def can_close(self):
@@ -164,6 +166,11 @@ def _installed_on_day(day, deployments, releases, advisories, exposures):
         if installation is not None:
             advisory_id = row["advisory_id"]
             advisory = installation.package.advisories[advisory_id]
+            until = row.get("accepted_until")
+            if until is not None and day <= until:
+                installation.accepted |= advisory.flag
+                installation.acceptances.append(advisory)
+                continue
             installation.opened |= advisory.flag
             installation.exposures.append((advisory_id, advisory, row["fix_by"]))
     return installed
@@ -245,16 +252,19 @@ def _baseline(day, slots, installed):
     return list(selected.values())
 
 
-def _overdue_adjustments(installation, overdue):
-    """Add only the overdue premium, which applies to retained exposures."""
+def _risk_adjustments(installation, overdue):
+    """Adjust target risk for retained overdue and accepted exposures."""
     first = installation.first
     pending = [0] * (len(installation.package.releases) - first + 1)
-    for advisory in overdue:
-        premium = 4 * advisory.weight
+    changes = [(advisory, 4 * advisory.weight) for advisory in overdue]
+    changes.extend(
+        (advisory, -advisory.weight) for advisory in installation.acceptances
+    )
+    for advisory, change in changes:
         for start, stop in advisory.spans:
             if stop > first:
-                pending[start - first if start > first else 0] += premium
-                pending[stop - first] -= premium
+                pending[start - first if start > first else 0] += change
+                pending[stop - first] -= change
     return accumulate(pending)
 
 
@@ -262,7 +272,7 @@ def _best_fix(installation, overdue, current_risk):
     package, first = installation.package, installation.first
     cheapest = package.lowest_risk[first]
     coverage = package.coverage[cheapest]
-    if installation.opened & ~coverage:
+    if not installation.accepted and installation.opened & ~coverage:
         retained = [
             advisory
             for advisory in overdue
@@ -273,7 +283,7 @@ def _best_fix(installation, overdue, current_risk):
             overdue_risk = 4 * sum(advisory.weight for advisory in retained)
             return current_risk - package.risk[cheapest] - overdue_risk, cheapest
 
-    risk_adjustments = _overdue_adjustments(installation, overdue)
+    risk_adjustments = _risk_adjustments(installation, overdue)
     best_risk, best_index = None, None
     for index, premium in zip(range(first, len(package.releases)), risk_adjustments):
         if installation.opened & ~package.coverage[index]:
@@ -292,7 +302,7 @@ def _preventive(installed, active, occupied, remaining):
         package, first, opened = (
             installation.package,
             installation.first,
-            installation.opened,
+            installation.opened | installation.accepted,
         )
         latest = package.latest_with_coverage.get(opened, -1)
         if latest < first:
@@ -328,6 +338,7 @@ def _candidate(day, slots, installed):
             installation.package,
             installation.first,
             installation.opened,
+            installation.accepted,
             overdue,
         )
         if profile not in fixes:
@@ -661,14 +672,14 @@ class _Maintenance:
             for _, advisory, fix_by in installation.exposures
             if self.day > fix_by
         )
-        premiums = _overdue_adjustments(installation, overdue)
+        adjustments = _risk_adjustments(installation, overdue)
         targets = self.catalog.targets[package]
         initial = (
             self.catalog.equivalents[preferred],
             self._price(deployment_id, package, preferred),
         )
         ranked: dict[tuple, tuple[tuple[int, int], int]] = {}
-        for index, premium in zip(range(installation.first, end), premiums):
+        for index, adjustment in zip(range(installation.first, end), adjustments):
             if (
                 index < first
                 or not installation.opened & ~installation.package.coverage[index]
@@ -679,7 +690,7 @@ class _Maintenance:
             signature = (self.catalog.equivalents[target], price)
             if price > self.remaining or signature == initial:
                 continue
-            choice = ((installation.package.risk[index] + premium, -index), index)
+            choice = ((installation.package.risk[index] + adjustment, -index), index)
             if signature not in ranked or choice < ranked[signature]:
                 ranked[signature] = choice
         return [targets[index] for _, index in sorted(ranked.values())[:6]]
@@ -712,6 +723,11 @@ class _Maintenance:
             target = installation.package.index[release.version]
             coverage = installation.package.coverage[target]
             old_risk, new_risk = 0, installation.package.risk[target]
+            new_risk -= sum(
+                advisory.weight
+                for advisory in installation.acceptances
+                if advisory.flag & coverage
+            )
             for _, advisory, fix_by in installation.exposures:
                 old_risk += advisory.weight
                 if self.day > fix_by:
