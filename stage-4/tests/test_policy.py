@@ -65,6 +65,39 @@ def plan(snapshot, slots, mode="baseline", day=12):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_shared_exposure_rows_preserve_flat_plan_order(self):
+        class ExposureGroups:
+            def __init__(self, groups):
+                self.groups = groups
+
+            def __iter__(self):
+                raise AssertionError("shared rows were flattened")
+
+        inventory = [package("wren", "lib", "1.0.0")]
+        fleet = [
+            deployment("out", inventory, windows=(6,)),
+            deployment("a", inventory),
+            deployment("b", inventory, criticality=2),
+        ]
+        available = releases("wren", "lib", "1.0.0", "2.0.0", "3.0.0")
+        active = advisory("active", "wren", "lib", 80, (None, "2.0.0"))
+        accepted = advisory("accepted", "wren", "lib", 90, (None, "3.0.0"))
+        shared_rows = (
+            exposure("out", active),
+            {**exposure("out", accepted, fix_by=7), "accepted_until": 12},
+        )
+        flat = [
+            {**row, "deployment_id": d["deployment_id"]}
+            for d in fleet
+            for row in shared_rows
+        ]
+        grouped = ExposureGroups([(d["deployment_id"], shared_rows) for d in fleet])
+        for mode in ("baseline", "candidate"):
+            with self.subTest(mode=mode):
+                old = plan((fleet, available, [active, accepted], flat), 1, mode)
+                new = plan((fleet, available, [active, accepted], grouped), 1, mode)
+                self.assertEqual(new, old)
+
     def test_starting_policy_ignores_acceptance_through_its_last_day(self):
         inventory = [package("plain", name, "1.0.0") for name in ("app", "lib")]
         available = releases("plain", "app", "1.0.0", "2.0.0") + releases(

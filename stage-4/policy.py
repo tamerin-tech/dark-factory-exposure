@@ -128,6 +128,43 @@ class _Installation:
         return bool(self.opened & ~self.package.suffix_coverage[self.first])
 
 
+def _add_exposure(day, installation, row):
+    advisory_id = row["advisory_id"]
+    advisory = installation.package.advisories[advisory_id]
+    until = row.get("accepted_until")
+    if until is not None and day <= until:
+        installation.accepted |= advisory.flag
+        installation.acceptances.append(advisory)
+    else:
+        installation.opened |= advisory.flag
+        installation.exposures.append((advisory_id, advisory, row["fix_by"]))
+
+
+def _attach_grouped_exposures(day, installed, groups, windowed):
+    # Each shared row sequence describes the same inventory and ordered risks.
+    compiled: dict[int, dict[tuple, _Installation]] = {}
+    for deployment_id, rows in groups:
+        if deployment_id not in windowed:
+            continue
+        identity = id(rows)
+        if identity not in compiled:
+            source: dict[tuple, _Installation] = {}
+            for row in rows:
+                key = _package_key(row)
+                installation = installed.get((deployment_id, *key))
+                if installation is not None:
+                    _add_exposure(day, installation, row)
+                    source[key] = installation
+            compiled[identity] = source
+            continue
+        for key, source_installation in compiled[identity].items():
+            installation = installed[(deployment_id, *key)]
+            installation.opened = source_installation.opened
+            installation.accepted = source_installation.accepted
+            installation.exposures = source_installation.exposures
+            installation.acceptances = source_installation.acceptances
+
+
 def _installed_on_day(day, deployments, releases, advisories, exposures):
     release_groups: dict[tuple[str, str], list[str]] = {}
     for row in releases:
@@ -144,9 +181,12 @@ def _installed_on_day(day, deployments, releases, advisories, exposures):
         for key, versions in release_groups.items()
     }
     installed: dict[tuple[str, str, str], _Installation] = {}
+    grouped = getattr(exposures, "groups", None)
+    windowed = set()
     for deployment in deployments:
         if day % 7 not in deployment["windows"]:
             continue
+        windowed.add(deployment["deployment_id"])
         for row in deployment["packages"]:
             ecosystem, name = _package_key(row)
             package = packages.get((ecosystem, name))
@@ -161,19 +201,14 @@ def _installed_on_day(day, deployments, releases, advisories, exposures):
                     package, first, deployment["criticality"]
                 )
 
-    for row in exposures:
-        key = (row["deployment_id"], row["ecosystem"], row["package"])
-        installation = installed.get(key)
-        if installation is not None:
-            advisory_id = row["advisory_id"]
-            advisory = installation.package.advisories[advisory_id]
-            until = row.get("accepted_until")
-            if until is not None and day <= until:
-                installation.accepted |= advisory.flag
-                installation.acceptances.append(advisory)
-                continue
-            installation.opened |= advisory.flag
-            installation.exposures.append((advisory_id, advisory, row["fix_by"]))
+    if grouped is None:
+        for row in exposures:
+            key = (row["deployment_id"], row["ecosystem"], row["package"])
+            installation = installed.get(key)
+            if installation is not None:
+                _add_exposure(day, installation, row)
+    else:
+        _attach_grouped_exposures(day, installed, grouped, windowed)
     return installed
 
 
