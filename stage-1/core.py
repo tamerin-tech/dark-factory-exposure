@@ -5,7 +5,7 @@ from bisect import bisect_right
 from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass
-from threading import RLock
+from threading import Lock, RLock
 from typing import Callable
 from urllib.parse import parse_qsl, unquote, urlsplit
 
@@ -245,7 +245,9 @@ class Service:
         self.state = State.load(self.store.db)
         self.policy_mode = policy_mode
         self.lock = RLock()
+        self.import_lock = Lock()
         self.archive_cache: bytes | None = None
+        self.import_cache: bytes | None = None
 
     def handle(self, method, target, headers, raw_body):
         try:
@@ -257,7 +259,7 @@ class Service:
             if method == "GET" and path == "/health":
                 return 200, encode({"status": "ok"})
             if method == "POST" and path == "/_test/import":
-                self.import_state(decode_body(raw_body))
+                self.import_state(raw_body)
                 return 204, b""
             with self.lock:
                 if method == "POST" and path == "/_test/reset":
@@ -352,6 +354,7 @@ class Service:
             self.state = State.load(self.store.db)
             raise
         self.archive_cache = None
+        self.import_cache = None
         return status, response
 
     def reset(self, body):
@@ -371,17 +374,25 @@ class Service:
         state.deployment_ids = sorted(state.deployments)
         self.state = state
         self.archive_cache = None
+        self.import_cache = None
 
-    def import_state(self, body):
-        with closing(open_archive(body)) as incoming:
-            try:
-                state = State.load(incoming)
-            except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
-                invalid("The exported state records are invalid.")
+    def import_state(self, raw_body):
+        # Only one snapshot needs decoding at a time. Other endpoints can use
+        # the old state while the replacement is read and checked.
+        with self.import_lock:
             with self.lock:
-                incoming.backup(self.store.db)
-                self.state = state
-                self.archive_cache = None
+                if raw_body == self.import_cache:
+                    return
+            with closing(open_archive(decode_body(raw_body))) as incoming:
+                try:
+                    state = State.load(incoming)
+                except (sqlite3.Error, ValueError, TypeError, KeyError, AttributeError):
+                    invalid("The exported state records are invalid.")
+                with self.lock:
+                    incoming.backup(self.store.db)
+                    self.state = state
+                    self.archive_cache = None
+                    self.import_cache = raw_body
 
     def save_token(self, state, caller, token):
         state.set_token(caller, token)
