@@ -170,11 +170,16 @@ class State:
         for advisory_id, deployments in read_records(
             database, "publication_openings"
         ).items():
-            published_day = state.advisories[advisory_id]["published_day"]
+            advisory = state.advisories[advisory_id]
+            if advisory["withdrawn_day"] is not None:
+                continue
+            published_day = advisory["published_day"]
             require_integer(published_day, 0, state.day)
             for deployment_id in deployments:
                 state.opened[deployment_id][advisory_id] = published_day
         for deployment_id, advisory_id, opened_day in read_scan_exposures(database):
+            if state.advisories[advisory_id]["withdrawn_day"] is not None:
+                continue
             if opened_day is None:
                 state.opened[deployment_id].pop(advisory_id, None)
             else:
@@ -849,11 +854,15 @@ class Service:
 
     def withdraw_advisory(self, body, advisory, _caller):
         self.require_active_advisory(advisory)
+        state = self.state
         advisory_id = advisory["advisory_id"]
         day = body["day"]
         advisory["withdrawn_day"] = day
-        self.state.ranges[advisory_id] = ()
-        self.refresh_advisory_openings(advisory, day)
+        state.ranges[advisory_id] = ()
+        # The persisted withdrawal is terminal. It retires every current
+        # opening when state is loaded, including entries from older archives.
+        for deployment_id in state.deployments_by_package[package_key(advisory)]:
+            state.update_exposure(deployment_id, advisory_id, False, day)
         self.store.put("advisory", advisory_id, advisory)
         return 200, {"advisory": advisory}
 

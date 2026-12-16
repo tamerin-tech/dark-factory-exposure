@@ -916,6 +916,11 @@ class ServiceTests(unittest.TestCase):
         ):
             self.assert_error(feed(suffix, body, f"repeat-{suffix}"), 409, "withdrawn")
         self.assertEqual(feed("withdrawal", {"day": 19}, "withdraw"), withdrawn)
+        self.stop()
+        self.start()
+        self.assertEqual(self.request("GET", "/exposures", "ops")[1]["exposures"], [])
+        self.assertEqual(exposure(18)["opened_day"], 9)
+        self.assertEqual(feed("withdrawal", {"day": 19}, "withdraw"), withdrawn)
 
     def test_legacy_import_preserves_historical_response_bytes(self):
         previous = Store(":memory:")
