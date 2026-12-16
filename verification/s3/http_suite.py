@@ -543,6 +543,36 @@ class Contract(s1.StageCase):
                 self.assertFalse(len(combined) <= slots and additional_closure and legal(combined),
                                  f"day {day} omitted a legal simultaneous closure")
 
+    def test_13_direct_stage1_import_keeps_earlier_history_available(self):
+        if not s1.OPTIONS.stage1_url:
+            self.skipTest("requires the accepted Stage 1 service")
+        target = self.service
+        self.service = s1.Service(s1.OPTIONS.stage1_url)
+        self.reset(self.fixture)
+        self.post("/releases", "feed", s1.release(day=1), 201)
+        self.post("/advisories", "feed", s1.advisory("before-import", day=2), 201)
+        self.post("/deployments/D.z/scans", "scanner", s1.scan([("example", "1.9.0")], 3))
+        want_summary = self.get("/summary")
+        want_summary["day"] = 6
+        want_deployment = self.state()
+        want_deployment["packages"][0]["ecosystem"] = "plain"
+        want_exposure = {**self.exposures()[0], "ecosystem": "plain", "via": ["example"]}
+        self.post("/deployments/D.z/changes", "ops", {"day": 7, "criticality": 5})
+        archive = self.ask("GET", "/_test/export")
+        self.assertEqual(200, archive[0])
+        self.service = target
+        self.decoded(self.ask("POST", "/_test/import", raw=archive[1]), 204)
+        probes = (
+            ("/summary", want_summary),
+            ("/exposures", {"exposures": [want_exposure], "has_more": False}),
+            ("/deployments/D.z", {"deployment": want_deployment}),
+        )
+        for path, expected in probes:
+            with self.subTest(path=path):
+                answer = self.ask("GET", f"{path}?as_of=6", "ops")
+                self.assertEqual((200, expected), (answer[0], json.loads(answer[1])))
+        self.assertEqual(7, self.get("/summary", as_of=7)["day"])
+
 
 def previous_projection(value):
     if isinstance(value, dict):

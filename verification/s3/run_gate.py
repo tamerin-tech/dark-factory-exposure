@@ -24,8 +24,9 @@ def arguments():
     parser.add_argument("--screenshots", type=Path)
     parser.add_argument("--simulator-directory", type=Path)
     parser.add_argument("--seed-group", action="append", default=[])
+    parser.add_argument("--select", action="append", default=[], metavar="CLASS.TEST")
     args = parser.parse_args()
-    if args.tier == 2 and (args.simulator_directory is None or len(args.seed_group) != 3
+    if args.tier == 2 and not args.select and (args.simulator_directory is None or len(args.seed_group) != 3
                            or args.screenshots is None):
         parser.error("tier 2 needs screenshots, the simulator directory and three seed groups")
     return args
@@ -58,6 +59,10 @@ def main():
             group = "full" if args.tier == 2 else "smoke"
             common = [str(HERE / "http_suite.py"), candidate, "--group", group,
                       "--container", f"{name}-candidate", *inherited]
+            if args.select:
+                for name_of_check in args.select:
+                    common.extend(("--select", name_of_check))
+                return command("Selected Stage 3 independent checks", common)
             if args.tier == 2:
                 common.extend(("--import-url", start("receiver")))
             browser = [str(HERE.parent / "s2" / "dashboard.py"), candidate]
