@@ -129,3 +129,12 @@ Examiner checked all 41 specification rows and 12 house rows in [verification/s3
 - O3.501–506 use actual Stage 2 export bytes and check its history floor below, at and above on all history routes. Verify it survives a native Stage 3 round trip and restart. Direct Stage 1 import remains covered by O2.601–603 through prior byte-exact replies, imported day and continued operation.
 - H3.2–6 preserve the Stage 2 browser contract at representative keyboard widths, including loading and screenshot checks. Validate the Stage 3 sample via its documented Docker command and the provenance returned by the API.
 - H3.7–10 cover `standard`, `shared` and `staggered`, including each profile's largest configuration. Use two fresh default pairs and a maximum pair per profile at the gate, and report raw losses, score, audits, timings and scale projections.
+
+
+## Gate finding V3.1
+
+Examiner blocked `9777ec4544e8605dcbccac59c70318966939cc0b` at 14:14:36 UTC. O3.401 permits a date from 0 to the highest accepted day and O3.409 applies that rule to deployment reads. O3.506 explicitly adds a lower bound for a Stage 2 archive. The accepted Stage 1 archive also carries the earlier mutation and response history.
+
+The independent case imports a Stage 1 archive ending at day 7, then requests day 6 through all three historical routes. The candidate returned 422 on all three. The expected day-6 summary has risk 270, the exposure is open in plain, and the deployment shows its original criticality and day-3 scan. See the Examiner run `/srv/df/b/band-work/scratch/examiner/s3-t2-9777ec4-direct-stage1.log`, exit 1. The named-checker requirements were unchanged at Tier 1.
+
+Builder has one fix window through 14:24:36 UTC to restore direct Stage 1 historical reads, keep the Stage 2 floor and preserve historical response bytes. The Examiner rechecks the exact corrected revision. V3.1 is unresolved on the original candidate.
