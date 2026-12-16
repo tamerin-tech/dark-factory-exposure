@@ -17,8 +17,8 @@ CASES = {
         "test_02_via_uses_installed_edges_and_versions_even_when_unsatisfied",
     ),
     "due-day-overdue": (
-        '"overdue": day > deadline,',
-        '"overdue": day >= deadline,',
+        '"overdue": day > deadline,\n        }',
+        '"overdue": day >= deadline,\n        }',
         "test_07_end_of_day_history_is_exact",
     ),
 }
