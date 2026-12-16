@@ -20,8 +20,8 @@ SCHEMA = (
     "sequence INTEGER PRIMARY KEY, caller TEXT NOT NULL, key TEXT NOT NULL, "
     "path TEXT NOT NULL, request BLOB NOT NULL, status INTEGER NOT NULL, "
     "response BLOB NOT NULL, UNIQUE (caller, key))",
-    "CREATE TABLE IF NOT EXISTS opened_exposures ("
-    "deployment_id TEXT NOT NULL, advisory_id TEXT NOT NULL, opened_day TEXT NOT NULL, "
+    "CREATE TABLE IF NOT EXISTS scan_exposures ("
+    "deployment_id TEXT NOT NULL, advisory_id TEXT NOT NULL, opened_day TEXT, "
     "PRIMARY KEY (deployment_id, advisory_id)) WITHOUT ROWID",
 )
 EXPECTED_SCHEMA = {statement.replace(" IF NOT EXISTS", "") for statement in SCHEMA}
@@ -53,9 +53,9 @@ def read_records(database, kind):
     return {name: json.loads(value) for name, value in rows}
 
 
-def read_opened(database):
+def read_scan_exposures(database):
     return database.execute(
-        "SELECT deployment_id, advisory_id, opened_day FROM opened_exposures"
+        "SELECT deployment_id, advisory_id, opened_day FROM scan_exposures"
     )
 
 
@@ -93,29 +93,25 @@ class Store:
             (caller, key, path, pack(request), status, pack(response)),
         )
 
-    def open_exposures(self, pairs, day):
-        if pairs:
+    def save_scan_exposures(
+        self, deployment_id: str, opened: list[str], closed: list[str], day: int
+    ):
+        if opened or closed:
             opened_day = str(day)
+            rows: list[tuple[str, str, str | None]] = [
+                (deployment_id, advisory_id, opened_day) for advisory_id in opened
+            ]
+            rows.extend((deployment_id, advisory_id, None) for advisory_id in closed)
             self.db.executemany(
-                "INSERT INTO opened_exposures (deployment_id, advisory_id, opened_day) "
+                "INSERT OR REPLACE INTO scan_exposures (deployment_id, advisory_id, opened_day) "
                 "VALUES (?, ?, ?)",
-                (
-                    (deployment_id, advisory_id, opened_day)
-                    for deployment_id, advisory_id in pairs
-                ),
-            )
-
-    def close_exposures(self, pairs):
-        if pairs:
-            self.db.executemany(
-                "DELETE FROM opened_exposures WHERE deployment_id = ? AND advisory_id = ?",
-                pairs,
+                rows,
             )
 
     def clear(self):
         self.db.execute("DELETE FROM retries")
         self.db.execute("DELETE FROM records")
-        self.db.execute("DELETE FROM opened_exposures")
+        self.db.execute("DELETE FROM scan_exposures")
 
     def archive(self):
         data = self.db.serialize()

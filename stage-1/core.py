@@ -10,7 +10,7 @@ from typing import Callable
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from policy import choose_upgrades
-from storage import Store, encode, open_archive, read_opened, read_records
+from storage import Store, encode, open_archive, read_records, read_scan_exposures
 from validation import (
     ID,
     RequestError,
@@ -101,10 +101,25 @@ class State:
             state.add_advisory(advisory)
         for deployment in read_records(database, "deployment").values():
             state.add_deployment(deployment)
-        for deployment_id, advisory_id, opened_day in read_opened(database):
-            day = int(opened_day)
-            require_integer(day, 0, state.day)
-            state.update_exposure(deployment_id, advisory_id, True, day)
+        # Publication opens exposures across the fleet once. A later scan can
+        # record a new opening day for that pair or mark it closed with NULL.
+        for advisory_id, deployments in read_records(
+            database, "publication_openings"
+        ).items():
+            published_day = state.advisories[advisory_id]["published_day"]
+            require_integer(published_day, 0, state.day)
+            for deployment_id in deployments:
+                state.opened[deployment_id][advisory_id] = published_day
+        for deployment_id, advisory_id, opened_day in read_scan_exposures(database):
+            if opened_day is None:
+                state.opened[deployment_id].pop(advisory_id, None)
+            else:
+                day = int(opened_day)
+                require_integer(day, 0, state.day)
+                state.opened[deployment_id][advisory_id] = day
+        for deployment_id, exposures in state.opened.items():
+            for advisory_id, opened_day in exposures.items():
+                state.adjust_risk(deployment_id, advisory_id, opened_day, 1)
         state.deployment_ids = sorted(state.deployments)
         state.plans = {
             plan["day"]: plan for plan in read_records(database, "plan").values()
@@ -471,8 +486,9 @@ class Service:
             version = version_parts(state.inventory[deployment_id][package])
             if contains(intervals, version):
                 state.update_exposure(deployment_id, advisory_id, True, day)
-                opened.append((deployment_id, advisory_id))
-        self.store.open_exposures(opened, day)
+                opened.append(deployment_id)
+        if opened:
+            self.store.put("publication_openings", advisory_id, sorted(opened))
         return 201, {"advisory": advisory}
 
     def flag_exploited(self, body, advisory):
@@ -513,8 +529,8 @@ class Service:
         for package in inventory.keys() - previous.keys():
             state.deployments_by_package[package].add(deployment_id)
         day = body["day"]
-        opened: list[tuple[str, str]] = []
-        closed: list[tuple[str, str]] = []
+        opened: list[str] = []
+        closed: list[str] = []
         for package in previous.keys() | inventory.keys():
             current = inventory.get(package)
             if previous.get(package) == current:
@@ -525,9 +541,8 @@ class Service:
                     state.ranges[advisory_id], version
                 )
                 if state.update_exposure(deployment_id, advisory_id, is_open, day):
-                    (opened if is_open else closed).append((deployment_id, advisory_id))
-        self.store.open_exposures(opened, day)
-        self.store.close_exposures(closed)
+                    (opened if is_open else closed).append(advisory_id)
+        self.store.save_scan_exposures(deployment_id, opened, closed, day)
         state.inventory[deployment_id] = inventory
         deployment.update(packages=packages, last_scan_day=day)
         self.save_deployment(deployment)
