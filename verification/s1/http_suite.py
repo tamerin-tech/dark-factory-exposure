@@ -5,7 +5,6 @@ import concurrent.futures
 import copy
 import http.client
 import json
-import os
 import subprocess
 import threading
 import time
@@ -675,6 +674,7 @@ class FailureBattery(StageCase):
         packages = 100 if at_capacity else 10
         versions = 30 if at_capacity else 2
         advisories = 600 if at_capacity else 30
+        exposed_packages = 5 if at_capacity else packages
         full_fixture = self.reset_body([
             deployment(f"rack-{n:03d}", teams[n % len(teams)], 3)
             for n in range(fleet)
@@ -685,20 +685,30 @@ class FailureBattery(StageCase):
                 self.post("/releases", "feed", release(f"p{package:03d}", f"0.0.{version}"), 201)
         for number in range(advisories):
             self.post("/advisories", "feed", advisory(
-                f"alert-{number:03d}", package=f"p{number % packages:03d}",
+                f"alert-{number:03d}", package=f"p{number % exposed_packages:03d}",
                 ranges=[ranged(fixed="0.0.1")],
             ), 201)
         installed = 30 if at_capacity else 5
         for number in range(fleet):
-            record = [(f"p{(number + shift) % packages:03d}", "0.0.0")
-                      for shift in range(installed)]
+            if at_capacity:
+                indices = list(range(exposed_packages))
+                spread = packages - exposed_packages
+                indices.extend(exposed_packages + (number + shift) % spread
+                               for shift in range(installed - exposed_packages))
+            else:
+                indices = [(number + shift) % packages for shift in range(installed)]
+            record = [(f"p{index:03d}", "0.0.0") for index in indices]
             self.post(f"/deployments/rack-{number:03d}/scans", "scanner", scan(record))
-        expected_exposures = fleet * installed * (advisories // packages)
+        expected_exposures = fleet * advisories if at_capacity else fleet * installed * (advisories // packages)
         self.assertEqual(expected_exposures, self.get("/summary")["open_exposures"])
         day = 179 if at_capacity else 1
         if at_capacity:
-            for earlier in range(1, day):
+            for earlier in range(day - 1):
                 self.post("/plans", "ops", {"day": earlier, "slots": 0}, 201)
+            capacity_plan = self.post("/plans", "ops", {"day": day - 1, "slots": 1000}, 201)
+            upgrades = capacity_plan["plan"]["upgrades"]
+            self.assertEqual(1000, len(upgrades))
+            self.assertEqual(1000, len({(item["deployment_id"], item["package"]) for item in upgrades}))
 
         repeated = fresh()
         callers = [(repeated, 2)] * 20 + [(repeated, 3)] * 15
