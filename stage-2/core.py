@@ -665,7 +665,7 @@ class Service:
         if day in state.plans:
             conflict("already_planned", "A plan already exists for that day.")
         upgrades = []
-        if slots and state.risk_by_deadline:
+        if slots:
             eligible_ids = [
                 deployment_id
                 for deployment_id in state.deployment_ids

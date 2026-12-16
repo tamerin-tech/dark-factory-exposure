@@ -532,6 +532,32 @@ class ServiceTests(unittest.TestCase):
             [{"ecosystem": "plain", "package": "lib-a", "version": "1.0.0"}],
         )
 
+    def test_candidate_receives_fleet_even_without_open_exposures(self):
+        self.release("1.0.0")
+        self.release("2.0.0")
+        self.scan(0, "1.0.0")
+        upgrade = {
+            "deployment_id": "d.a",
+            "ecosystem": "plain",
+            "package": "lib-a",
+            "version": "2.0.0",
+        }
+
+        def choose(day, slots, deployments, releases, advisories, exposures, *, policy):
+            self.assertEqual((day, slots, policy), (0, 1, "candidate"))
+            self.assertEqual(len(deployments), 2)
+            self.assertEqual(len(releases), 2)
+            self.assertEqual(exposures, [])
+            return [upgrade]
+
+        with patch("core.choose_upgrades", choose):
+            self.assertEqual(
+                self.request(
+                    "POST", "/plans", "ops", {"day": 0, "slots": 1}, "preventive"
+                ),
+                (201, {"plan": {"day": 0, "slots": 1, "upgrades": [upgrade]}}),
+            )
+
     def test_ecosystem_identity_and_original_version_text(self):
         heron = {"ecosystem": "heron", "package": "lib-a", "version": "1.0"}
         crane = {"ecosystem": "crane", "package": "lib-a", "version": "01.00"}
