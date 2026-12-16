@@ -629,7 +629,12 @@ class Service:
                     if handler == "report_scan":
                         earliest = max(self.state.history.scan_floor, earliest - 14)
                     if day < earliest:
-                        conflict("stale_time", "The day precedes the allowed window.")
+                        message = (
+                            "The scan day precedes the allowed window."
+                            if handler == "report_scan"
+                            else "The day precedes the highest accepted day."
+                        )
+                        conflict("stale_time", message)
                     if day > self.state.day:
                         checkpoint = self.state.checkpoint()
                         self.state.dirty_openings = set()

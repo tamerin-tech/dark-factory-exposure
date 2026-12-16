@@ -1325,6 +1325,106 @@ class ServiceTests(unittest.TestCase):
         )
         self.assertEqual({path: get(path) for path in checks}, checks)
 
+    def test_concurrent_acceptance_retries_and_conflicts(self):
+        self.release("1.0.0")
+        self.advisory("A")
+        self.scan(0, "1.0.0")
+        body = {"day": 0, "deployment_id": "d.a", "advisory_id": "A"}
+        concurrent = Barrier(50)
+
+        def accept(until):
+            concurrent.wait(timeout=5)
+            return self.request(
+                "POST",
+                "/acceptances",
+                "red",
+                {**body, "until": until},
+                "decision",
+                raw=True,
+            )
+
+        with ThreadPoolExecutor(max_workers=50) as pool:
+            results = list(pool.map(accept, [20, 21] * 25))
+        winning = [reply for reply in results if reply[0] == 201]
+        self.assertEqual(len(winning), 25)
+        self.assertTrue(all(reply == winning[0] for reply in winning))
+        refused = [reply for reply in results if reply[0] == 409]
+        self.assertEqual(len(refused), 25)
+        self.assertTrue(
+            all(
+                json.loads(reply[1])["error"]["code"] == "idempotency_key_reuse"
+                for reply in refused
+            )
+        )
+        accepted = json.loads(winning[0][1])["acceptance"]["until"]
+        self.assertEqual(
+            self.request(
+                "POST", "/acceptances", "ops", {**body, "until": 22}, "decision"
+            )[0],
+            201,
+        )
+        self.release("2.0.0", 1)
+        self.stop()
+        self.start()
+        self.assertEqual(
+            self.request(
+                "POST",
+                "/acceptances",
+                "red",
+                {**body, "until": accepted},
+                "decision",
+                raw=True,
+            ),
+            winning[0],
+        )
+        self.assertEqual(
+            self.request("GET", "/exposures", "red")[1]["exposures"][0][
+                "accepted_until"
+            ],
+            22,
+        )
+
+    def test_an_unexecuted_plan_does_not_change_installed_state(self):
+        for version in ("1.0.0", "2.0.0"):
+            self.release(version)
+        self.advisory("A")
+        self.scan(0, "1.0.0")
+
+        def plan(day):
+            return self.request(
+                "POST",
+                "/plans",
+                "ops",
+                {"day": day, "slots": 1},
+                f"plan/{day}",
+                raw=True,
+            )
+
+        first = plan(0)
+        second = plan(2)
+        upgrade = [
+            {
+                "deployment_id": "d.a",
+                "ecosystem": "plain",
+                "package": "lib-a",
+                "version": "2.0.0",
+            }
+        ]
+        for result in (first, second):
+            self.assertEqual(result[0], 201)
+            self.assertEqual(json.loads(result[1])["plan"]["upgrades"], upgrade)
+        unchanged = self.request("GET", "/deployments/d.a", "ops")[1]["deployment"]
+        self.assertEqual(
+            (unchanged["last_scan_day"], unchanged["packages"][0]["version"]),
+            (0, "1.0.0"),
+        )
+        self.assertEqual(
+            self.request("GET", "/exposures", "ops")[1]["exposures"][0]["opened_day"], 0
+        )
+        self.assertEqual(self.scan(6, "2.0.0")[0], 200)
+        self.assertEqual(self.request("GET", "/exposures", "ops")[1]["exposures"], [])
+        self.assertEqual(plan(0), first)
+
     def test_concurrent_retries_commit_one_plan(self):
         barrier = Barrier(50)
 
