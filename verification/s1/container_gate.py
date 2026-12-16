@@ -108,10 +108,10 @@ def service(name, image, network, policy, probe):
         docker("rm", "--force", name, check=False)
 
 
-def command(name, arguments):
+def command(name, arguments, *, directory=None):
     print(f"Run {name}", flush=True)
     started = time.monotonic()
-    result = subprocess.run([sys.executable, "-B", *arguments], check=False)
+    result = subprocess.run([sys.executable, "-B", *arguments], cwd=directory, check=False)
     print(f"{name} exit {result.returncode}, wall {time.monotonic() - started:.3f}s", flush=True)
     return result.returncode
 
@@ -167,7 +167,8 @@ def main():
                         [*suite, "--group", "full", "--import-url", receiver]),
                 command("Stage 1 baseline contract",
                         [str(HERE / "http_suite.py"), baseline, "--baseline"]),
-                command("Stage 1 paired workload audits", quarter_arguments),
+                command("Stage 1 paired workload audits", quarter_arguments,
+                        directory=args.simulator_directory),
             ]
             return int(any(results))
     finally:
