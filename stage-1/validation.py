@@ -15,8 +15,8 @@ def invalid(message) -> NoReturn:
     raise RequestError(422, "validation_failed", message)
 
 
-def unknown() -> NoReturn:
-    raise RequestError(404, "not_found", "The requested record does not exist.")
+def not_found():
+    return RequestError(404, "not_found", "The requested record does not exist.")
 
 
 def conflict(code, message) -> NoReturn:

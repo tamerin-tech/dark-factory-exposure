@@ -16,9 +16,9 @@ from validation import (
     conflict,
     decode_body,
     invalid,
+    not_found,
     require_integer,
     require_string,
-    unknown,
     validate_advisory,
     validate_change,
     validate_exploited,
@@ -182,6 +182,16 @@ class Route:
     validator: Callable[[dict], None] | None = None
     resource: str | None = None
 
+    def validate_mutation(self, headers, raw_body):
+        assert self.validator is not None
+        body = decode_body(raw_body)
+        self.validator(body)
+        require_integer(body["day"], 0)
+        keys = headers.get_all("Idempotency-Key", [])
+        if len(keys) != 1 or not 1 <= len(keys[0]) <= 200:
+            invalid("An Idempotency-Key of 1 to 200 characters is required.")
+        return body, keys[0]
+
 
 ROUTES = (
     Route("POST", re.compile(r"/tokens"), ("ops",), "rotate_token", validate_token),
@@ -296,7 +306,7 @@ class Service:
                 path_id = match[1] if route.resource is not None else ""
                 break
         else:
-            unknown()
+            raise not_found()
 
         if role not in route.roles:
             raise RequestError(
@@ -306,18 +316,37 @@ class Service:
         if route.resource is not None:
             record = getattr(self.state, route.resource).get(path_id)
             if record is None or (role == "team" and record["team_id"] != team_id):
-                unknown()
+                refusal = not_found()
+                if route.validator is not None:
+                    self.remember_missing_record(
+                        caller, path, route, headers, raw_body, refusal
+                    )
+                raise refusal
         if route.validator is None:
             result = getattr(self, route.handler)(team_id, query, record)
             return 200, encode(result)
 
-        body = decode_body(raw_body)
-        route.validator(body)
-        require_integer(body["day"], 0)
-        keys = headers.get_all("Idempotency-Key", [])
-        if len(keys) != 1 or not 1 <= len(keys[0]) <= 200:
-            invalid("An Idempotency-Key of 1 to 200 characters is required.")
-        return self.write(caller, keys[0], path, body, route.handler, record)
+        body, key = route.validate_mutation(headers, raw_body)
+        return self.write(caller, key, path, body, route.handler, record)
+
+    def remember_missing_record(self, caller, path, route, headers, raw_body, refusal):
+        # Preserve a keyed 404 for a later retry after the record is created.
+        # While the record is absent, its 404 takes precedence over key checks.
+        try:
+            body, key = route.validate_mutation(headers, raw_body)
+        except RequestError:
+            return
+        if self.store.retry(caller, key) is None:
+            with self.store.db:
+                self.store.remember(
+                    caller,
+                    key,
+                    path,
+                    encode(body),
+                    refusal.status,
+                    encode(refusal.body),
+                )
+            self.archive_cache = self.import_cache = None
 
     def write(self, caller, key, path, body, handler, record):
         request = encode(body)
@@ -353,8 +382,7 @@ class Service:
             # releasing the lock so a later caller sees the committed snapshot.
             self.state = State.load(self.store.db)
             raise
-        self.archive_cache = None
-        self.import_cache = None
+        self.archive_cache = self.import_cache = None
         return status, response
 
     def reset(self, body):
@@ -373,8 +401,7 @@ class Service:
                 self.save_deployment(state, record["deployment_id"])
         state.deployment_ids = sorted(state.deployments)
         self.state = state
-        self.archive_cache = None
-        self.import_cache = None
+        self.archive_cache = self.import_cache = None
 
     def import_state(self, raw_body):
         # Only one snapshot needs decoding at a time. Other endpoints can use
@@ -417,7 +444,7 @@ class Service:
             target = {"role": body["role"]}
             caller = body["role"]
         if caller not in self.state.tokens:
-            unknown()
+            raise not_found()
         if body["token"] in self.state.used_tokens:
             conflict("token_taken", "That token is or was assigned to a caller.")
         self.save_token(self.state, caller, body["token"])
@@ -565,7 +592,7 @@ class Service:
         if deployment_id is not None:
             deployment = state.deployments.get(deployment_id)
             if deployment is None or (team_id and deployment["team_id"] != team_id):
-                unknown()
+                raise not_found()
         if len(params) != len(pairs) or params.keys() - {
             "deployment_id",
             "after",

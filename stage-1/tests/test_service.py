@@ -300,6 +300,85 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual([row["fix_by"] for row in body["exposures"]], [42, 19])
         self.assertTrue(body["exposures"][1]["exploited"])
 
+        large_day = 2**80 + 71
+        self.assertEqual(self.release("3.0.0", large_day)[0], 201)
+        self.assertEqual(
+            self.request("GET", "/summary", "ops")[1],
+            {
+                "day": large_day,
+                "open_exposures": 2,
+                "overdue": 2,
+                "exploited_open": 1,
+                "risk": 24250,
+            },
+        )
+
+    def test_all_mutations_require_valid_key_bounds(self):
+        self.release("1.0.0")
+        self.advisory("A")
+        day = {"day": 0}
+        operations = (
+            ("/releases", "feed", {**day, "package": "lib-a", "version": "1.1.0"}, 201),
+            (
+                "/advisories",
+                "feed",
+                {
+                    **day,
+                    "advisory_id": "B",
+                    "package": "lib-a",
+                    "ranges": [{"introduced": None, "fixed": None}],
+                    "severity": 0,
+                    "likelihood": 0,
+                },
+                201,
+            ),
+            ("/advisories/A/exploited", "feed", day, 200),
+            ("/deployments/d.a/scans", "scanner", {**day, "packages": []}, 200),
+            ("/deployments/d.a/changes", "ops", {**day, "criticality": 5}, 200),
+            ("/plans", "ops", {**day, "slots": 0}, 201),
+            (
+                "/tokens",
+                "ops",
+                {**day, "team_id": "red", "token": fixture_token("next")},
+                200,
+            ),
+        )
+        for index, (path, caller, body, expected) in enumerate(operations):
+            with self.subTest(path=path):
+                for key in (None, "", "a" * 201):
+                    result = self.request("POST", path, caller, body, key)
+                    self.assert_error(result, 422, "validation_failed")
+                key = chr(ord("a") + index) * 200
+                self.assertEqual(
+                    self.request("POST", path, caller, body, key)[0], expected
+                )
+
+    def test_keyed_missing_advisory_remains_a_refusal_after_publication(self):
+        path = "/advisories/A-later/exploited"
+        request = {"day": 0}
+        refusal = self.request("POST", path, "feed", request, "missing-advisory")
+        self.assert_error(refusal, 404, "not_found")
+        reused = self.request("POST", path, "feed", {"day": 7}, "missing-advisory")
+        self.assert_error(reused, 404, "not_found")
+        self.assertEqual(self.advisory("A-later", day=1)[0], 201)
+        self.assertEqual(
+            self.request("POST", path, "feed", request, "missing-advisory"), refusal
+        )
+        self.assert_error(
+            self.request("POST", path, "feed", {"day": 7}, "missing-advisory"),
+            409,
+            "idempotency_key_reuse",
+        )
+        self.assertEqual(
+            self.request("GET", "/advisories/A-later", "ops")[1]["advisory"][
+                "exploited_day"
+            ],
+            None,
+        )
+        self.assertEqual(
+            self.request("POST", path, "feed", {"day": 1}, "valid-advisory")[0], 200
+        )
+
     def test_replays_refusals_across_rotation_restart_and_import(self):
         refusal = self.scan(4, "1.0.0", key="remember-failure")
         self.assert_error(refusal, 409, "unknown_release")
@@ -326,9 +405,10 @@ class ServiceTests(unittest.TestCase):
             self.scan(4, "1.0.0", key="remember-failure", caller="next-scan"), refusal
         )
         _, snapshot = self.request("GET", "/_test/export")
-        self.assertEqual(
-            self.request("POST", "/_test/reset", body=reset_data()), (204, None)
-        )
+        original = self.filename
+        self.stop()
+        self.filename = original.with_name("restored.db")
+        self.start()
         self.assertEqual(
             self.request("POST", "/_test/import", body=snapshot), (204, None)
         )
@@ -361,6 +441,12 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(
             self.scan(4, "1.0.0", key="remember-failure", caller="next-scan"), refusal
         )
+        continued = self.scan(6, None, caller="next-scan")
+        self.assertEqual(continued[0], 200)
+        self.stop()
+        self.filename = original
+        self.start()
+        self.assertEqual(self.scan(6, None, caller="next-scan"), continued)
 
     def test_reset_validation_preserves_previous_state(self):
         self.assertEqual(self.release("1.0.0", 88)[0], 201)
