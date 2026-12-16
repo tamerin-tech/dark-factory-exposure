@@ -29,10 +29,11 @@ def _spans(versions, ranges):
     return merged
 
 
-@dataclass
+@dataclass(eq=False)
 class _Advisory:
     weight: int
     spans: list
+    flag: int
 
     def first_fix(self, current):
         span = bisect_right(self.spans, (current, float("inf"))) - 1
@@ -54,8 +55,8 @@ class _Package:
             exploited_day = advisory["exploited_day"]
             exploited = exploited_day is not None and exploited_day <= day
             weight = advisory["severity"] * (10 if exploited else 1)
-            self.advisories[advisory["advisory_id"]] = _Advisory(weight, spans)
             flag = 1 << bit
+            self.advisories[advisory["advisory_id"]] = _Advisory(weight, spans, flag)
             for start, stop in spans:
                 coverage_events[start] ^= flag
                 coverage_events[stop] ^= flag
@@ -116,9 +117,10 @@ def _installed_on_day(day, deployments, releases, advisories, exposures):
                 key = (deployment["deployment_id"], name)
                 installed[key] = _Installation(package, current, deployment["criticality"])
 
+    closable = {key: installation for key, installation in installed.items() if installation.can_close}
     for row in exposures:
-        installation = installed.get((row["deployment_id"], row["package"]))
-        if installation is not None and installation.can_close:
+        installation = closable.get((row["deployment_id"], row["package"]))
+        if installation is not None:
             advisory_id = row["advisory_id"]
             advisory = installation.package.advisories[advisory_id]
             installation.exposures.append((advisory_id, advisory, row["fix_by"]))
@@ -152,43 +154,53 @@ def _baseline(day, slots, installed):
     return selected
 
 
-def _overdue_adjustments(day, installation):
+def _overdue_adjustments(installation, overdue):
     """Add only the overdue premium, which applies to retained exposures."""
     current = installation.current
     pending = [0] * (len(installation.package.releases) - current + 1)
-    for _, advisory, fix_by in installation.exposures:
-        if day <= fix_by:
-            continue
+    for advisory in overdue:
         premium = 4 * advisory.weight
         for start, stop in advisory.spans:
             if stop > current:
-                pending[max(start - current, 0)] += premium
+                pending[start - current if start > current else 0] += premium
                 pending[stop - current] -= premium
     return accumulate(pending)
 
 
-def _best_fix(day, installation):
+def _best_fix(installation, overdue):
     package, current = installation.package, installation.current
-    adjustments = _overdue_adjustments(day, installation)
+    latest = package.coverage[-1]
+    if latest == package.suffix_coverage[current + 1]:
+        # Every other newer release holds the same advisories or a superset.
+        # Their weights are nonnegative, so the latest release wins the tie too.
+        gain = package.risk[current] - package.risk[-1]
+        gain += 4 * sum(advisory.weight for advisory in overdue if not latest & advisory.flag)
+        return gain, package.releases[-1]
+
+    adjustments = _overdue_adjustments(installation, overdue)
     old_risk = package.risk[current] + next(adjustments)
     opened = package.coverage[current]
     best_risk, best_index = None, None
-    for index, premium in enumerate(adjustments, current + 1):
-        if index == len(package.releases):
-            break
+    for index, premium in zip(range(current + 1, len(package.releases)), adjustments):
         if opened & ~package.coverage[index]:
             new_risk = package.risk[index] + premium
             if best_risk is None or new_risk <= best_risk:
                 best_risk, best_index = new_risk, index
-    return (old_risk - best_risk) * installation.criticality, package.releases[best_index]
+    return old_risk - best_risk, package.releases[best_index]
 
 
 def _candidate(day, slots, installed):
     ranked = []
+    fixes = {}
     for key, installation in installed.items():
         if installation.can_close:
-            gain, version = _best_fix(day, installation)
-            ranked.append((-gain, key, version))
+            overdue = tuple(advisory for _, advisory, fix_by in installation.exposures if day > fix_by)
+            # Identical installed and overdue advisories imply the same per-unit gain.
+            profile = (installation.package, installation.current, overdue)
+            if profile not in fixes:
+                fixes[profile] = _best_fix(installation, overdue)
+            gain, version = fixes[profile]
+            ranked.append((-gain * installation.criticality, key, version))
     return [_upgrade(key, version) for _, key, version in sorted(ranked)[:slots]]
 
 

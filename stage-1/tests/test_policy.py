@@ -85,12 +85,18 @@ class PolicyTests(unittest.TestCase):
         kept = advisory("kept", "lib", 80, (None, "2.0.0"), ("3.0.0", None))
         closed = advisory("closed", "lib", 20, (None, "2.0.0"))
         newly_open = advisory("new", "lib", 90, ("2.0.0", "3.0.0"))
+        installs = [deployment("overdue", {"lib": "1.0.0"}),
+                    deployment("within-deadline", {"lib": "1.0.0"})]
+        active = [exposure("overdue", kept, fix_by=39), exposure("overdue", closed, fix_by=180),
+                  exposure("within-deadline", kept, fix_by=40),
+                  exposure("within-deadline", closed, fix_by=180)]
         result = policy.choose_upgrades(
-            12, 1, [deployment("d", {"lib": "1.0.0"})],
+            40, 2, installs,
             releases("lib", "1.0.0", "2.0.0", "3.0.0"), [kept, closed, newly_open],
-            [exposure("d", kept, fix_by=11), exposure("d", closed)], policy="candidate",
+            active, policy="candidate",
         )
-        self.assertEqual(result, [upgrade("d", "lib", "2.0.0")])
+        self.assertEqual(result, [upgrade("overdue", "lib", "2.0.0"),
+                                  upgrade("within-deadline", "lib", "3.0.0")])
 
     def test_both_policies_cover_all_closures_within_windows_and_slots(self):
         a = advisory("a", "lib", 0, (None, "2.0.0"))
