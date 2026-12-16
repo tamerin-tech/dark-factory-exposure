@@ -92,6 +92,40 @@ class PolicyTests(unittest.TestCase):
             ],
         )
 
+    def test_baseline_reuses_the_walk_when_every_requirement_always_holds(self):
+        inventory = [package("wren", name, "1.0.0") for name in ("app", "lib")]
+        available = releases("wren", "lib", "1.0.0", "2.0.0", "3.0.0") + [
+            release("wren", "app", version, ("lib", "1.0.0", "4.0.0"))
+            for version in ("1.0.0", "2.0.0")
+        ]
+        risks = [advisory(name, "wren", "lib", 80, (None, "2.0.0")) for name in "ab"]
+        deployments = [deployment("a", inventory), deployment("b", inventory)]
+        snapshot = (
+            deployments,
+            available,
+            risks,
+            [
+                exposure(dep["deployment_id"], risk)
+                for dep in deployments
+                for risk in risks
+            ],
+        )
+        self.assertTrue(
+            policy.Catalog(12, available).requirements_always_hold(deployments, 12)
+        )
+        with patch.object(
+            policy.Catalog, "requirements_always_hold", return_value=False
+        ):
+            reference = plan(snapshot, 1)
+        self.assertEqual(plan(snapshot, 1), reference)
+        self.assertEqual(
+            reference, [upgrade(name, "wren", "lib", "2.0.0") for name in "ab"]
+        )
+        available.append(release("wren", "app", "3.0.0", ("lib", "1.0.0", "3.0.0")))
+        self.assertFalse(
+            policy.Catalog(12, available).requirements_always_hold(deployments, 12)
+        )
+
     def test_baseline_uses_numeric_order_and_oldest_uncovered_release(self):
         row = advisory("a", "plain", "libz", 70, (None, "1.10.0"), ("1.10.0", "1.11.0"))
         snapshot = (
