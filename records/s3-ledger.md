@@ -28,9 +28,9 @@ All earlier rows remain unchanged except the amendments below. Stage 2's [exact 
 | O1.402–404 and O1.406 | Continue validation and precedence with the new release object fields and history query handling. O3.401–402 defines the history check after limit and after. |
 | O1.601–603, O2.104 and O2.107 | Amended by O3.101–107. Release accepts optional requires and always includes requires in current release responses. |
 | O1.805–808 | Existing current deployment and mutation checks continue. O3.409–412 add a read of the deployment record from the end of an earlier day. |
-| O1.901–912 and O2.109–110 | Amended by O3.201–206 and O3.401–408. Return via in exposure records, add time-scoped reads and keep applicable paging and filters. |
+| O1.901–912 and O2.109–110 | Amended by O3.201–204, O3.401–406 and O3.408. Return via in exposure records, add time-scoped reads and keep applicable paging and filters. |
 | O1.1005 and O1.1007 | The meaning of a closure stays. The simulator applies all upgrades on a deployment simultaneously by O3.303. |
-| O1.1101–1105 | Present risk and summary continue. O3.406–407 extend all summary values to a requested earlier day. |
+| O1.1101–1105 | Present risk and summary continue. O3.406 extends all summary values to a requested earlier day. |
 | O1.1203 and O1.1301–1305, O2.601–603 | Add native history and dependencies to round trip, accept Stage 2 state with dependencies empty, preserve ecosystems and exact historical wire replies, and honor the imported history floor by O3.501–506. Continue accepted Stage 1 compatibility. |
 | O1.1401–1404 and O2.801–804 | Amended by O3.601–606. Preserve ranking and predecessor eligibility, add legal single-step revisits and smallest legal bundles. |
 | H1.1–14, H2.1–12 | Continue standalone packaging, baseline, sample, previous suites, browser states, fresh objective evidence, exact-revision acceptance and immutable prior floors. H3.1–12 map Stage 3 evidence. |
@@ -115,3 +115,28 @@ All earlier rows remain unchanged except the amendments below. Stage 2's [exact 
 | H3.12 | Commit and post the exact revision, delivered tree, results, scores, coverage, verdicts, carry-forward and elapsed time before Stage 4. | Lead | Verify acceptance and recorded evidence on main, and close the stage task. |
 
 No checker-derived requirement or verdict was available at opening.
+
+
+## Examiner audit amendments
+
+Examiner checked all 41 specification rows and 12 house rows in [verification/s3/ledger-audit.md](../verification/s3/ledger-audit.md), committed at `a9ce684636c173f932af2a3d26b409e0e00d522d`. The pre-implementation independent suite is `a881d59538eddfe40e5c452657c08fba7b5962bf`.
+
+- H3.1 and O3.1 verify the copy commit's 16 additions, frozen Stage 1 and Stage 2 trees, and protected root files again at the gate.
+- O3.101–108 exercise absent, empty, 10 and 11 requirements, nested malformed values, original wire spelling, canonical equality and dependency references before their first release. Retain body validation before remembered keys in O1.406 and O1.1203.
+- O3.201–204 and O3.404 prove roots over declared installed edges, including unsatisfied requirements and yanked installed sources. Test rooted and rootless cycles, multiple paths, and a historical provenance change without reopening the exposure.
+- O3.301–305 and O3.601–606 exercise both directions of final-edge constraints, unrelated preexisting violations, a complete small exhaustive reference, paid-slot reuse and a 30-member cycle requiring a simultaneous bundle. The baseline checks the first ranked feasible exposure and fewest upgrades.
+- O3.401–406 and O3.408–412 cover exact large dates, end-of-day order, gap days, paging and current caller authorization. Verify precedence between limit, after and as_of using the response where distinguishable and implementation review.
+- O3.501–506 use actual Stage 2 export bytes and check its history floor below, at and above on all history routes. Verify it survives a native Stage 3 round trip and restart. Direct Stage 1 import remains covered by O2.601–603 through prior byte-exact replies, imported day and continued operation.
+- H3.2–6 preserve the Stage 2 browser contract at representative keyboard widths, including loading and screenshot checks. Validate the Stage 3 sample via its documented Docker command and the provenance returned by the API.
+- H3.7–10 cover `standard`, `shared` and `staggered`, including each profile's largest configuration. Use two fresh default pairs and a maximum pair per profile at the gate, and report raw losses, score, audits, timings and scale projections.
+
+
+## Gate finding V3.1
+
+Examiner blocked `9777ec4544e8605dcbccac59c70318966939cc0b` at 14:14:36 UTC. O3.401 permits a date from 0 to the highest accepted day and O3.409 applies that rule to deployment reads. O3.506 explicitly adds a lower bound for a Stage 2 archive. The accepted Stage 1 archive also carries the earlier mutation and response history.
+
+The independent case imports a Stage 1 archive ending at day 7, then requests day 6 through all three historical routes. The candidate returned 422 on all three. The expected day-6 summary has risk 270, the exposure is open in plain, and the deployment shows its original criticality and day-3 scan. See the Examiner run `/srv/df/b/band-work/scratch/examiner/s3-t2-9777ec4-direct-stage1.log`, exit 1. The named-checker requirements were unchanged at Tier 1.
+
+Builder has one fix window through 14:24:36 UTC to restore direct Stage 1 historical reads, keep the Stage 2 floor and preserve historical response bytes. The Examiner rechecks the exact corrected revision. V3.1 is unresolved on the original candidate.
+
+Builder redelivered `7686d92bf0261dcccfa266fbee9c7492216afcf3` at 14:22:24 UTC, before the original cutoff and inside the single fix window. The product tree `2d0e637a1d1bf30c6632df44cb21e65f6d1ad578` contains fix `c5687a802f2617bb2765b9aa15978b07bd427b78`. It reconstructs direct Stage 1 history from accepted mutations, keeps the Stage 2 floor and preserves earlier response bytes. Builder's 180-day direct Stage 1 transfer passed 50 concurrent imports with a 2.2478 s peak, including 54,000 scans and hard recovery. The independent V3.1 recheck passed on the exact corrected revision. Its full gate runs against the frozen product, even after the new-work cutoff.
