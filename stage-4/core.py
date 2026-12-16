@@ -114,6 +114,7 @@ class State:
         self.package_masks = defaultdict(int)
         self.ranges = {}
         self.fix_intervals = {}
+        self.amendment_sequences: dict[str, int] = {}
         self.opened = {}
         self.opening_masks = {}
         self.dirty_openings: set[str] = set()
@@ -165,21 +166,37 @@ class State:
             state.add_deployment(deployment)
         for freeze in read_records(database, "freeze").values():
             state.add_freeze(freeze)
-        # Publication opens exposures across the fleet once. A later scan can
-        # record a new opening day for that pair or mark it closed with NULL.
+        amendments = read_records(database, "amendment_openings")
+        # A range amendment saves one current opening table for the advisory.
+        # Scans after that amendment can replace individual opening days.
         for advisory_id, deployments in read_records(
             database, "publication_openings"
         ).items():
             advisory = state.advisories[advisory_id]
-            if advisory["withdrawn_day"] is not None:
+            if advisory["withdrawn_day"] is not None or advisory_id in amendments:
                 continue
             published_day = advisory["published_day"]
             require_integer(published_day, 0, state.day)
             for deployment_id in deployments:
                 state.opened[deployment_id][advisory_id] = published_day
+        for advisory_id, amendment in amendments.items():
+            if state.advisories[advisory_id]["withdrawn_day"] is not None:
+                continue
+            sequence = amendment["sequence"]
+            require_integer(sequence, 1, state.sequence)
+            state.amendment_sequences[advisory_id] = sequence
+            for deployment_id, day in amendment["openings"].items():
+                require_integer(day, 0, state.day)
+                state.opened[deployment_id][advisory_id] = day
         for deployment_id, advisory_id, opened_day in read_scan_exposures(database):
             if state.advisories[advisory_id]["withdrawn_day"] is not None:
                 continue
+            amendment_sequence = state.amendment_sequences.get(advisory_id)
+            if amendment_sequence is not None:
+                sequence, separator, day_text = (opened_day or "").partition("/")
+                if not separator or int(sequence) <= amendment_sequence:
+                    continue
+                opened_day = day_text or None
             if opened_day is None:
                 state.opened[deployment_id].pop(advisory_id, None)
             else:
@@ -874,7 +891,8 @@ class Service:
         package = package_key(advisory)
         ranges = state.ranges[advisory_id]
         coverage = {}
-        rows = []
+        changed = False
+        openings = {}
         for deployment_id in state.deployments_by_package[package]:
             current = state.inventory[deployment_id][package]
             if current not in coverage:
@@ -883,8 +901,17 @@ class Service:
                 )
             is_open = coverage[current]
             if state.update_exposure(deployment_id, advisory_id, is_open, day):
-                rows.append((deployment_id, advisory_id, str(day) if is_open else None))
-        self.store.save_opening_rows(rows)
+                changed = True
+            if is_open:
+                openings[deployment_id] = state.opened[deployment_id][advisory_id]
+        if changed:
+            sequence = state.sequence + 1
+            self.store.put(
+                "amendment_openings",
+                advisory_id,
+                {"sequence": sequence, "openings": openings},
+            )
+            state.amendment_sequences[advisory_id] = sequence
 
     def accept_risk(self, body, _record, caller):
         state = self.state
@@ -975,16 +1002,15 @@ class Service:
             ((day, mask & ~previous.get(day, 0)) for day, mask in masks.items()),
             state.advisory_order,
         )
-        self.store.save_opening_rows(
-            [
-                (
-                    deployment_id,
-                    advisory_id,
-                    str(opened[advisory_id]) if advisory_id in opened else None,
-                )
-                for advisory_id in closed.keys() | opened.keys()
-            ]
-        )
+        rows = []
+        sequence_prefix = f"{state.sequence + 1}/"
+        for advisory_id in closed.keys() | opened.keys():
+            opening = opened.get(advisory_id)
+            day_text = str(opening) if opening is not None else None
+            if advisory_id in state.amendment_sequences:
+                day_text = sequence_prefix + (day_text or "")
+            rows.append((deployment_id, advisory_id, day_text))
+        self.store.save_opening_rows(rows)
         current = state.opened[deployment_id]
         for advisory_id in closed:
             current.pop(advisory_id)

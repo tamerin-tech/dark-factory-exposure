@@ -936,6 +936,59 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(exposure(18)["opened_day"], 9)
         self.assertEqual(feed("withdrawal", {"day": 19}, "withdraw"), withdrawn)
 
+    def test_amendment_openings_preserve_later_scans_on_restart(self):
+        def amend(day, introduced):
+            self.assertEqual(
+                self.request(
+                    "POST",
+                    "/advisories/A/amendments",
+                    "feed",
+                    {
+                        "day": day,
+                        "ranges": [{"introduced": introduced, "fixed": "3.0.0"}],
+                    },
+                    f"amend/{day}",
+                )[0],
+                200,
+            )
+
+        def openings(query=""):
+            status, page = self.request("GET", f"/exposures{query}", "ops")
+            self.assertEqual(status, 200)
+            return {
+                row["deployment_id"]: row["opened_day"] for row in page["exposures"]
+            }
+
+        for version in ("1.0.0", "2.0.0", "3.0.0"):
+            self.assertEqual(self.release(version)[0], 201)
+        self.assertEqual(self.scan(0, "1.0.0")[0], 200)
+        self.assertEqual(self.advisory("A", fixed="2.0.0")[0], 201)
+        self.assertEqual(self.scan(1, "1.0.0", "d.b")[0], 200)
+        amend(2, "2.0.0")
+        self.assertEqual(self.scan(2, "2.0.0")[0], 200)
+        self.assertEqual(self.scan(2, "2.0.0", "d.b")[0], 200)
+        self.assertEqual(self.scan(2, "1.0.0", "d.b", key="later-same-day")[0], 200)
+        amend(3, "1.0.0")
+        self.assertEqual(self.scan(3, "3.0.0")[0], 200)
+        self.assertEqual(openings(), {"d.b": 3})
+        self.assertEqual(openings("?as_of=2"), {"d.a": 2})
+        self.assertEqual(self.scan(2, "2.0.0", "d.b", key="late-correction")[0], 200)
+        expected = {
+            "": {"d.b": 2},
+            "?as_of=2": {"d.a": 2, "d.b": 2},
+            "?as_of=2&known=2": {"d.a": 2},
+        }
+        self.assertEqual({query: openings(query) for query in expected}, expected)
+        _, snapshot = self.request("GET", "/_test/export")
+
+        self.stop()
+        self.start()
+        self.assertEqual({query: openings(query) for query in expected}, expected)
+        self.assertEqual(
+            self.request("POST", "/_test/import", body=snapshot), (204, None)
+        )
+        self.assertEqual({query: openings(query) for query in expected}, expected)
+
     def test_legacy_import_preserves_historical_response_bytes(self):
         previous = Store(":memory:")
         release = {"day": 0, "package": "lib-a", "version": "1.0.0"}
