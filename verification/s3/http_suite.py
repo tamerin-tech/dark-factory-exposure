@@ -3,6 +3,7 @@
 import argparse
 import concurrent.futures
 import importlib.util
+import itertools
 import json
 import sys
 import threading
@@ -53,7 +54,8 @@ class Contract(s1.StageCase):
 
         good = requirement("library", "1.0.0-rc.2", "1.0.0")
         cases = [
-            None, {}, 4, "", [None], [False], [[]], [good] * 11,
+            None, {}, 4, "", [None], [False], [[]],
+            [requirement(f"optional-{n}") for n in range(11)],
             [requirement("service")], [good, requirement("library", "2.0.0")],
             [{**good, "ecosystem": "wren"}], [{**good, "unexpected": 1}],
             [{"package": "library"}], [{"range": s1.ranged()}],
@@ -485,6 +487,61 @@ class Contract(s1.StageCase):
                                          key=winning_key))
         self.assertEqual(zero_risk, self.get("/summary", as_of=0)["risk"])
         self.assertEqual(zero_risk * 5, self.get("/summary", as_of=day)["risk"])
+
+    def test_12_underfill_matches_exhaustive_small_graph(self):
+        one, two, three = "1.0.0", "2.0.0", "3.0.0"
+        graph = {
+            "app": {one: [], two: [requirement("bridge", two, three)],
+                    three: [requirement("bridge", three)]},
+            "bridge": {one: [requirement("app", fixed=two)],
+                       two: [requirement("app", two, three)], three: [requirement("app", three)]},
+            "client": {one: [requirement("bridge", fixed=three)],
+                       two: [requirement("bridge", three)]},
+        }
+        for package, releases in graph.items():
+            for version, edges in releases.items():
+                self.release(package, version, requires=edges)
+        for package in ("app", "bridge"):
+            self.post("/advisories", "feed", s2.alert("plain", package, f"alert-{package}", fixed=two), 201)
+        initial = dict.fromkeys(graph, one)
+        self.post("/deployments/D.z/scans", "scanner", plain_reading(0, *initial.items()))
+        alternatives = [
+            dict(zip(graph, choices, strict=True))
+            for choices in itertools.product(*(graph[package] for package in graph))
+        ]
+
+        def legal(changes):
+            versions = {**initial, **changes}
+            for package, version in versions.items():
+                for edge in graph[package][version]:
+                    target = edge["package"]
+                    if package not in changes and target not in changes:
+                        continue
+                    low, high = edge["range"]["introduced"], edge["range"]["fixed"]
+                    current = versions[target]
+                    if (low is not None and current < low) or (high is not None and current >= high):
+                        return False
+            return True
+
+        for day, slots in enumerate(range(5)):
+            upgrades = self.post("/plans", "ops", {"day": day, "slots": slots}, 201)["plan"]["upgrades"]
+            self.assertTrue(all(row["deployment_id"] == "D.z" and row["ecosystem"] == "plain"
+                                for row in upgrades))
+            chosen = {row["package"]: row["version"] for row in upgrades}
+            self.assertEqual(len(upgrades), len(chosen))
+            self.assertLessEqual(len(chosen), slots)
+            self.assertTrue(all(key in graph and value in graph[key] and value != one
+                                for key, value in chosen.items()))
+            self.assertTrue(legal(chosen))
+            if len(chosen) == slots:
+                continue
+            for alternative in alternatives:
+                if any(alternative[key] != value for key, value in chosen.items()):
+                    continue
+                combined = {key: value for key, value in alternative.items() if value != one}
+                additional_closure = any(key in combined and key not in chosen for key in ("app", "bridge"))
+                self.assertFalse(len(combined) <= slots and additional_closure and legal(combined),
+                                 f"day {day} omitted a legal simultaneous closure")
 
 
 def previous_projection(value):

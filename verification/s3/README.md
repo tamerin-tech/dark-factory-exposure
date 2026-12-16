@@ -26,5 +26,6 @@ The baseline command uses an instance with the starting policy selected. The fro
 | `test_09` | Native archive history, cross-instance transfer, rejected imports leaving state intact, hard recovery, and byte-exact historical replies. |
 | `test_10` | Actual Stage 1 and Stage 2 archive bytes, successful and refused historical replies, Stage 2 history floor and preservation through another export. |
 | `test_11` | A 50-way race over simultaneous plans, one effect, stable refusals, history and hard recovery. Full mode builds 180,000 exposures and 30-package bundles at every deployment within the declared capacity. |
+| `test_12` | Exhaustive independent enumeration of a small graph with different feasible bundles and slot budgets. |
 
 The unchanged browser surface reuses the Stage 2 keyboard, pointer and visual checks. The cold Stage 3 sample must also show historical dependency provenance through the public API. All HTTP timings use the handoff's half-limit targets. The exact gate records the named harness, sample, quality and all simulator profiles separately.
