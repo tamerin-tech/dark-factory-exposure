@@ -5,7 +5,6 @@ import concurrent.futures
 import copy
 import http.client
 import json
-import os
 import subprocess
 import threading
 import time
