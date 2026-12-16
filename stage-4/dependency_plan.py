@@ -37,6 +37,7 @@ class Catalog:
         self.components: dict[Package, tuple[Package, ...]] = {}
         self.equivalents: dict[Release, tuple] = {}
         thresholds: dict[Package, set[tuple]] = {}
+        requirements_by_shape: dict[tuple, dict[Package, Requirement]] = {}
         for row in releases:
             if row["day"] > day:
                 continue
@@ -44,21 +45,33 @@ class Catalog:
             key = (ecosystem, name)
             version = row["version"]
             order = parse_version(ecosystem, version)
-            requires = {}
-            for requirement in row.get("requires", ()):
-                interval = requirement["range"]
-                lower, upper = interval["introduced"], interval["fixed"]
-                target = (ecosystem, requirement["package"])
-                bounds = (
-                    parse_version(ecosystem, lower) if lower is not None else None,
-                    parse_version(ecosystem, upper) if upper is not None else None,
-                )
-                requires[target] = bounds
-                thresholds.setdefault(target, set()).update(
-                    value for value in bounds if value is not None
-                )
-                self.neighbors.setdefault(key, set()).add(target)
-                self.neighbors.setdefault(target, set()).add(key)
+            shape = (
+                key,
+                tuple(
+                    (
+                        requirement["package"],
+                        requirement["range"]["introduced"],
+                        requirement["range"]["fixed"],
+                    )
+                    for requirement in row.get("requires", ())
+                ),
+            )
+            requires = requirements_by_shape.get(shape)
+            if requires is None:
+                requires = {}
+                for target_name, lower, upper in shape[1]:
+                    target = (ecosystem, target_name)
+                    bounds = (
+                        parse_version(ecosystem, lower) if lower is not None else None,
+                        parse_version(ecosystem, upper) if upper is not None else None,
+                    )
+                    requires[target] = bounds
+                    thresholds.setdefault(target, set()).update(
+                        value for value in bounds if value is not None
+                    )
+                    self.neighbors.setdefault(key, set()).add(target)
+                    self.neighbors.setdefault(target, set()).add(key)
+                requirements_by_shape[shape] = requires
             release = Release(version, order, requires)
             self.all.setdefault(key, {})[order] = release
             if not row.get("yanked", False):
@@ -95,17 +108,17 @@ class Catalog:
             if day % 7 not in deployment["windows"]:
                 continue
             layout = tuple(
-                (
-                    (row["ecosystem"], row["package"]),
-                    parse_version(row["ecosystem"], row["version"]),
-                )
+                (row["ecosystem"], row["package"], row["version"])
                 for row in deployment["packages"]
             )
             if layout in checked_layouts:
                 continue
             checked_layouts.add(layout)
-            possible = dict(layout)
-            for source, current in layout:
+            possible = {
+                (ecosystem, package): parse_version(ecosystem, version)
+                for ecosystem, package, version in layout
+            }
+            for source, current in possible.items():
                 key = (source, current)
                 if key not in bounds_by_source:
                     targets = self.targets.get(source, ())
@@ -136,8 +149,9 @@ class Catalog:
 
 
 class Deployment:
-    def __init__(self, catalog, packages):
+    def __init__(self, catalog, packages, *, compatible=False):
         self.catalog = catalog
+        self.compatible = compatible
         self.running: dict[Package, Release] = {}
         self.selected: dict[Package, Release] = {}
         self.incoming: dict[Package, set[Package]] = {}
@@ -154,8 +168,9 @@ class Deployment:
                 release = Release(installed["version"], order, {})
             self.running[key] = release
             self.start[key] = bisect_right(catalog.orders.get(key, ()), order)
-            for target in release.requires:
-                self.incoming.setdefault(target, set()).add(key)
+            if not compatible:
+                for target in release.requires:
+                    self.incoming.setdefault(target, set()).add(key)
 
     def newer(self, package):
         if package in self.selected or package not in self.running:
@@ -201,7 +216,8 @@ class Deployment:
         legal = [
             index
             for index in range(max(first, first_fix), end)
-            if all(
+            if self.compatible
+            or all(
                 holds(self.selected.get(target) or self.running.get(target), required)
                 for target, required in targets[index].requires.items()
             )
@@ -229,6 +245,8 @@ class Deployment:
 
     def needs_repairs(self, added):
         """Return forced upgrades, or None when a requirement cannot be repaired."""
+        if self.compatible:
+            return {}
         forced: dict[Package, list[tuple]] = {}
         for source, release in added.items():
             for target, requirement in release.requires.items():
@@ -269,6 +287,9 @@ class Deployment:
                 yield release
 
     def apply(self, bundle):
+        if self.compatible:
+            self.selected.update(bundle)
+            return
         self.singletons.clear()
         self.hard_domains.clear()
         for package, release in bundle.items():

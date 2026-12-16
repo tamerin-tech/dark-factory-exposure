@@ -178,15 +178,47 @@ def validate_advisory(body):
     ecosystem, _ = require_package(body)
     require_integer(body["severity"], 0, 100)
     require_integer(body["likelihood"], 0, 1000)
-    require_array(body["ranges"])
-    if not 1 <= len(body["ranges"]) <= 10:
+    validate_ranges(ecosystem, body["ranges"])
+
+
+def validate_ranges(ecosystem, ranges):
+    require_array(ranges)
+    if not 1 <= len(ranges) <= 10:
         invalid("An advisory must have from one to ten ranges.")
-    for interval in body["ranges"]:
-        validate_range(ecosystem, interval)
+    for interval in ranges:
+        if ecosystem is None:
+            require_object(interval, ("introduced", "fixed"))
+        else:
+            validate_range(ecosystem, interval)
 
 
 def validate_exploited(body):
+    require_object(body, ("day",), ("since",))
+    if "since" in body:
+        require_integer(body["day"], 0)
+        require_integer(body["since"], 0, body["day"])
+
+
+def validate_amendment(body, ecosystem):
+    require_object(body, ("day",), ("ranges", "severity"))
+    if len(body) == 1:
+        invalid("An amendment requires ranges or severity.")
+    if "ranges" in body:
+        validate_ranges(ecosystem, body["ranges"])
+    if "severity" in body:
+        require_integer(body["severity"], 0, 100)
+
+
+def validate_withdrawal(body):
     require_object(body, ("day",))
+
+
+def validate_acceptance(body):
+    require_object(body, ("deployment_id", "advisory_id", "until", "day"))
+    require_string(body["deployment_id"], ID)
+    require_string(body["advisory_id"], ID)
+    require_integer(body["day"], 0)
+    require_integer(body["until"], body["day"])
 
 
 def validate_scan(body):

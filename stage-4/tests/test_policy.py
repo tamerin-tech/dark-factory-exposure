@@ -65,6 +65,106 @@ def plan(snapshot, slots, mode="baseline", day=12):
 
 
 class PolicyTests(unittest.TestCase):
+    def test_starting_policy_ignores_acceptance_through_its_last_day(self):
+        inventory = [package("plain", name, "1.0.0") for name in ("app", "lib")]
+        available = releases("plain", "app", "1.0.0", "2.0.0") + releases(
+            "plain", "lib", "1.0.0", "2.0.0"
+        )
+        accepted = advisory("accepted", "plain", "app", 100, (None, "2.0.0"))
+        active = advisory("active", "plain", "lib", 50, (None, "2.0.0"))
+        snapshot = (
+            [deployment("d", inventory, windows=(5, 6))],
+            available,
+            [accepted, active],
+            [
+                {**exposure("d", accepted, fix_by=7), "accepted_until": 12},
+                exposure("d", active),
+            ],
+        )
+        self.assertEqual(plan(snapshot, 1), [upgrade("d", "plain", "lib", "2.0.0")])
+        self.assertEqual(plan(snapshot, 2), [upgrade("d", "plain", "lib", "2.0.0")])
+        self.assertEqual(
+            plan(snapshot, 1, day=13), [upgrade("d", "plain", "app", "2.0.0")]
+        )
+
+    def test_candidate_does_not_charge_retained_accepted_risk(self):
+        inventory = [package("plain", "lib", "1.0.0")]
+        available = releases("plain", "lib", "1.0.0", "2.0.0", "3.0.0")
+        active = advisory("active", "plain", "lib", 80, (None, "2.0.0"))
+        accepted = advisory("accepted", "plain", "lib", 90, (None, "3.0.0"))
+        introduced = advisory("introduced", "plain", "lib", 20, ("3.0.0", None))
+        rows = [exposure("d", active), exposure("d", accepted, fix_by=7)]
+        snapshot = (
+            [deployment("d", inventory)],
+            available,
+            [active, accepted, introduced],
+            rows,
+        )
+        self.assertEqual(
+            plan(snapshot, 1, "candidate"), [upgrade("d", "plain", "lib", "3.0.0")]
+        )
+        rows[1]["accepted_until"] = 12
+        self.assertEqual(
+            plan(snapshot, 1, "candidate"), [upgrade("d", "plain", "lib", "2.0.0")]
+        )
+
+    def test_accepted_exposure_can_be_moved_as_required_bundle_support(self):
+        inventory = [package("plain", name, "1.0.0") for name in ("app", "lib")]
+        available = releases("plain", "lib", "1.0.0", "2.0.0") + [
+            release("plain", "app", "1.0.0", ("lib", None, "2.0.0")),
+            release("plain", "app", "2.0.0", ("lib", "2.0.0", None)),
+        ]
+        accepted = advisory("accepted", "plain", "app", 100, (None, "2.0.0"))
+        active = advisory("active", "plain", "lib", 50, (None, "2.0.0"))
+        snapshot = (
+            [deployment("d", inventory)],
+            available,
+            [accepted, active],
+            [{**exposure("d", accepted), "accepted_until": 30}, exposure("d", active)],
+        )
+        expected = [upgrade("d", "plain", name, "2.0.0") for name in ("app", "lib")]
+        for mode in ("baseline", "candidate"):
+            with self.subTest(mode=mode):
+                self.assertEqual(plan(snapshot, 1, mode), [])
+                self.assertEqual(plan(snapshot, 2, mode), expected)
+
+    def test_candidate_keeps_plan_order_with_certified_requirements(self):
+        inventory = [package("wren", name, "1.0.0") for name in ("app", "lib")]
+        available = [
+            release("wren", "app", "1.0.0", ("lib", "1.0.0", None)),
+            release("wren", "lib", "1.0.0"),
+            release("wren", "lib", "2.0.0", ("app", "1.0.0", None)),
+            release("wren", "lib", "3.0.0"),
+        ]
+        active = advisory("active", "wren", "lib", 80, (None, "2.0.0"))
+        accepted = advisory("accepted", "wren", "lib", 90, (None, "3.0.0"))
+        introduced = advisory("introduced", "wren", "lib", 20, ("3.0.0", None))
+        deployments = [deployment("a", inventory), deployment("b", inventory)]
+        snapshot = (
+            deployments,
+            available,
+            [active, accepted, introduced],
+            [
+                row
+                for dep in deployments
+                for row in (
+                    exposure(dep["deployment_id"], active),
+                    {**exposure(dep["deployment_id"], accepted), "accepted_until": 30},
+                )
+            ],
+        )
+        self.assertTrue(
+            policy.Catalog(12, available).requirements_always_hold(deployments, 12)
+        )
+        with patch.object(
+            policy.Catalog, "requirements_always_hold", return_value=False
+        ):
+            reference = plan(snapshot, 1, "candidate")
+        self.assertEqual(plan(snapshot, 1, "candidate"), reference)
+        self.assertEqual(
+            reference, [upgrade(dep, "wren", "lib", "2.0.0") for dep in "ab"]
+        )
+
     def test_baseline_can_share_a_selected_version_after_using_last_slot(self):
         urgent = advisory("high", "heron", "libz", 100, ("1.5", "3.0"))
         regular = advisory("low", "heron", "libz", 20, (None, "2.0"))
