@@ -341,13 +341,22 @@ class State:
             self.adjust_opening_mask(deployment_id, advisory_id, opened_day, False)
         return True
 
+    def exposure_facts(self, advisory_id, day):
+        advisory = self.advisories[advisory_id]
+        exploited_day = advisory["exploited_day"]
+        return (
+            package_key(advisory),
+            self.fix_intervals[advisory_id],
+            exploited_day is not None and exploited_day <= day,
+        )
+
     def exposure(
         self, deployment_id, advisory_id, opened_day, day, inventory=None, via=None
     ):
-        advisory = self.advisories[advisory_id]
-        ecosystem, package = package_key(advisory)
-        deadline = opened_day + self.fix_intervals[advisory_id]
-        exploited_day = advisory["exploited_day"]
+        (ecosystem, package), fix_interval, exploited = self.exposure_facts(
+            advisory_id, day
+        )
+        deadline = opened_day + fix_interval
         if inventory is None:
             inventory = self.inventory[deployment_id]
         result = {
@@ -358,12 +367,40 @@ class State:
             "version": inventory[ecosystem, package],
             "opened_day": opened_day,
             "fix_by": deadline,
-            "exploited": exploited_day is not None and exploited_day <= day,
+            "exploited": exploited,
             "overdue": day > deadline,
         }
         if via is not None:
             result["via"] = via[ecosystem, package]
         return result
+
+    def planning_exposures(self, deployment_ids, day):
+        # A fleet plan can visit the same advisory on every deployment. Resolve
+        # its package and day-specific properties once for the whole plan.
+        advisory_inputs = {
+            advisory_id: self.exposure_facts(advisory_id, day)
+            for advisory_id in self.advisories
+        }
+        exposures = []
+        for deployment_id in deployment_ids:
+            inventory = self.inventory[deployment_id]
+            for advisory_id, opened_day in sorted(self.opened[deployment_id].items()):
+                package, fix_interval, exploited = advisory_inputs[advisory_id]
+                deadline = opened_day + fix_interval
+                exposures.append(
+                    {
+                        "deployment_id": deployment_id,
+                        "advisory_id": advisory_id,
+                        "ecosystem": package[0],
+                        "package": package[1],
+                        "version": inventory[package],
+                        "opened_day": opened_day,
+                        "fix_by": deadline,
+                        "exploited": exploited,
+                        "overdue": day > deadline,
+                    }
+                )
+        return exposures
 
 
 @dataclass(frozen=True)
@@ -641,6 +678,7 @@ class Service:
                     invalid("The exported state records are invalid.")
                 with self.lock:
                     incoming.backup(self.store.db)
+                    self.store.clear_retry_cache()
                     self.state = state
                     self.archive_cache = None
                     self.import_cache = raw_body
@@ -825,13 +863,6 @@ class Service:
                 for deployment_id in state.deployment_ids
                 if not state.is_frozen(deployment_id, day)
             ]
-            exposures = [
-                state.exposure(deployment_id, advisory_id, opened_day, day)
-                for deployment_id in eligible_ids
-                for advisory_id, opened_day in sorted(
-                    state.opened[deployment_id].items()
-                )
-            ]
             upgrades = choose_upgrades(
                 day,
                 slots,
@@ -841,7 +872,7 @@ class Service:
                     for key, release in state.releases.items()
                 ],
                 list(state.advisories.values()),
-                exposures,
+                state.planning_exposures(eligible_ids, day),
                 policy=self.policy_mode,
             )
         plan = {"day": day, "slots": slots, "upgrades": upgrades}

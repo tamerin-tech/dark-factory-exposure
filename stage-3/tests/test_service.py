@@ -390,6 +390,30 @@ class ServiceTests(unittest.TestCase):
             self.request("POST", path, "feed", {"day": 1}, "valid-advisory")[0], 200
         )
 
+    def test_replayed_response_cache_is_replaced_on_reset_and_import(self):
+        first_body = {"day": 0, "package": "lib-a", "version": "1.0.0"}
+        second_body = {**first_body, "version": "2.0.0"}
+
+        def publish(body):
+            return self.request("POST", "/releases", "feed", body, "reused", raw=True)
+
+        first = publish(first_body)
+        self.assertEqual(first[0], 201)
+        self.assertEqual(publish(first_body), first)
+        _, snapshot = self.request("GET", "/_test/export")
+
+        self.assertEqual(
+            self.request("POST", "/_test/reset", body=reset_data()), (204, None)
+        )
+        second = publish(second_body)
+        self.assertEqual(second[0], 201)
+        self.assertEqual(publish(second_body), second)
+
+        self.assertEqual(
+            self.request("POST", "/_test/import", body=snapshot), (204, None)
+        )
+        self.assertEqual(publish(first_body), first)
+
     def test_replays_refusals_across_rotation_restart_and_import(self):
         refusal = self.scan(4, "1.0.0", key="remember-failure")
         self.assert_error(refusal, 409, "unknown_release")
@@ -520,9 +544,22 @@ class ServiceTests(unittest.TestCase):
             )
             self.assertTrue(all(row["requires"] == [] for row in releases))
             self.assertEqual(advisories[0]["exploited_day"], None)
-            self.assertEqual([row["deployment_id"] for row in exposures], ["d.a"])
-            self.assertTrue(exposures[0]["overdue"])
-            self.assertEqual(exposures[0]["fix_by"], 7)
+            self.assertEqual(
+                exposures,
+                [
+                    {
+                        "deployment_id": "d.a",
+                        "advisory_id": "A",
+                        "ecosystem": "plain",
+                        "package": "lib-a",
+                        "version": "1.0.0",
+                        "opened_day": 0,
+                        "fix_by": 7,
+                        "exploited": False,
+                        "overdue": True,
+                    }
+                ],
+            )
             return [upgrade]
 
         with patch("core.choose_upgrades", choose):

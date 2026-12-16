@@ -81,19 +81,30 @@ class Store:
         self.db.execute(f"PRAGMA application_id = {APPLICATION_ID}")
         for statement in SCHEMA:
             self.db.execute(statement)
+        self.retry_cache: (
+            tuple[tuple[str, str], tuple[str, bytes, int, bytes]] | None
+        ) = None
 
     def put(self, kind, name, value):
         put_record(self.db, kind, name, value)
 
     def retry(self, caller, key):
+        identity = caller, key
+        if self.retry_cache is not None and self.retry_cache[0] == identity:
+            return self.retry_cache[1]
         row = self.db.execute(
             "SELECT path, request, status, response FROM retries WHERE caller = ? AND key = ?",
-            (caller, key),
+            identity,
         ).fetchone()
         if row is None:
             return None
         path, request, status, response = row
-        return path, unpack(request), status, unpack(response)
+        replay = path, unpack(request), status, unpack(response)
+        self.retry_cache = identity, replay
+        return replay
+
+    def clear_retry_cache(self):
+        self.retry_cache = None
 
     def remember(self, caller, key, path, request, status, response):
         sequence = self.db.execute(
@@ -120,6 +131,7 @@ class Store:
             )
 
     def clear(self):
+        self.clear_retry_cache()
         self.db.execute("DELETE FROM retries")
         self.db.execute("DELETE FROM records")
         self.db.execute("DELETE FROM scan_exposures")
