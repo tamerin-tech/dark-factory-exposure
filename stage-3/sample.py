@@ -12,6 +12,7 @@ from uuid import uuid4
 
 
 ACCESS_FILE = Path("/tmp/exposure-sample-access")
+RELAY_VIA = ["edge-gateway", "traffic-worker"]
 
 
 def _post(base_url, path, body, expected, *, credential=None):
@@ -35,6 +36,20 @@ def _post(base_url, path, body, expected, *, credential=None):
 
 def _package(ecosystem, package, version):
     return {"ecosystem": ecosystem, "package": package, "version": version}
+
+
+def _verify_provenance(base_url, credential):
+    url = f"{base_url}/exposures?deployment_id=edge-api&ecosystem=wren&limit=50"
+    request = Request(url, headers={"Authorization": f"Bearer {credential}"})
+    try:
+        with urlopen(request, timeout=10) as response:
+            rows = json.load(response)["exposures"]
+    except HTTPError as error:
+        raise RuntimeError(f"GET /exposures returned HTTP {error.code}.") from None
+    if [(row["advisory_id"], row["via"]) for row in rows] != [("EX-101", RELAY_VIA)]:
+        raise RuntimeError(
+            "The sample's relay exposure did not show the expected via packages."
+        )
 
 
 def load_sample(base_url):
@@ -89,8 +104,25 @@ def load_sample(base_url):
         _package("plain", "libz", "1.3.0"),
         _package("heron", "reports-core", "2.0"),
     ]
+    requirements = {
+        "edge-gateway": ("relay-helper", "1.0.0"),
+        "relay-helper": ("relay", "1.3.0"),
+        "traffic-worker": ("relay", "1.3.0"),
+    }
+    inventory["edge-api"].extend(
+        _package("wren", name, "1.0.0") for name in requirements
+    )
     for release in [row for packages in inventory.values() for row in packages] + fixes:
-        _post(base_url, "/releases", {**release, "day": 0}, 201, credential=feed)
+        body = {**release, "day": 0}
+        if release["package"] in requirements:
+            dependency, first = requirements[release["package"]]
+            body["requires"] = [
+                {
+                    "package": dependency,
+                    "range": {"introduced": first, "fixed": "2.0.0"},
+                }
+            ]
+        _post(base_url, "/releases", body, 201, credential=feed)
 
     for advisory_id, ecosystem, name, fixed, severity in (
         ("EX-101", "wren", "relay", "1.4.0", 97),
@@ -122,6 +154,7 @@ def load_sample(base_url):
         )
     _post(base_url, "/advisories/EX-101/exploited", {"day": 4}, 200, credential=feed)
     _post(base_url, "/plans", {"day": 41, "slots": 0}, 201, credential=ops)
+    _verify_provenance(base_url, ops)
     return ops
 
 
@@ -150,6 +183,9 @@ def main():
     )
     print(
         "All ecosystems shows exploited, overdue and open exposures. Crane shows the empty state."
+    )
+    print(
+        "The sample's relay exposure has edge-gateway and traffic-worker as its via packages."
     )
     print("Refresh fleet reloads the current view.")
     print("Open dashboard with an empty token to see the access error.")

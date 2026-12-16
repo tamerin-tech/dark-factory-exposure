@@ -1,5 +1,6 @@
 from contextlib import redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
+import json
 from pathlib import Path
 from secrets import token_urlsafe
 from tempfile import TemporaryDirectory
@@ -11,7 +12,10 @@ import sample
 
 class DashboardSampleTests(unittest.TestCase):
     def test_loader_populates_all_ecosystems_through_public_routes(self):
-        with patch.object(sample, "_post") as post:
+        with (
+            patch.object(sample, "_post") as post,
+            patch.object(sample, "_verify_provenance") as provenance,
+        ):
             sample.load_sample("http://127.0.0.1:8080")
 
         requests = [call.args[1:] for call in post.call_args_list]
@@ -29,6 +33,32 @@ class DashboardSampleTests(unittest.TestCase):
         )
         self.assertEqual(sum(path.endswith("/scans") for path, _, _ in requests), 3)
         self.assertEqual(sum(path.endswith("/exploited") for path, _, _ in requests), 1)
+        self.assertEqual(
+            {
+                row["package"]: row["requires"][0]["package"]
+                for row in releases
+                if row.get("requires")
+            },
+            {
+                "edge-gateway": "relay-helper",
+                "relay-helper": "relay",
+                "traffic-worker": "relay",
+            },
+        )
+        self.assertEqual(provenance.call_count, 1)
+
+    def test_provenance_check_requires_both_top_level_packages(self):
+        credential = token_urlsafe(24)
+        for via in (["edge-gateway", "traffic-worker"], ["relay-helper"]):
+            data = {"exposures": [{"advisory_id": "EX-101", "via": via}]}
+            with patch.object(
+                sample, "urlopen", return_value=BytesIO(json.dumps(data).encode())
+            ):
+                if via == ["relay-helper"]:
+                    with self.assertRaisesRegex(RuntimeError, "expected via packages"):
+                        sample._verify_provenance("http://127.0.0.1:8080", credential)
+                else:
+                    sample._verify_provenance("http://127.0.0.1:8080", credential)
 
     def test_command_prints_published_port_and_protects_access(self):
         credential = token_urlsafe(24)
