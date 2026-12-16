@@ -1,0 +1,537 @@
+"""Black-box checks for the Stage 4 event dates and acceptance order."""
+
+import argparse
+import concurrent.futures
+import importlib.util
+import sys
+import threading
+import unittest
+from pathlib import Path
+
+
+_previous = Path(__file__).resolve().parents[1] / "s3" / "http_suite.py"
+_spec = importlib.util.spec_from_file_location("stage3_http", _previous)
+s3 = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = s3
+_spec.loader.exec_module(s3)
+s1, s2 = s3.s1, s3.s2
+
+
+class Contract(s1.StageCase):
+    def package(self, name="example"):
+        for version in ("1.0.0", "2.0.0"):
+            self.post("/releases", "feed", s1.release(name, version), 201)
+
+    def publish(self, advisory="notice", package="example", day=0, severity=95):
+        body = s1.advisory(
+            advisory,
+            package=package,
+            day=day,
+            severity=severity,
+            ranges=[s1.ranged(fixed="2.0.0")],
+        )
+        expected = {key: value for key, value in body.items() if key != "day"}
+        expected.update(
+            ecosystem="plain",
+            published_day=day,
+            exploited_day=None,
+            amended_day=None,
+            withdrawn_day=None,
+        )
+        self.assertEqual(
+            {"advisory": expected}, self.post("/advisories", "feed", body, 201)
+        )
+        return expected
+
+    def scan(self, day, version, deployment="D.z"):
+        path = f"/deployments/{deployment}/scans"
+        return self.post(path, "scanner", s1.scan([("example", version)], day))[
+            "deployment"
+        ]
+
+    def exposure(self, **params):
+        records = self.exposures(**params)
+        self.assertEqual(1, len(records))
+        return records[0]
+
+    def summary(self, day, count=0, weight=0, overdue=0, exploited=0, **params):
+        self.assertEqual(
+            dict(
+                day=day,
+                open_exposures=count,
+                overdue=overdue,
+                exploited_open=exploited,
+                risk=weight,
+            ),
+            self.get("/summary", as_of=day, **params),
+        )
+
+    def test_01_new_requests_validate_in_precedence_order(self):
+        self.package()
+        self.publish()
+        amend = "/advisories/notice/amendments"
+        withdraw = "/advisories/notice/withdrawal"
+        exploit = "/advisories/notice/exploited"
+        for path, body in (
+            (amend, {}),
+            (amend, {"day": 0}),
+            (amend, {"day": False, "severity": 90}),
+            (amend, {"day": 0, "severity": True}),
+            (amend, {"day": 0, "severity": 101}),
+            (amend, {"day": 0, "ranges": []}),
+            (amend, {"day": 0, "ranges": [{}]}),
+            (amend, {"day": 0, "ranges": [s1.ranged(fixed="2.0.0\n")]}),
+            (amend, {"day": 0, "ranges": [{**s1.ranged(), "extra": 1}]}),
+            (amend, {"day": 0, "ranges": [s1.ranged()] * 11}),
+            (amend, {"day": 0, "severity": 90, "package": "example"}),
+            (withdraw, {"day": 0, "severity": 90}),
+            (exploit, {"day": 2, "since": -1}),
+            (exploit, {"day": 2, "since": 3}),
+            (exploit, {"day": 2, "since": True}),
+            (exploit, {"day": 2, "since": "1"}),
+            (exploit, {"day": 2, "since": None}),
+        ):
+            with self.subTest(path=path, fields=tuple(body)):
+                self.denied(path, "feed", body, 422, "validation_failed")
+        self.denied("/advisories/missing/amendments", "scanner", {}, 403, "forbidden")
+        self.denied("/advisories/missing/amendments", "feed", {}, 404, "not_found")
+        self.error(
+            self.ask("POST", amend, "feed", {"day": 0, "severity": 90}),
+            422,
+            "validation_failed",
+        )
+        key = s1.fresh()
+        first = self.ask("POST", amend, "feed", {"day": 2, "severity": 90}, key=key)
+        self.decoded(first, 200)
+        self.post(withdraw, "feed", {"day": 4})
+        self.assertEqual(
+            first, self.ask("POST", amend, "feed", {"day": 2, "severity": 90}, key=key)
+        )
+        self.denied(amend, "feed", {"day": 2}, 422, "validation_failed", key=key)
+        self.denied(
+            amend,
+            "feed",
+            {"day": 2, "severity": 91},
+            409,
+            "idempotency_key_reuse",
+            key=key,
+        )
+        self.denied(amend, "feed", {"day": 3, "severity": 91}, 409, "stale_time")
+        for path, body in (
+            (amend, {"day": 4, "severity": 91}),
+            (withdraw, {"day": 4}),
+            (exploit, {"day": 4}),
+        ):
+            self.denied(path, "feed", body, 409, "withdrawn")
+
+    def test_02_amendment_severity_and_same_day_lifecycle(self):
+        self.package()
+        advisory = self.publish(day=1)
+        self.scan(2, "1.0.0")
+        self.assertEqual(
+            (2, 9, None),
+            tuple(
+                self.exposure()[key]
+                for key in ("opened_day", "fix_by", "accepted_until")
+            ),
+        )
+        path = "/advisories/notice/amendments"
+        advisory.update(severity=50, amended_day=4)
+        self.assertEqual(
+            {"advisory": advisory}, self.post(path, "feed", {"day": 4, "severity": 50})
+        )
+        self.assertEqual(
+            (2, 92), tuple(self.exposure()[key] for key in ("opened_day", "fix_by"))
+        )
+        self.post(path, "feed", {"day": 6, "ranges": [s1.ranged(introduced="2.0.0")]})
+        self.assertEqual([], self.exposures())
+        advisory.update(severity=75, amended_day=6)
+        self.assertEqual(
+            {"advisory": advisory},
+            self.post(
+                path,
+                "feed",
+                {
+                    "day": 6,
+                    "ranges": advisory["ranges"],
+                    "severity": 75,
+                },
+            ),
+        )
+        self.assertEqual(
+            (6, 36), tuple(self.exposure()[key] for key in ("opened_day", "fix_by"))
+        )
+        advisory["withdrawn_day"] = 9
+        self.assertEqual(
+            {"advisory": advisory},
+            self.post("/advisories/notice/withdrawal", "feed", {"day": 9}),
+        )
+        self.assertEqual({"advisory": advisory}, self.get("/advisories/notice"))
+        self.summary(1)
+        self.summary(2, 1, 285)
+        self.summary(4, 1, 150)
+        self.summary(6, 1, 225)
+        self.summary(9)
+        self.assertEqual(9, self.exposure(as_of=2)["fix_by"])
+        self.assertEqual(92, self.exposure(as_of=5)["fix_by"])
+        self.assertEqual([], self.exposures(as_of=9))
+
+    def test_03_exploit_effective_date_and_known_boundary(self):
+        self.package()
+        self.publish(day=2)
+        self.scan(2, "1.0.0")
+        path = "/advisories/notice/exploited"
+        self.denied(path, "feed", {"day": 30, "since": 1}, 409, "before_publication")
+        self.assertEqual(2, self.get("/summary")["day"])
+        self.post("/deployments/D:a/changes", "ops", {"day": 8, "criticality": 4})
+        response = self.post(path, "feed", {"day": 10, "since": 3})
+        self.assertEqual(3, response["advisory"]["exploited_day"])
+        self.summary(2, 1, 285, known=10)
+        self.summary(4, 1, 285, known=7)
+        self.summary(4, 1, 285, known=9)
+        self.summary(4, 1, 2850, exploited=1, known=10)
+        self.summary(4, 1, 2850, exploited=1)
+        self.assertFalse(self.exposure(as_of=4, known=9)["exploited"])
+        self.assertTrue(self.exposure(as_of=4, known=10)["exploited"])
+        self.denied(path, "feed", {"day": 10, "since": 2}, 409, "already_exploited")
+        self.post("/advisories/notice/withdrawal", "feed", {"day": 11})
+        self.denied(path, "feed", {"day": 11}, 409, "withdrawn")
+        self.assertTrue(self.exposure(as_of=4)["exploited"])
+        self.assertEqual([], self.exposures())
+
+    def late_fixture(self):
+        self.package()
+        self.publish()
+        self.scan(2, "1.0.0")
+        self.scan(11, "2.0.0")
+        self.post("/deployments/D:a/changes", "ops", {"day": 20, "criticality": 4})
+
+    def test_04_late_scan_updates_history_and_respects_accepted_prefix(self):
+        self.late_fixture()
+        late = "/deployments/D.z/scans"
+        self.assertEqual(11, self.scan(6, "2.0.0")["last_scan_day"])
+        self.denied(
+            late, "scanner", s1.scan([("example", "1.0.0")], 5), 409, "stale_time"
+        )
+        self.denied(
+            "/advisories/notice/amendments",
+            "feed",
+            {"day": 19, "severity": 90},
+            409,
+            "stale_time",
+        )
+        self.assertEqual(20, self.get("/summary")["day"])
+        self.summary(8)
+        self.summary(8, 1, 285, known=19)
+        self.summary(8, known=20)
+        self.post("/deployments/D:a/changes", "ops", {"day": 22, "criticality": 5})
+        self.scan(8, "1.0.0")
+        self.summary(8, 1, 285)
+        self.summary(8, known=20)
+        self.summary(8, known=21)
+        self.summary(8, 1, 285, known=22)
+        self.assertEqual(8, self.exposure(as_of=8)["opened_day"])
+        self.assertEqual(2, self.exposure(as_of=8, known=19)["opened_day"])
+        for day, version, latest in (
+            (5, "1.0.0", 2),
+            (6, "2.0.0", 6),
+            (8, "1.0.0", 8),
+            (11, "2.0.0", 11),
+            (22, "2.0.0", 11),
+        ):
+            record = self.get("/deployments/D.z", "A", as_of=day)["deployment"]
+            self.assertEqual(version, record["packages"][0]["version"])
+            self.assertEqual(latest, record["last_scan_day"])
+        self.assertEqual(
+            self.state(), self.get("/deployments/D.z", as_of=22)["deployment"]
+        )
+        self.assertEqual([], self.exposures())
+
+    def test_05_known_query_validation_and_team_filters(self):
+        self.late_fixture()
+        for path in ("/exposures", "/summary"):
+            for query in (
+                "known=5",
+                "as_of=10&known=9",
+                "as_of=10&known=21",
+                "as_of=21&known=21",
+                "as_of=0&known=-1",
+                "as_of=2&known=2.0",
+                "as_of=2&known=",
+                "as_of=2&known=2&known=2",
+                "as_of=0&known=0%0A",
+            ):
+                with self.subTest(path=path, query=query):
+                    self.error(
+                        self.ask("GET", f"{path}?{query}", "ops"),
+                        422,
+                        "validation_failed",
+                    )
+        self.error(
+            self.ask("GET", "/exposures?limit=0&after=bad&as_of=x&known=x", "ops"),
+            422,
+            "validation_failed",
+        )
+        self.error(
+            self.ask("GET", "/exposures?after=bad&as_of=x&known=x", "ops"),
+            422,
+            "validation_failed",
+        )
+        self.error(
+            self.ask("GET", "/exposures?deployment_id=D%3Aa&as_of=8&known=19", "A"),
+            404,
+            "not_found",
+        )
+        self.error(self.ask("GET", "/summary?as_of=8&known=19", "A"), 403, "forbidden")
+        match = self.exposures(
+            "A", as_of=8, known=19, ecosystem="plain", deployment_id="D.z", limit=1
+        )
+        self.assertEqual([self.exposure(as_of=8)], match)
+        self.assertEqual([], self.exposures("A", as_of=8, known=19, after="D.z/notice"))
+        self.assertEqual([], self.exposures("B", as_of=8, known=19))
+
+    def accept(self, day, until, deployment="D.z", advisory="notice", caller="A"):
+        body = dict(
+            deployment_id=deployment, advisory_id=advisory, until=until, day=day
+        )
+        result = self.post("/acceptances", caller, body, 201)
+        self.assertEqual(
+            {
+                "acceptance": dict(
+                    deployment_id=deployment,
+                    advisory_id=advisory,
+                    until=until,
+                    **{"from": day},
+                )
+            },
+            result,
+        )
+
+    def test_06_risk_acceptance_intervals_and_planning(self):
+        self.package()
+        self.publish()
+        self.scan(2, "1.0.0")
+        self.scan(2, "1.0.0", "d-1")
+        self.post("/advisories/notice/exploited", "feed", {"day": 3, "since": 2})
+        path = "/acceptances"
+        body = dict(deployment_id="D.z", advisory_id="notice", until=12, day=4)
+        self.denied(path, "B", body, 404, "not_found")
+        self.denied(path, "feed", body, 403, "forbidden")
+        self.denied(path, "ops", {**body, "deployment_id": "missing"}, 404, "not_found")
+        self.denied(path, "A", {**body, "advisory_id": "missing"}, 409, "not_exposed")
+        for bad in (
+            {**body, "until": 3},
+            {**body, "until": True},
+            {**body, "until": "12"},
+            {**body, "extra": 0},
+            {key: value for key, value in body.items() if key != "until"},
+        ):
+            self.denied(path, "A", bad, 422, "validation_failed")
+        self.accept(4, 30)
+        self.accept(5, 12, caller="ops")
+        self.accept(6, 6, "d-1")
+        plan = self.post("/plans", "ops", {"day": 6, "slots": 9}, 201)["plan"]
+        if s1.OPTIONS.baseline:
+            self.assertEqual([], plan["upgrades"])
+        else:
+            items = s3.plan_items(plan)
+            self.assertEqual(len(items), len(plan["upgrades"]))
+            self.assertLessEqual(items, {("D.z", "plain", "example", "2.0.0")})
+        self.summary(6, 2, 0, exploited=2)
+        self.scan(7, "2.0.0")
+        self.scan(8, "1.0.0")
+        self.summary(8, 2, 2850, exploited=2)
+        history = self.exposures(as_of=8, deployment_id="D.z")[0]
+        self.assertEqual(
+            (8, 30, False),
+            (history["opened_day"], history["accepted_until"], history["overdue"]),
+        )
+        plan = self.post("/plans", "ops", {"day": 8, "slots": 9}, 201)["plan"]
+        self.assertIn(("d-1", "plain", "example", "2.0.0"), s3.plan_items(plan))
+        if s1.OPTIONS.baseline:
+            self.assertEqual(
+                {"d-1"}, {row["deployment_id"] for row in plan["upgrades"]}
+            )
+        self.post("/deployments/D:a/changes", "ops", {"day": 31, "criticality": 4})
+        self.summary(30, 2, 14250, overdue=1, exploited=2)
+        self.summary(31, 2, 28500, overdue=2, exploited=2)
+        self.assertIsNone(self.exposures(deployment_id="D.z")[0]["accepted_until"])
+
+    def test_07_failed_plan_leaves_inventory_until_next_observed_scan(self):
+        self.package()
+        self.publish()
+        self.scan(1, "1.0.0")
+        first = self.post("/plans", "ops", {"day": 2, "slots": 1}, 201)["plan"]
+        second = self.post("/plans", "ops", {"day": 3, "slots": 1}, 201)["plan"]
+        expected = {("D.z", "plain", "example", "2.0.0")}
+        self.assertEqual(expected, s3.plan_items(first))
+        self.assertEqual(expected, s3.plan_items(second))
+        self.assertEqual("1.0.0", self.state()["packages"][0]["version"])
+        self.scan(3, "2.0.0")
+        self.assertEqual(
+            [],
+            self.post("/plans", "ops", {"day": 4, "slots": 1}, 201)["plan"]["upgrades"],
+        )
+
+    def test_08_native_transfer_preserves_known_and_conflicting_retries(self):
+        self.late_fixture()
+        path = "/deployments/D.z/scans"
+        events = [
+            (path, "scanner", s1.scan([("example", "2.0.0")], 6), 200),
+            ("/deployments/D:a/changes", "ops", {"day": 22, "criticality": 4}, 200),
+            (path, "scanner", s1.scan([("example", "1.0.0")], 8), 200),
+            (path, "scanner", s1.scan([("example", "1.0.0")], 7), 409),
+        ]
+        saved = []
+        for route, role, body, code in events:
+            key = s1.fresh()
+            raw = self.ask("POST", route, role, body, key=key)
+            self.decoded(raw, code)
+            saved.append((route, role, body, key, raw))
+        self.summary(8, known=20)
+        self.summary(8, 1, 285, known=22)
+        archive = self.ask("GET", "/_test/export")
+        self.assertEqual(200, archive[0])
+        if s1.OPTIONS.import_url:
+            self.service = s1.Service(s1.OPTIONS.import_url)
+        else:
+            self.reset(self.fixture)
+        self.decoded(self.ask("POST", "/_test/import", raw=archive[1]), 204)
+        if s1.OPTIONS.container and not s1.OPTIONS.import_url:
+            s1.FailureBattery.hard_restart(self)
+        self.summary(8, known=20)
+        self.summary(8, 1, 285, known=22)
+        for route, role, body, key, raw in saved:
+            self.assertEqual(raw, self.ask("POST", route, role, body, key=key))
+
+    def test_09_genuine_predecessors_keep_replies_and_history_floors(self):
+        target = self.service
+        donors = (s1.OPTIONS.stage1_url, s1.OPTIONS.stage2_url, s1.OPTIONS.stage3_url)
+        if not all(donors):
+            self.skipTest("requires the three accepted predecessor services")
+        for stage, donor in enumerate(donors, 1):
+            with self.subTest(stage=stage):
+                self.service = s1.Service(donor)
+                self.reset(self.fixture)
+                events = [
+                    ("/releases", "feed", s1.release(version="1.0.0"), 201),
+                    ("/advisories", "feed", s1.advisory("notice", day=1), 201),
+                    (
+                        "/deployments/D.z/scans",
+                        "scanner",
+                        s1.scan([("example", "1.0.0")], 2),
+                        200,
+                    ),
+                    (
+                        "/deployments/D.z/changes",
+                        "ops",
+                        {"day": 7, "criticality": 4},
+                        200,
+                    ),
+                    ("/advisories/unknown/exploited", "feed", {"day": 7}, 404),
+                ]
+                saved = []
+                for path, role, body, expected in events:
+                    key = s1.fresh()
+                    raw = self.ask("POST", path, role, body, key=key)
+                    self.decoded(raw, expected)
+                    saved.append((path, role, body, key, raw))
+                previous = self.get("/summary")
+                archive = self.ask("GET", "/_test/export")
+                self.assertEqual(200, archive[0])
+                self.service = target
+                self.decoded(self.ask("POST", "/_test/import", raw=archive[1]), 204)
+                if s1.OPTIONS.container:
+                    s1.FailureBattery.hard_restart(self)
+                for path, role, body, key, raw in saved:
+                    self.assertEqual(raw, self.ask("POST", path, role, body, key=key))
+                self.assertEqual(previous, self.get("/summary", as_of=7))
+                self.assertIsNone(self.exposure(as_of=7)["accepted_until"])
+                for path in ("/exposures", "/summary", "/deployments/D.z"):
+                    if stage == 2:
+                        self.error(
+                            self.ask("GET", path + "?as_of=6", "ops"),
+                            422,
+                            "validation_failed",
+                        )
+                    else:
+                        self.get(path, as_of=6)
+                if stage == 3:
+                    self.summary(6, 1, 270, known=7)
+                    for path in ("/exposures", "/summary"):
+                        self.error(
+                            self.ask("GET", path + "?as_of=6&known=6", "ops"),
+                            422,
+                            "validation_failed",
+                        )
+                    self.denied(
+                        "/deployments/D.z/scans",
+                        "scanner",
+                        s1.scan([], 6),
+                        409,
+                        "stale_time",
+                    )
+                self.scan(7, "1.0.0")
+                self.accept(8, 9)
+                self.assertEqual(9, self.exposure()["accepted_until"])
+
+    def test_10_acceptance_conflicts_at_fifty_in_flight(self):
+        self.package()
+        self.publish()
+        self.scan(0, "1.0.0")
+        path = "/acceptances"
+        key = s1.fresh()
+        requests = [5, 8] * 25
+        gate = threading.Barrier(len(requests))
+
+        def send(until):
+            body = dict(deployment_id="D.z", advisory_id="notice", until=until, day=0)
+            gate.wait(timeout=5)
+            return until, self.ask("POST", path, "A", body, key=key)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(requests)) as pool:
+            replies = list(pool.map(send, requests))
+        by_until = {}
+        for until, reply in replies:
+            self.assertEqual(reply, by_until.setdefault(until, reply))
+        self.assertEqual([201, 409], sorted(value[0] for value in by_until.values()))
+        for until, reply in by_until.items():
+            if reply[0] == 201:
+                self.assertEqual(until, self.exposure()["accepted_until"])
+            else:
+                self.error(reply, 409, "idempotency_key_reuse")
+        if s1.OPTIONS.container:
+            s1.FailureBattery.hard_restart(self)
+            for until, reply in by_until.items():
+                body = dict(
+                    deployment_id="D.z", advisory_id="notice", until=until, day=0
+                )
+                self.assertEqual(reply, self.ask("POST", path, "A", body, key=key))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("url")
+    for option in ("stage1-url", "stage2-url", "stage3-url", "import-url", "container"):
+        parser.add_argument(f"--{option}")
+    parser.add_argument("--baseline", action="store_true")
+    parser.add_argument("--select", action="append", default=[], metavar="CLASS.TEST")
+    s1.OPTIONS = args = parser.parse_args()
+    loader = unittest.TestLoader()
+    s1.ready(s1.Service(args.url))
+    if args.select:
+        suite = unittest.TestSuite(
+            loader.loadTestsFromName(name, module=__import__(__name__))
+            for name in args.select
+        )
+    else:
+        suite = loader.loadTestsFromTestCase(Contract)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    print("Slowest response by route (seconds):")
+    for route, seconds in sorted(s1.Service.timings.items()):
+        print(f"  {route} {seconds:.6f}")
+    return int(not result.wasSuccessful())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
