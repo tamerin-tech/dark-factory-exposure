@@ -579,6 +579,33 @@ class ServiceTests(unittest.TestCase):
             [{"ecosystem": "plain", "package": "lib-a", "version": "1.0.0"}],
         )
 
+    def test_planning_exposure_layouts_preserve_deployment_acceptances(self):
+        self.release("1.0.0")
+        self.advisory("A")
+        deployments = ["d.a", "d.b"]
+        for deployment in deployments:
+            self.scan(0, "1.0.0", deployment)
+        state = self.service.state
+
+        def expect(accepted_until):
+            rows = state.planning_exposures(deployments, 10)
+            self.assertEqual(
+                rows,
+                [state.exposure(deployment, "A", 0, 10) for deployment in deployments],
+            )
+            self.assertEqual([row["accepted_until"] for row in rows], accepted_until)
+
+        expect([None, None])
+        result = self.request(
+            "POST",
+            "/acceptances",
+            "red",
+            {"day": 1, "deployment_id": "d.a", "advisory_id": "A", "until": 10},
+            "accept-layout",
+        )
+        self.assertEqual(result[0], 201)
+        expect([10, None])
+
     def test_candidate_receives_fleet_even_without_open_exposures(self):
         self.release("1.0.0")
         self.release("2.0.0")

@@ -405,14 +405,27 @@ class State:
             for advisory_id in self.advisories
         }
         exposures = []
+        layouts: dict[tuple, list[dict]] = {}
         for deployment_id in deployment_ids:
             inventory = self.inventory[deployment_id]
             accepted = self.timeline.accepted_on(deployment_id, day)
+            layout = (
+                tuple(inventory.items()),
+                tuple(self.opening_masks[deployment_id].items()),
+                tuple(accepted.items()),
+            )
+            shared = layouts.get(layout)
+            if shared is not None:
+                exposures.extend(
+                    {**row, "deployment_id": deployment_id} for row in shared
+                )
+                continue
+            rows = []
             for advisory_id, opened_day in sorted(self.opened[deployment_id].items()):
                 package, fix_interval, exploited = advisory_inputs[advisory_id]
                 deadline = opened_day + fix_interval
                 accepted_until = accepted.get(advisory_id)
-                exposures.append(
+                rows.append(
                     {
                         "deployment_id": deployment_id,
                         "advisory_id": advisory_id,
@@ -426,6 +439,8 @@ class State:
                         "accepted_until": accepted_until,
                     }
                 )
+            layouts[layout] = rows
+            exposures.extend(rows)
         return exposures
 
 
