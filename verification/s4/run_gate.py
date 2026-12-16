@@ -27,7 +27,11 @@ def arguments():
     parser.add_argument("--simulator-directory", type=Path)
     parser.add_argument("--seed-group", action="append", default=[])
     parser.add_argument("--select", action="append", default=[], metavar="CLASS.TEST")
+    parser.add_argument("--legacy", choices=(1, 2, 3), type=int)
+    parser.add_argument("--baseline", action="store_true")
     args = parser.parse_args()
+    if (args.legacy or args.baseline) and not args.select:
+        parser.error("legacy and baseline overrides require selected tests")
     if args.phase == "workloads" and (args.tier != 2 or args.select):
         parser.error("the workloads phase requires tier 2 without selected tests")
     if args.tier == 2 and not args.select:
@@ -78,7 +82,7 @@ def main():
                     service(f"{name}-{role}", images[stage], network, role, "python")
                 )
 
-            candidate = start("candidate")
+            candidate = start("baseline" if args.baseline else "candidate")
             if args.phase != "workloads":
                 donors = []
                 for stage in (1, 2, 3):
@@ -93,10 +97,14 @@ def main():
                     "--group",
                     "full" if args.tier == 2 else "smoke",
                     "--container",
-                    f"{name}-candidate",
+                    f"{name}-{'baseline' if args.baseline else 'candidate'}",
                     *donors,
                 ]
                 if args.select:
+                    if args.legacy:
+                        battery.extend(("--legacy", str(args.legacy)))
+                    if args.baseline:
+                        battery.append("--baseline")
                     for test in args.select:
                         battery.extend(("--select", test))
                     return int(
