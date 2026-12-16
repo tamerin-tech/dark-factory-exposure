@@ -1,7 +1,10 @@
+import base64
+import hashlib
 import http.client
 import json
 import tempfile
 import unittest
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -673,7 +676,12 @@ class ServiceTests(unittest.TestCase):
                     201,
                     old_response,
                 )
-            snapshot = {**previous.archive(), "format": LEGACY_FORMAT}
+            compressed = zlib.compress(previous.db.serialize(), level=1)
+            snapshot = {
+                "format": LEGACY_FORMAT,
+                "data": base64.b64encode(compressed).decode("ascii"),
+                "sha256": hashlib.sha256(compressed).hexdigest(),
+            }
         self.assertEqual(
             self.request("POST", "/_test/import", body=snapshot), (204, None)
         )

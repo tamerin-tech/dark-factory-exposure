@@ -7,11 +7,14 @@ import sqlite3
 import zlib
 from pathlib import Path
 
+import zstandard
+
 from validation import RequestError, invalid, require_object
 
 
-FORMAT = "exposure.sqlite.v2"
+FORMAT = "exposure.sqlite.zstd.v2"
 LEGACY_FORMAT = "exposure.sqlite.v1"
+ZLIB_FORMATS = (LEGACY_FORMAT, "exposure.sqlite.v2")
 APPLICATION_ID = 0x4558504F
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS records ("
@@ -119,7 +122,7 @@ class Store:
         # The serialized image already includes committed WAL pages. Mark it as
         # standalone so SQLite can load it without a WAL companion file.
         data = data[:18] + b"\x01\x01" + data[20:]
-        compressed = zlib.compress(data, level=1)
+        compressed = zstandard.ZstdCompressor(level=3).compress(data)
         return {
             "format": FORMAT,
             "data": base64.b64encode(compressed).decode("ascii"),
@@ -129,7 +132,7 @@ class Store:
 
 def open_archive(body):
     require_object(body, ("format", "data", "sha256"))
-    if body["format"] not in (FORMAT, LEGACY_FORMAT) or any(
+    if body["format"] not in (FORMAT, *ZLIB_FORMATS) or any(
         type(body[key]) is not str for key in ("data", "sha256")
     ):
         invalid("Expected an exported state document.")
@@ -143,7 +146,11 @@ def open_archive(body):
             hashlib.sha256(compressed).hexdigest(), body["sha256"]
         ):
             invalid("The exported state checksum is invalid.")
-        codec = zlib.decompressobj()
+        codec = (
+            zstandard.ZstdDecompressor().decompressobj()
+            if body["format"] == FORMAT
+            else zlib.decompressobj()
+        )
         data = codec.decompress(compressed)
         if (
             not codec.eof
@@ -166,6 +173,13 @@ def open_archive(body):
     except RequestError:
         connection.close()
         raise
-    except (sqlite3.Error, zlib.error, binascii.Error, ValueError, OverflowError):
+    except (
+        sqlite3.Error,
+        zlib.error,
+        zstandard.ZstdError,
+        binascii.Error,
+        ValueError,
+        OverflowError,
+    ):
         connection.close()
         invalid("The exported state is invalid.")
