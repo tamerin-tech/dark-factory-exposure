@@ -465,6 +465,56 @@ class Contract(s1.StageCase):
             for path, role, key, body, reply in acknowledged:
                 self.assertEqual(reply, self.ask("POST", path, role, body, key=key))
 
+    def test_10_maximum_stage1_archive(self):
+        if s1.OPTIONS.group != "full" or not s1.OPTIONS.previous_url:
+            self.skipTest("requires full mode and the frozen Stage 1 service")
+        receiver = self.service
+        self.service = s1.Service(s1.OPTIONS.previous_url)
+        teams = tuple(f"team-{n:02}" for n in range(20))
+        fleet = [s1.deployment(f"legacy-{n:03}", teams[n % len(teams)]) for n in range(300)]
+        self.reset(self.reset_body(fleet, teams))
+        for index in range(100):
+            for version in range(30):
+                self.post("/releases", "feed", s1.release(f"legacy-{index:03}", f"0.0.{version}"), 201)
+        for index in range(600):
+            item = s1.advisory(f"notice-{index:03}", package=f"legacy-{index % 30:03}",
+                               ranges=[s1.ranged(fixed="0.0.29")])
+            self.post("/advisories", "feed", item, 201)
+        record = s1.scan([(f"legacy-{index:03}", "0.0.28") for index in range(30)])
+        for row in fleet:
+            self.post(f"/deployments/{row['deployment_id']}/scans", "scanner", record)
+        body = {"day": 0, "slots": 1000}
+        key = s1.fresh()
+        historic = self.ask("POST", "/plans", "ops", body, key=key)
+        self.assertEqual(1000, len(self.decoded(historic, 201)["plan"]["upgrades"]))
+        for day in range(1, 180):
+            self.post("/plans", "ops", {"day": day, "slots": 0}, 201)
+        summary = self.get("/summary")
+        self.assertEqual(180000, summary["open_exposures"])
+        self.assertEqual(179, summary["day"])
+        archive = self.ask("GET", "/_test/export")
+        self.assertEqual(200, archive[0])
+        self.service = receiver
+        barrier = threading.Barrier(50)
+
+        def restore(_index):
+            barrier.wait(timeout=5)
+            return self.ask("POST", "/_test/import", raw=archive[1])
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=50) as pool:
+            self.assertTrue(all(reply == (204, b"") for reply in pool.map(restore, range(50))))
+        self.assertEqual(summary, self.get("/summary"))
+        records = self.exposures(limit=500)
+        self.assertEqual(500, len(records))
+        self.assertEqual({"plain"}, {row["ecosystem"] for row in records})
+        self.assertEqual(historic, self.ask("POST", "/plans", "ops", body, key=key))
+        if s1.OPTIONS.container:
+            s1.FailureBattery.hard_restart(self)
+            self.assertEqual(summary, self.get("/summary"))
+            self.assertEqual(historic, self.ask("POST", "/plans", "ops", body, key=key))
+        print(f"Maximum Stage 1 archive {len(archive[1])} bytes, historical plan {len(historic[1])} bytes",
+              flush=True)
+
 
 def plain_view(value):
     if isinstance(value, dict):

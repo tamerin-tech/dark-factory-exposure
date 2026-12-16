@@ -94,6 +94,7 @@ def choose_ecosystem(page, value, method):
         for _ in range(options.index(value)):
             page.keyboard.press("ArrowDown")
         page.keyboard.press("Enter")
+        page.keyboard.press("Escape")
     expect(control).to_have_value(value)
 
 
@@ -245,6 +246,9 @@ def scenario(browser, base, width, height, method, screenshots):
             raise AssertionError("fixture must exercise the first-50 display")
         no_overflow(page)
         capture(page, screenshots, size, "fleet")
+        if screenshots and width < 681:
+            page.get_by_test_id("exposures").locator(":scope > *").first.scroll_into_view_if_needed()
+            capture(page, screenshots, size, "fleet-rows")
 
         choose_ecosystem(page, "heron", method)
         rendered_rows(page, service, "heron")
@@ -313,6 +317,9 @@ def scenario(browser, base, width, height, method, screenshots):
         rendered_rows(page, service, "heron")
         no_overflow(page)
         capture(page, screenshots, size, "exact-integers")
+        if screenshots and width < 681:
+            page.get_by_test_id("exposures").locator(":scope > *").first.scroll_into_view_if_needed()
+            capture(page, screenshots, size, "exact-integer-rows")
         if attempted_external:
             raise AssertionError("the dashboard attempted to load a resource from another host")
         print(f"Dashboard {size} passed", flush=True)
