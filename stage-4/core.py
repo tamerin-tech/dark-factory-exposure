@@ -191,8 +191,8 @@ class State:
                 state.adjust_opening_mask(deployment_id, advisory_id, opened_day, True)
         state.deployment_ids = sorted(state.deployments)
         state.dirty_openings.update(state.deployment_ids)
-        # Planning only needs the occupied days. Keep the complete plans in
-        # storage and replay their original response bytes from the retry log.
+        # The committed retry response holds the complete plan. The separate
+        # day index also accepts archives that stored a second copy there.
         state.planned_days = {
             int(name)
             for (name,) in database.execute(
@@ -663,7 +663,7 @@ class Service:
                         self.state.history.append_checkpoint(previous_day, checkpoint)
                         self.store.put("metadata", "day", day)
                         self.state.day = day
-                response = result if isinstance(result, bytes) else encode(result)
+                response = encode(result)
                 sequence = self.store.remember(
                     caller, key, path, request, status, response
                 )
@@ -1041,10 +1041,10 @@ class Service:
                 state.planning_exposures(eligible_ids, day),
                 policy=self.policy_mode,
             )
-        plan = encode({"day": day, "slots": slots, "upgrades": upgrades})
+        plan = {"day": day, "slots": slots, "upgrades": upgrades}
         state.planned_days.add(day)
-        self.store.put("plan", str(day), plan)
-        return 201, b'{"plan":' + plan + b"}"
+        self.store.put("plan", str(day), None)
+        return 201, {"plan": plan}
 
     def get_advisory(self, _team_id, _query, record):
         return {"advisory": record}

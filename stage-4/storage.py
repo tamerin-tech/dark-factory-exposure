@@ -70,7 +70,7 @@ def read_scan_exposures(database):
 def put_record(database, kind, name, value):
     database.execute(
         "INSERT OR REPLACE INTO records (kind, name, value) VALUES (?, ?, ?)",
-        (kind, name, value if isinstance(value, bytes) else encode(value)),
+        (kind, name, encode(value)),
     )
 
 
