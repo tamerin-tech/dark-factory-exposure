@@ -185,10 +185,11 @@ def _slot_key(key, target):
 
 
 def _baseline(day, slots, installed):
-    ranked = []
+    ranked: list[tuple] = []
     for key, installation in installed.items():
         if not installation.can_close:
             continue
+        best_by_coverage: dict[tuple, tuple] = {}
         for advisory_id, advisory, fix_by in installation.exposures:
             oldest = advisory.first_uncovered(installation.first)
             if oldest < len(installation.package.releases):
@@ -197,12 +198,28 @@ def _baseline(day, slots, installed):
                     * installation.criticality
                     * (5 if day > fix_by else 1)
                 )
-                ranked.append((-weight, key[0], advisory_id, key, oldest, advisory))
+                previous = best_by_coverage.get(advisory.spans)
+                # Equivalent exposures have the same possible targets. Once slots
+                # are full, the set of paid targets cannot grow.
+                if previous is None or (-weight, advisory_id) < (
+                    previous[0],
+                    previous[2],
+                ):
+                    best_by_coverage[advisory.spans] = (
+                        -weight,
+                        key[0],
+                        advisory_id,
+                        key,
+                        oldest,
+                        advisory,
+                    )
+        ranked.extend(best_by_coverage.values())
 
+    ranked.sort()
     used = 0
     shared: dict[tuple[str, str], list[int]] = {}
     selected = {}
-    for _, _, _, key, oldest, advisory in sorted(ranked):
+    for _, _, _, key, oldest, advisory in ranked:
         if key in selected:
             continue
         installation = installed[key]
@@ -891,6 +908,8 @@ def choose_upgrades(
         return _baseline(day, slots, installed)
 
     catalog = Catalog(day, releases)
+    if policy == "baseline" and catalog.requirements_always_hold(deployments, day):
+        return _baseline(day, slots, installed)
     plan = _Maintenance(day, slots, catalog, deployments, installed)
     if _valid(proposal, slots, installed):
         plan.add_candidates(proposal)

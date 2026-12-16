@@ -87,6 +87,53 @@ class Catalog:
                 self.components[name] = component
         return self.components[package]
 
+    def requirements_always_hold(self, deployments, day):
+        """Certify that every combination of installed and newer releases is legal."""
+        checked_layouts = set()
+        bounds_by_source: dict[tuple, dict[Package, Requirement]] = {}
+        for deployment in deployments:
+            if day % 7 not in deployment["windows"]:
+                continue
+            layout = tuple(
+                (
+                    (row["ecosystem"], row["package"]),
+                    parse_version(row["ecosystem"], row["version"]),
+                )
+                for row in deployment["packages"]
+            )
+            if layout in checked_layouts:
+                continue
+            checked_layouts.add(layout)
+            possible = dict(layout)
+            for source, current in layout:
+                key = (source, current)
+                if key not in bounds_by_source:
+                    targets = self.targets.get(source, ())
+                    first = bisect_right(self.orders.get(source, ()), current)
+                    installed = self.all.get(source, {}).get(current)
+                    reachable = list(targets[first:])
+                    if installed is not None:
+                        reachable.append(installed)
+                    bounds: dict[Package, Requirement] = {}
+                    for release in reachable:
+                        for target, (low, high) in release.requires.items():
+                            lower, upper = bounds.get(target, (None, None))
+                            if low is not None and (lower is None or low > lower):
+                                lower = low
+                            if high is not None and (upper is None or high < upper):
+                                upper = high
+                            bounds[target] = (lower, upper)
+                    bounds_by_source[key] = bounds
+                for target, (lower, upper) in bounds_by_source[key].items():
+                    oldest = possible.get(target)
+                    if oldest is None or (lower is not None and oldest < lower):
+                        return False
+                    orders = self.orders.get(target)
+                    newest = max(oldest, orders[-1]) if orders else oldest
+                    if upper is not None and newest >= upper:
+                        return False
+        return True
+
 
 class Deployment:
     def __init__(self, catalog, packages):
