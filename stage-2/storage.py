@@ -10,7 +10,8 @@ from pathlib import Path
 from validation import RequestError, invalid, require_object
 
 
-FORMAT = "exposure.sqlite.v1"
+FORMAT = "exposure.sqlite.v2"
+LEGACY_FORMAT = "exposure.sqlite.v1"
 APPLICATION_ID = 0x4558504F
 SCHEMA = (
     "CREATE TABLE IF NOT EXISTS records ("
@@ -128,7 +129,7 @@ class Store:
 
 def open_archive(body):
     require_object(body, ("format", "data", "sha256"))
-    if body["format"] != FORMAT or any(
+    if body["format"] not in (FORMAT, LEGACY_FORMAT) or any(
         type(body[key]) is not str for key in ("data", "sha256")
     ):
         invalid("Expected an exported state document.")

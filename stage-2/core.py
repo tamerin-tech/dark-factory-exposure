@@ -1,10 +1,11 @@
 import json
 import re
 import sqlite3
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass
+from operator import itemgetter
 from threading import Lock
 from typing import Callable
 from urllib.parse import parse_qsl, unquote, urlsplit
@@ -18,18 +19,21 @@ from validation import (
     decode_body,
     invalid,
     not_found,
+    package_key,
+    require_ecosystem,
     require_integer,
     require_string,
     validate_advisory,
     validate_change,
     validate_exploited,
+    validate_freeze,
     validate_plan,
     validate_release,
     validate_reset,
     validate_scan,
     validate_token,
-    version_parts,
 )
+from versions import parse_version
 
 
 def team_caller(team_id):
@@ -46,10 +50,25 @@ def remedy_days(severity):
     return 180
 
 
-def compile_ranges(intervals):
+def name_ecosystem(record):
+    return record if "ecosystem" in record else {**record, "ecosystem": "plain"}
+
+
+def release_key(record):
+    package = package_key(record)
+    return package, parse_version(package[0], record["version"])
+
+
+def version_record_name(record):
+    return "/".join((*package_key(record), record["version"]))
+
+
+def compile_ranges(ecosystem, intervals):
     return tuple(
         tuple(
-            None if interval[field] is None else version_parts(interval[field])
+            None
+            if interval[field] is None
+            else parse_version(ecosystem, interval[field])
             for field in ("introduced", "fixed")
         )
         for interval in intervals
@@ -75,8 +94,11 @@ class State:
         self.inventory = {}
         self.deployments_by_package = defaultdict(set)
         self.releases = {}
+        self.yanked = set()
+        self.freezes = {}
         self.advisories = {}
         self.advisories_by_package = defaultdict(set)
+        self.advisories_by_ecosystem = defaultdict(set)
         self.ranges = {}
         self.fix_intervals = {}
         self.opened = {}
@@ -96,11 +118,19 @@ class State:
             json.loads(key) for key in read_records(database, "used_token")
         )
         for release in read_records(database, "release").values():
-            state.releases[release["package"], release["version"]] = release
+            state.releases[release_key(release)] = name_ecosystem(release)
+        state.yanked.update(
+            release_key(yank) for yank in read_records(database, "yank").values()
+        )
         for advisory in read_records(database, "advisory").values():
-            state.add_advisory(advisory)
+            state.add_advisory(name_ecosystem(advisory))
         for deployment in read_records(database, "deployment").values():
+            deployment["packages"] = [
+                name_ecosystem(row) for row in deployment["packages"]
+            ]
             state.add_deployment(deployment)
+        for freeze in read_records(database, "freeze").values():
+            state.add_freeze(freeze)
         # Publication opens exposures across the fleet once. A later scan can
         # record a new opening day for that pair or mark it closed with NULL.
         for advisory_id, deployments in read_records(
@@ -122,7 +152,11 @@ class State:
                 state.adjust_risk(deployment_id, advisory_id, opened_day, 1)
         state.deployment_ids = sorted(state.deployments)
         state.plans = {
-            plan["day"]: plan for plan in read_records(database, "plan").values()
+            plan["day"]: {
+                **plan,
+                "upgrades": [name_ecosystem(row) for row in plan["upgrades"]],
+            }
+            for plan in read_records(database, "plan").values()
         }
         return state
 
@@ -136,19 +170,39 @@ class State:
 
     def add_advisory(self, advisory):
         advisory_id = advisory["advisory_id"]
+        package = package_key(advisory)
         self.advisories[advisory_id] = advisory
-        self.advisories_by_package[advisory["package"]].add(advisory_id)
-        self.ranges[advisory_id] = compile_ranges(advisory["ranges"])
+        self.advisories_by_package[package].add(advisory_id)
+        self.advisories_by_ecosystem[package[0]].add(advisory_id)
+        self.ranges[advisory_id] = compile_ranges(package[0], advisory["ranges"])
         self.fix_intervals[advisory_id] = remedy_days(advisory["severity"])
 
     def add_deployment(self, deployment):
         deployment_id = deployment["deployment_id"]
         self.deployments[deployment_id] = deployment
-        inventory = {row["package"]: row["version"] for row in deployment["packages"]}
+        inventory = {package_key(row): row["version"] for row in deployment["packages"]}
         self.inventory[deployment_id] = inventory
         for package in inventory:
             self.deployments_by_package[package].add(deployment_id)
         self.opened[deployment_id] = {}
+
+    def add_freeze(self, freeze):
+        intervals = self.freezes.setdefault(freeze["deployment_id"], [])
+        start, end = freeze["from"], freeze["until"]
+        left = bisect_left(intervals, start, key=itemgetter(0))
+        if left and intervals[left - 1][1] + 1 >= start:
+            left -= 1
+            start = intervals[left][0]
+        right = left
+        while right < len(intervals) and intervals[right][0] <= end + 1:
+            end = max(end, intervals[right][1])
+            right += 1
+        intervals[left:right] = [(start, end)]
+
+    def is_frozen(self, deployment_id, day):
+        intervals = self.freezes.get(deployment_id, ())
+        index = bisect_right(intervals, day, key=itemgetter(0)) - 1
+        return index >= 0 and day <= intervals[index][1]
 
     def adjust_risk(self, deployment_id, advisory_id, opened_day, sign):
         advisory = self.advisories[advisory_id]
@@ -177,14 +231,15 @@ class State:
 
     def exposure(self, deployment_id, advisory_id, opened_day, day):
         advisory = self.advisories[advisory_id]
-        package = advisory["package"]
+        ecosystem, package = package_key(advisory)
         deadline = opened_day + self.fix_intervals[advisory_id]
         exploited_day = advisory["exploited_day"]
         return {
             "deployment_id": deployment_id,
             "advisory_id": advisory_id,
+            "ecosystem": ecosystem,
             "package": package,
-            "version": self.inventory[deployment_id][package],
+            "version": self.inventory[deployment_id][ecosystem, package],
             "opened_day": opened_day,
             "fix_by": deadline,
             "exploited": exploited_day is not None and exploited_day <= day,
@@ -216,6 +271,14 @@ ROUTES = (
     Route("POST", re.compile(r"/tokens"), ("ops",), "rotate_token", validate_token),
     Route(
         "POST", re.compile(r"/releases"), ("feed",), "publish_release", validate_release
+    ),
+    Route("POST", re.compile(r"/yanks"), ("feed",), "yank_release", validate_release),
+    Route(
+        "POST",
+        re.compile(r"/freezes"),
+        ("ops", "team"),
+        "create_freeze",
+        validate_freeze,
     ),
     Route(
         "POST",
@@ -387,7 +450,7 @@ class Service:
                         conflict(
                             "stale_time", "The day precedes the highest accepted day."
                         )
-                    status, result = getattr(self, handler)(body, record)
+                    status, result = getattr(self, handler)(body, record, caller)
                 except RequestError as error:
                     status, result = error.status, error.body
                 else:
@@ -448,7 +511,7 @@ class Service:
     def save_deployment(self, deployment):
         self.store.put("deployment", deployment["deployment_id"], deployment)
 
-    def rotate_token(self, body, _record):
+    def rotate_token(self, body, _record, _caller):
         if "team_id" in body:
             target = {"team_id": body["team_id"]}
             caller = team_caller(body["team_id"])
@@ -462,28 +525,58 @@ class Service:
         self.save_token(self.state, caller, body["token"])
         return 200, {"token": {**target, "day": body["day"]}}
 
-    def publish_release(self, body, _record):
-        key = body["package"], body["version"]
+    def publish_release(self, body, _record, _caller):
+        key = release_key(body)
         if key in self.state.releases:
             conflict("already_released", "That package version is already released.")
-        self.state.releases[key] = body
-        self.store.put("release", "/".join(key), body)
-        return 201, {"release": body}
+        release = name_ecosystem(body)
+        self.state.releases[key] = release
+        self.store.put("release", version_record_name(release), release)
+        return 201, {"release": release}
 
-    def publish_advisory(self, body, _record):
+    def yank_release(self, body, _record, _caller):
         state = self.state
-        advisory_id, package = body["advisory_id"], body["package"]
+        key = release_key(body)
+        release = state.releases.get(key)
+        if release is None:
+            conflict("unknown_release", "The requested package version is unreleased.")
+        if key in state.yanked:
+            conflict("already_yanked", "That release is already yanked.")
+        yank = {**release, "day": body["day"]}
+        state.yanked.add(key)
+        self.store.put("yank", version_record_name(release), yank)
+        return 200, {"yank": yank}
+
+    def create_freeze(self, body, _record, caller):
+        state = self.state
+        deployment_id = body["deployment_id"]
+        deployment = state.deployments.get(deployment_id)
+        if deployment is None or caller not in (
+            "ops",
+            team_caller(deployment["team_id"]),
+        ):
+            raise not_found()
+        state.add_freeze(body)
+        name = "/".join(
+            str(body[field]) for field in ("deployment_id", "from", "until", "day")
+        )
+        self.store.put("freeze", name, body)
+        return 201, {"freeze": body}
+
+    def publish_advisory(self, body, _record, _caller):
+        state = self.state
+        advisory_id, package = body["advisory_id"], package_key(body)
         if advisory_id in state.advisories:
             conflict("already_exists", "That advisory already exists.")
         day = body["day"]
         advisory = {key: value for key, value in body.items() if key != "day"}
-        advisory.update(published_day=day, exploited_day=None)
+        advisory.update(ecosystem=package[0], published_day=day, exploited_day=None)
         state.add_advisory(advisory)
         self.store.put("advisory", advisory_id, advisory)
         intervals = state.ranges[advisory_id]
         opened = []
         for deployment_id in state.deployments_by_package[package]:
-            version = version_parts(state.inventory[deployment_id][package])
+            version = parse_version(package[0], state.inventory[deployment_id][package])
             if contains(intervals, version):
                 state.update_exposure(deployment_id, advisory_id, True, day)
                 opened.append(deployment_id)
@@ -491,7 +584,7 @@ class Service:
             self.store.put("publication_openings", advisory_id, sorted(opened))
         return 201, {"advisory": advisory}
 
-    def flag_exploited(self, body, advisory):
+    def flag_exploited(self, body, advisory, _caller):
         state = self.state
         if advisory["exploited_day"] is not None:
             conflict(
@@ -511,13 +604,13 @@ class Service:
         self.store.put("advisory", advisory_id, advisory)
         return 200, {"advisory": advisory}
 
-    def report_scan(self, body, deployment):
+    def report_scan(self, body, deployment, _caller):
         state = self.state
         deployment_id = deployment["deployment_id"]
-        packages = sorted(body["packages"], key=lambda row: row["package"])
-        inventory = {row["package"]: row["version"] for row in packages}
-        for package, version in inventory.items():
-            if (package, version) not in state.releases:
+        packages = sorted(map(name_ecosystem, body["packages"]), key=package_key)
+        inventory = {package_key(row): row["version"] for row in packages}
+        for row in packages:
+            if release_key(row) not in state.releases:
                 conflict(
                     "unknown_release",
                     "The scan references an unreleased package version.",
@@ -535,7 +628,9 @@ class Service:
             current = inventory.get(package)
             if previous.get(package) == current:
                 continue
-            version = version_parts(current) if current is not None else None
+            version = (
+                parse_version(package[0], current) if current is not None else None
+            )
             for advisory_id in state.advisories_by_package[package]:
                 is_open = version is not None and contains(
                     state.ranges[advisory_id], version
@@ -548,7 +643,7 @@ class Service:
         self.save_deployment(deployment)
         return 200, {"deployment": deployment}
 
-    def change_deployment(self, body, deployment):
+    def change_deployment(self, body, deployment, _caller):
         state = self.state
         deployment_id = deployment["deployment_id"]
         criticality = body.get("criticality", deployment["criticality"])
@@ -564,16 +659,21 @@ class Service:
         self.save_deployment(deployment)
         return 200, {"deployment": deployment}
 
-    def create_plan(self, body, _record):
+    def create_plan(self, body, _record, _caller):
         state = self.state
         day, slots = body["day"], body["slots"]
         if day in state.plans:
             conflict("already_planned", "A plan already exists for that day.")
         upgrades = []
         if slots and state.risk_by_deadline:
+            eligible_ids = [
+                deployment_id
+                for deployment_id in state.deployment_ids
+                if not state.is_frozen(deployment_id, day)
+            ]
             exposures = [
                 state.exposure(deployment_id, advisory_id, opened_day, day)
-                for deployment_id in state.deployment_ids
+                for deployment_id in eligible_ids
                 for advisory_id, opened_day in sorted(
                     state.opened[deployment_id].items()
                 )
@@ -581,8 +681,12 @@ class Service:
             upgrades = choose_upgrades(
                 day,
                 slots,
-                list(state.deployments.values()),
-                list(state.releases.values()),
+                [state.deployments[deployment_id] for deployment_id in eligible_ids],
+                [
+                    release
+                    for key, release in state.releases.items()
+                    if key not in state.yanked
+                ],
                 list(state.advisories.values()),
                 exposures,
                 policy=self.policy_mode,
@@ -614,12 +718,18 @@ class Service:
             "deployment_id",
             "after",
             "limit",
+            "ecosystem",
         }:
             invalid("The exposure query has unexpected or repeated parameters.")
         limit = params.get("limit", "100")
         if not limit.isascii() or not limit.isdecimal() or not 1 <= int(limit) <= 500:
             invalid("The exposure limit must be an integer from 1 to 500.")
         limit = int(limit)
+        ecosystem = params.get("ecosystem")
+        matching_advisories = None
+        if ecosystem is not None:
+            require_ecosystem(ecosystem)
+            matching_advisories = state.advisories_by_ecosystem.get(ecosystem, set())
         cursor_deployment, cursor_advisory = "", ""
         if "after" in params:
             parts = params["after"].split("/")
@@ -639,7 +749,11 @@ class Service:
             if team_id and state.deployments[current_id]["team_id"] != team_id:
                 continue
             opened = state.opened[current_id]
-            advisory_ids = sorted(opened)
+            advisory_ids = sorted(
+                opened
+                if matching_advisories is None
+                else opened.keys() & matching_advisories
+            )
             start = (
                 bisect_right(advisory_ids, cursor_advisory)
                 if current_id == cursor_deployment
