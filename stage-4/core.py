@@ -23,7 +23,14 @@ from storage import (
     read_records,
     read_scan_exposures,
 )
-from temporal import Timeline, compile_ranges, contains, remedy_days, summarize
+from temporal import (
+    OpeningDays,
+    Timeline,
+    compile_ranges,
+    contains,
+    remedy_days,
+    summarize,
+)
 from validation import (
     ID,
     RequestError,
@@ -855,10 +862,15 @@ class Service:
         advisory_id = advisory["advisory_id"]
         package = package_key(advisory)
         ranges = state.ranges[advisory_id]
+        coverage = {}
         rows = []
         for deployment_id in state.deployments_by_package[package]:
             current = state.inventory[deployment_id][package]
-            is_open = contains(ranges, parse_version(package[0], current))
+            if current not in coverage:
+                coverage[current] = bool(ranges) and contains(
+                    ranges, parse_version(package[0], current)
+                )
+            is_open = coverage[current]
             if state.update_exposure(deployment_id, advisory_id, is_open, day):
                 rows.append((deployment_id, advisory_id, str(day) if is_open else None))
         self.store.save_opening_rows(rows)
@@ -888,9 +900,7 @@ class Service:
     def report_scan(self, body, deployment, _caller):
         state = self.state
         deployment_id = deployment["deployment_id"]
-        packages = sorted(map(name_ecosystem, body["packages"]), key=package_key)
-        inventory = package_inventory(packages)
-        for row in packages:
+        for row in body["packages"]:
             if release_key(row) not in state.releases:
                 conflict(
                     "unknown_release",
@@ -898,9 +908,18 @@ class Service:
                 )
 
         day = body["day"]
-        state.timeline.add_scan(
-            deployment_id, day, state.sequence + 1, max(state.day, day), packages
+        observation = state.timeline.add_scan(
+            deployment_id,
+            day,
+            state.sequence + 1,
+            max(state.day, day),
+            body["packages"],
         )
+        inventory = dict(observation.inventory)
+        packages = [
+            {"ecosystem": ecosystem, "package": name, "version": version}
+            for (ecosystem, name), version in observation.inventory
+        ]
         if day < state.day:
             self.correct_late_scan(deployment_id, day)
             if (
@@ -911,22 +930,18 @@ class Service:
             return 200, {"deployment": deployment}
 
         previous = state.inventory[deployment_id]
-        opened: list[str] = []
-        closed: list[str] = []
+        openings = OpeningDays(state.opening_masks[deployment_id].items())
+        mask = openings.mask
         for package in previous.keys() | inventory.keys():
             current = inventory.get(package)
             if previous.get(package) == current:
                 continue
-            version = (
-                parse_version(package[0], current) if current is not None else None
+            mask &= ~state.package_masks[package]
+            mask |= state.timeline.covered_package(
+                state, package, current, state.timeline.package_phases.get(package)
             )
-            for advisory_id in state.advisories_by_package[package]:
-                is_open = version is not None and contains(
-                    state.ranges[advisory_id], version
-                )
-                if state.update_exposure(deployment_id, advisory_id, is_open, day):
-                    (opened if is_open else closed).append(advisory_id)
-        self.store.save_scan_exposures(deployment_id, opened, closed, day)
+        if openings.replace(mask, day):
+            self.save_deployment_openings(deployment_id, openings.days)
         self.install_scan(deployment, packages, inventory, day)
         return 200, {"deployment": deployment}
 
@@ -934,23 +949,37 @@ class Service:
         state = self.state
         masks, patch = state.timeline.correct_openings(state, deployment_id, day)
         state.history.save_patch(self.store.db, deployment_id, state.day, patch)
-        if masks != state.opening_masks[deployment_id]:
-            opened = decode_openings(masks.items(), state.advisory_order)
-            previous = state.opened[deployment_id]
-            self.store.save_opening_rows(
-                [
-                    (
-                        deployment_id,
-                        advisory_id,
-                        str(opened[advisory_id]) if advisory_id in opened else None,
-                    )
-                    for advisory_id in previous.keys() | opened.keys()
-                    if previous.get(advisory_id) != opened.get(advisory_id)
-                ]
-            )
-            state.opened[deployment_id] = opened
-            state.opening_masks[deployment_id] = masks
-            state.dirty_openings.add(deployment_id)
+        self.save_deployment_openings(deployment_id, masks)
+
+    def save_deployment_openings(self, deployment_id, masks):
+        state = self.state
+        previous = state.opening_masks[deployment_id]
+        if previous == masks:
+            return
+        closed = decode_openings(
+            ((day, mask & ~masks.get(day, 0)) for day, mask in previous.items()),
+            state.advisory_order,
+        )
+        opened = decode_openings(
+            ((day, mask & ~previous.get(day, 0)) for day, mask in masks.items()),
+            state.advisory_order,
+        )
+        self.store.save_opening_rows(
+            [
+                (
+                    deployment_id,
+                    advisory_id,
+                    str(opened[advisory_id]) if advisory_id in opened else None,
+                )
+                for advisory_id in closed.keys() | opened.keys()
+            ]
+        )
+        current = state.opened[deployment_id]
+        for advisory_id in closed:
+            current.pop(advisory_id)
+        current.update(opened)
+        state.opening_masks[deployment_id] = masks
+        state.dirty_openings.add(deployment_id)
 
     def install_scan(self, deployment, packages, inventory, day):
         state = self.state

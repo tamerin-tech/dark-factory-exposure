@@ -5,6 +5,8 @@ import hmac
 import json
 import sqlite3
 import zlib
+from functools import lru_cache
+from itertools import chain
 from pathlib import Path
 
 import zstandard
@@ -72,6 +74,12 @@ def put_record(database, kind, name, value):
     )
 
 
+@lru_cache(maxsize=32)
+def opening_insert(size):
+    values = ",".join(["(?, ?, ?)"] * size)
+    return f"INSERT OR REPLACE INTO scan_exposures (deployment_id, advisory_id, opened_day) VALUES {values}"
+
+
 class Store:
     def __init__(self, filename):
         if filename != ":memory:":
@@ -128,11 +136,11 @@ class Store:
             self.save_opening_rows(rows)
 
     def save_opening_rows(self, rows):
-        self.db.executemany(
-            "INSERT OR REPLACE INTO scan_exposures (deployment_id, advisory_id, opened_day) "
-            "VALUES (?, ?, ?)",
-            rows,
-        )
+        for start in range(0, len(rows), 300):
+            batch = rows[start : start + 300]
+            self.db.execute(
+                opening_insert(len(batch)), tuple(chain.from_iterable(batch))
+            )
 
     def clear(self):
         self.clear_retry_cache()

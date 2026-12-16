@@ -94,6 +94,7 @@ class Timeline:
         self.changes: dict[str, list[tuple[int, dict]]] = defaultdict(list)
         self.revisions: dict[str, list[Revision]] = defaultdict(list)
         self.advisory_events: list[Revision] = []
+        self.package_phases: dict[Package, int] = {}
         self.exploit_reports: dict[str, int] = {}
         self.acceptances: dict[str, dict[str, list[tuple[int, int]]]] = defaultdict(
             dict
@@ -197,6 +198,7 @@ class Timeline:
     def add_revision(self, revision):
         self.revisions[revision.advisory_id].append(revision)
         self.advisory_events.append(revision)
+        self.package_phases[revision.package] = revision.sequence
 
     def scan_at(self, deployment_id, day, known):
         scans = self.scans.get(deployment_id, ())
@@ -233,7 +235,7 @@ class Timeline:
                 result[advisory_id] = until
         return result
 
-    def covered_package(self, state, package, version, phase, active):
+    def covered_package(self, state, package, version, phase, active=None):
         if version is None or not phase:
             return 0
         key = package, version, phase
@@ -241,11 +243,16 @@ class Timeline:
             if len(self.coverage_cache) >= 32768:
                 self.coverage_cache.clear()
             parsed = parse_version(package[0], version)
+            advisory_ids = state.advisories_by_package[package]
+            revisions = (
+                (self.revisions[advisory_id][-1] for advisory_id in advisory_ids)
+                if active is None
+                else (active[advisory_id] for advisory_id in advisory_ids)
+            )
             self.coverage_cache[key] = sum(
-                state.advisory_bits[advisory_id]
-                for advisory_id in state.advisories_by_package[package]
-                if (revision := active[advisory_id]) is not None
-                and contains(revision.ranges, parsed)
+                state.advisory_bits[revision.advisory_id]
+                for revision in revisions
+                if revision is not None and contains(revision.ranges, parsed)
             )
         return self.coverage_cache[key]
 
