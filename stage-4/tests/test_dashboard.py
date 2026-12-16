@@ -15,6 +15,7 @@ class DashboardSampleTests(unittest.TestCase):
         with (
             patch.object(sample, "_post") as post,
             patch.object(sample, "_verify_provenance") as provenance,
+            patch.object(sample, "_verify_accepted_revision") as accepted_revision,
         ):
             sample.load_sample("http://127.0.0.1:8080")
 
@@ -33,6 +34,23 @@ class DashboardSampleTests(unittest.TestCase):
         )
         self.assertEqual(sum(path.endswith("/scans") for path, _, _ in requests), 3)
         self.assertEqual(sum(path.endswith("/exploited") for path, _, _ in requests), 1)
+        self.assertIn(
+            (
+                "/acceptances",
+                {
+                    "deployment_id": "reporting",
+                    "advisory_id": "EX-310",
+                    "day": 12,
+                    "until": 55,
+                },
+                201,
+            ),
+            requests,
+        )
+        self.assertIn(
+            ("/advisories/EX-310/amendments", {"day": 18, "severity": 72}, 200),
+            requests,
+        )
         self.assertEqual(
             {
                 row["package"]: row["requires"][0]["package"]
@@ -46,6 +64,7 @@ class DashboardSampleTests(unittest.TestCase):
             },
         )
         self.assertEqual(provenance.call_count, 1)
+        self.assertEqual(accepted_revision.call_count, 1)
 
     def test_provenance_check_requires_both_top_level_packages(self):
         credential = token_urlsafe(24)
@@ -59,6 +78,41 @@ class DashboardSampleTests(unittest.TestCase):
                         sample._verify_provenance("http://127.0.0.1:8080", credential)
                 else:
                     sample._verify_provenance("http://127.0.0.1:8080", credential)
+
+    def test_revision_check_requires_the_new_deadline_and_accepted_risk(self):
+        advisory = {"advisory": {"severity": 72, "amended_day": 18}}
+        before = {
+            "exposures": [
+                {
+                    "advisory_id": "EX-310",
+                    "fix_by": 90,
+                    "accepted_until": None,
+                    "overdue": False,
+                }
+            ]
+        }
+        after = {
+            "exposures": [
+                {
+                    "advisory_id": "EX-310",
+                    "fix_by": 30,
+                    "accepted_until": 55,
+                    "overdue": False,
+                }
+            ]
+        }
+        for overdue in (False, True):
+            after["exposures"][0]["overdue"] = overdue
+            with patch.object(sample, "_get", side_effect=(advisory, before, after)):
+                if overdue:
+                    with self.assertRaisesRegex(
+                        RuntimeError, "revised deadline and acceptance"
+                    ):
+                        sample._verify_accepted_revision(
+                            "http://127.0.0.1:8080", object()
+                        )
+                else:
+                    sample._verify_accepted_revision("http://127.0.0.1:8080", object())
 
     def test_command_prints_published_port_and_protects_access(self):
         credential = token_urlsafe(24)

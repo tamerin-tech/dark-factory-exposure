@@ -38,18 +38,43 @@ def _package(ecosystem, package, version):
     return {"ecosystem": ecosystem, "package": package, "version": version}
 
 
-def _verify_provenance(base_url, credential):
-    url = f"{base_url}/exposures?deployment_id=edge-api&ecosystem=wren&limit=50"
-    request = Request(url, headers={"Authorization": f"Bearer {credential}"})
+def _get(base_url, path, credential):
+    request = Request(
+        f"{base_url}{path}", headers={"Authorization": f"Bearer {credential}"}
+    )
     try:
         with urlopen(request, timeout=10) as response:
-            rows = json.load(response)["exposures"]
+            return json.load(response)
     except HTTPError as error:
-        raise RuntimeError(f"GET /exposures returned HTTP {error.code}.") from None
+        raise RuntimeError(f"GET {path} returned HTTP {error.code}.") from None
+
+
+def _verify_provenance(base_url, credential):
+    path = "/exposures?deployment_id=edge-api&ecosystem=wren&limit=50"
+    rows = _get(base_url, path, credential)["exposures"]
     if [(row["advisory_id"], row["via"]) for row in rows] != [("EX-101", RELAY_VIA)]:
         raise RuntimeError(
             "The sample's relay exposure did not show the expected via packages."
         )
+
+
+def _verify_accepted_revision(base_url, credential):
+    advisory = _get(base_url, "/advisories/EX-310", credential)["advisory"]
+    if advisory["severity"] != 72 or advisory["amended_day"] != 18:
+        raise RuntimeError("The sample's reporting advisory revision is missing.")
+
+    path = "/exposures?deployment_id=reporting&ecosystem=heron&limit=50"
+    before = _get(base_url, f"{path}&as_of=4", credential)["exposures"]
+    now = _get(base_url, path, credential)["exposures"]
+    for rows, deadline, accepted_until in ((before, 90, None), (now, 30, 55)):
+        evidence = [
+            (row["advisory_id"], row["fix_by"], row["accepted_until"], row["overdue"])
+            for row in rows
+        ]
+        if evidence != [("EX-310", deadline, accepted_until, False)]:
+            raise RuntimeError(
+                "The sample's reporting exposure did not show the revised deadline and acceptance."
+            )
 
 
 def load_sample(base_url):
@@ -153,8 +178,23 @@ def load_sample(base_url):
             credential=scanner,
         )
     _post(base_url, "/advisories/EX-101/exploited", {"day": 4}, 200, credential=feed)
+    _post(
+        base_url,
+        "/acceptances",
+        {"deployment_id": "reporting", "advisory_id": "EX-310", "day": 12, "until": 55},
+        201,
+        credential=ops,
+    )
+    _post(
+        base_url,
+        "/advisories/EX-310/amendments",
+        {"day": 18, "severity": 72},
+        200,
+        credential=feed,
+    )
     _post(base_url, "/plans", {"day": 41, "slots": 0}, 201, credential=ops)
     _verify_provenance(base_url, ops)
+    _verify_accepted_revision(base_url, ops)
     return ops
 
 
@@ -186,6 +226,9 @@ def main():
     )
     print(
         "The sample's relay exposure has edge-gateway and traffic-worker as its via packages."
+    )
+    print(
+        "The reporting advisory revision moved its deadline to day 30. Its risk is accepted through day 55."
     )
     print("Refresh fleet reloads the current view.")
     print("Open dashboard with an empty token to see the access error.")

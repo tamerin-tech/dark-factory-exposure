@@ -58,4 +58,4 @@ V3.1 blocked original revision `9777ec4544e8605dcbccac59c70318966939cc0b` after 
 
 Performance findings led to changes in plan input preparation, replay caching, and exact-order dependency search. One producer baseline run's scan reached 0.5779 s against 0.5 s. A complete rerun without a source change peaked at 0.3511 s. The corrected revision's affected 180-day direct Stage 1 import passed with a 2.2478 s peak on 50 concurrent requests. [Timing evidence](../verification/s3/gate-7686d92.md#timing-carried-forward-from-integration)
 
-There are no carry-forward product gaps. The Examiner is finishing the separate post-acceptance fault comparison in disposable copies. That work uses the frozen Stage 3 candidate and the assigned two-minute budget.
+There are no carry-forward product gaps. The independent battery caught both disposable faults. The supplied suite caught the provenance fault and missed the due-day boundary fault. The completed comparison used 111.124 of 120 seconds, including a scoped retry of the mutation runner. [Fault comparison](../verification/s3/gate-7686d92.md#post-acceptance-fault-comparison)
