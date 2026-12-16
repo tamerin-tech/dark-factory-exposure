@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import expect, sync_playwright
 
 from http_suite import alert, artifact, reading, s1
@@ -156,8 +157,9 @@ def no_overflow(page):
 def capture(page, directory, size, state):
     if not directory:
         return
-    page.screenshot(path=str(directory / f"{size}-{state}.png"),
-                    mask=[page.get_by_test_id("dashboard-token")], full_page=False)
+    token = page.get_by_test_id("dashboard-token")
+    masks = [token] if token.evaluate("(node) => Boolean(node.value)") else []
+    page.screenshot(path=str(directory / f"{size}-{state}.png"), mask=masks, full_page=False)
 
 
 def loading_indicator(page):
@@ -175,6 +177,14 @@ def loading_indicator(page):
     )
 
 
+def wait_for_delayed(page, delayed):
+    for _ in range(100):
+        if delayed:
+            return
+        page.wait_for_timeout(10)
+    raise AssertionError("the browser did not request protected fleet data")
+
+
 def scenario(browser, base, width, height, method, screenshots):
     service = fixture(base)
     context = browser.new_context(viewport={"width": width, "height": height})
@@ -183,7 +193,7 @@ def scenario(browser, base, width, height, method, screenshots):
     page.set_default_navigation_timeout(5000)
     attempted_external = []
     delayed = []
-    holding = False
+    holding = set()
     origin = urlsplit(base).netloc
 
     def guard(route):
@@ -191,7 +201,7 @@ def scenario(browser, base, width, height, method, screenshots):
         if address.netloc != origin:
             attempted_external.append(True)
             route.abort()
-        elif holding and address.path in ("/summary", "/exposures"):
+        elif address.path in holding:
             delayed.append(route)
         else:
             route.continue_()
@@ -210,22 +220,23 @@ def scenario(browser, base, width, height, method, screenshots):
         expect(page.get_by_test_id("dashboard-error")).to_be_hidden()
         no_overflow(page)
         capture(page, screenshots, size, "initial")
+        if method == "keyboard":
+            tab_to(page, "dashboard-token")
+            if not token.evaluate("(node) => node.matches(':focus-visible')"):
+                raise AssertionError("the token input has no keyboard focus state")
+            capture(page, screenshots, size, "keyboard-focus")
 
         enter_credential(page, service.roles["ops"], method)
-        holding = True
+        holding = {"/summary", "/exposures"}
         activate(page, "dashboard-open", method)
         loading_indicator(page)
         no_fleet(page)
         capture(page, screenshots, size, "loading")
-        for _ in range(100):
-            if delayed:
-                break
-            page.wait_for_timeout(10)
-        if not delayed:
-            raise AssertionError("the browser did not request protected fleet data")
-        holding = False
+        wait_for_delayed(page, delayed)
+        holding.clear()
         for route in delayed:
             route.continue_()
+        delayed.clear()
         rendered_summary(page, service)
         configuration(page)
         if page.get_by_test_id("exposures-ecosystem").input_value() != "":
@@ -253,14 +264,39 @@ def scenario(browser, base, width, height, method, screenshots):
         rendered_rows(page, service, "heron")
         capture(page, screenshots, size, "refreshed")
 
-        for label, value in (("unauthenticated", s1.fresh()), ("forbidden", service.roles["A"])):
+        holding.add("/exposures")
+        previous = service.get("/exposures", limit=50, ecosystem="heron")
+        activate(page, "dashboard-refresh", method)
+        wait_for_delayed(page, delayed)
+        holding.clear()
+        selector = page.get_by_test_id("exposures-ecosystem")
+        can_switch_while_pending = selector.is_enabled()
+        if can_switch_while_pending:
+            choose_ecosystem(page, "wren", method)
+            rendered_rows(page, service, "wren")
+        for route in delayed:
+            try:
+                route.fulfill(status=200, json=previous)
+            except PlaywrightError:
+                # A controller may cancel an obsolete request instead of consuming its answer.
+                pass
+        delayed.clear()
+        if not can_switch_while_pending:
+            expect(selector).to_be_enabled()
+            choose_ecosystem(page, "wren", method)
+        page.wait_for_timeout(100)
+        expect(selector).to_have_value("wren")
+        rendered_rows(page, service, "wren")
+
+        for label, value in (("missing", ""), ("unauthenticated", s1.fresh()),
+                             ("forbidden", service.roles["A"])):
             enter_credential(page, value, method)
             activate(page, "dashboard-open", method)
             error = page.get_by_test_id("dashboard-error")
             expect(error).to_be_visible()
             if not error.inner_text().strip():
                 raise AssertionError("token error is visible without a message")
-            if value in error.inner_text():
+            if value and value in error.inner_text():
                 raise AssertionError("token error echoes the credential")
             no_fleet(page)
             capture(page, screenshots, size, label)

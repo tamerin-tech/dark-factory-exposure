@@ -97,7 +97,7 @@ class Contract(s1.StageCase):
     def test_02_version_orders_and_equivalences(self):
         ladders = {
             "wren": (
-                "1.0.0--", "1.0.0-A", "1.0.0-a", "1.0.0-a.a", "1.0.0-a.1",
+                "1.0.0--", "1.0.0-0a", "1.0.0-A", "1.0.0-a", "1.0.0-a.a", "1.0.0-a.1",
                 "1.0.0-a.2", "1.0.0-a.10", "1.0.0-1", "1.0.0-11", "1.0.0",
                 "1.10.0",
             ),
@@ -106,7 +106,7 @@ class Contract(s1.StageCase):
                 "1.2", "1.2.post0", "1.2.post10", "1.2.0.0.1", "1!0",
             ),
             "crane": (
-                "1~~", "1~", "1~A", "1", "1-0001", "1-2", "1-010", "1A",
+                "1~~", "1~", "1~A", "1-~", "1", "1-0001", "1-2", "1-010", "1A",
                 "1a", "1.", "1+", "2", "09", "10", "999999999:0",
             ),
         }
@@ -135,6 +135,17 @@ class Contract(s1.StageCase):
             self.assertEqual([], self.exposures(ecosystem=ecosystem))
             self.post("/deployments/D.z/scans", "scanner", reading(0, (ecosystem, "ordered", alias)))
             self.assertEqual(alias, self.state()["packages"][0]["version"])
+        self.denied("/releases", "feed", artifact("crane", "ordered", "1a0"),
+                    409, "already_released")
+        for ecosystem, longest, digit in (
+            ("wren", "1.0.0+" + "x" * 58, "x"),
+            ("heron", "999999999!" + ".".join(["999999999"] * 5) + "rc123", "4"),
+            ("crane", "1" + "~" * 63, "~"),
+        ):
+            self.assertEqual(64, len(longest))
+            self.release(ecosystem, "ceiling", longest)
+            self.denied("/releases", "feed", artifact(ecosystem, "ceiling", longest + digit),
+                        422, "validation_failed")
 
     def test_03_version_ecosystem_and_nested_validation(self):
         invalid = {
@@ -189,6 +200,8 @@ class Contract(s1.StageCase):
         for role, first, last in (("A", 1, 2), ("ops", 2, 3)):
             body = {"deployment_id": "A2", "from": first, "until": last, "day": 0}
             self.assertEqual({"freeze": body}, self.post("/freezes", role, body, 201))
+        before = self.post("/plans", "ops", {"day": 0, "slots": 2}, 201)["plan"]
+        self.assertEqual(["A1", "A2", "B1", "B2"], sorted(row["deployment_id"] for row in before["upgrades"]))
         expected = [{"deployment_id": name, **named("heron", "same"), "version": "2.0"}
                     for name in ("A1", "B1")]
         for day in (1, 2, 3):
@@ -334,6 +347,8 @@ class Contract(s1.StageCase):
         for path, role, body, key, reply in remembered:
             with self.subTest(path=path, legacy_status=reply[0]):
                 self.assertEqual(reply, self.ask("POST", path, role, body, key=key))
+        path, role, body, key, _ = remembered[0]
+        self.denied(path, role, {**body, "ecosystem": "plain"}, 409, "idempotency_key_reuse", key=key)
         self.roles["rotated"] = prior_feed
         self.error(self.ask("POST", "/releases", "rotated", s1.release(day=7), key=s1.fresh()),
                    401, "unauthenticated")
@@ -440,6 +455,10 @@ class Contract(s1.StageCase):
             self.assertEqual(len(expected), len(actual))
             self.assertEqual([], sorted(expected - set(actual))[:3], "legal closers missing")
             self.assertEqual([], sorted(set(actual) - expected)[:3], "illegal upgrades included")
+            grouped = {(ecosystem, package_name, release)
+                       for _, ecosystem, package_name, release in actual if ecosystem != "plain"}
+            plain = sum(ecosystem == "plain" for _, ecosystem, _, _ in actual)
+            self.assertEqual(327, plain + len(grouped))
             self.assertEqual(180000, self.get("/summary")["open_exposures"])
             if s1.OPTIONS.container:
                 s1.FailureBattery.hard_restart(self)
