@@ -46,4 +46,5 @@ shapes, and `versions.py` defines version equality and ordering. `core.py` handl
 retries, dependency provenance, exposures, risk, yanks, and freezes. `history.py` reads
 sealed day-end states and retrieves historical deployments from the retry ledger.
 `storage.py` commits state and responses together and handles snapshots. `policy.py`
-selects the day's upgrades. The dashboard reads the API, and `sample.py` loads examples.
+selects the day's upgrades, and `dependency_plan.py` checks and searches for simultaneous
+upgrade bundles. The dashboard reads the API, and `sample.py` loads examples.
