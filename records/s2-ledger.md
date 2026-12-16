@@ -176,3 +176,17 @@ The following rows are amended for Stage 2. All other O1 rows continue unchanged
 | H2.12 | Record the pin, exact accepted revision, stage tree, named checks, scores, decisions, carry-forward and elapsed time before opening the next stage. | Lead | Compare Git tree and Examiner gate evidence to the committed close and room post. |
 
 No supplied-checker obligations or verdicts at opening. Add any observed requirements by stable ID and record outcomes at close.
+
+
+## Examiner audit amendments
+
+Examiner audited 92 new specification rows and 12 house rows in [verification/s2/ledger-audit.md](../verification/s2/ledger-audit.md) at commit `f73b6a648a79f07115687570c47e5adcc1ca3226`. The independent suite was committed before product inspection in `369a4ebff5a4b5a77277f51a272a56ba37b3a1e8`. The pure-copy and frozen-tree checks passed at opening and repeat at the gate.
+
+- O2.1 and O2.101–111 retain the earlier HTTP behavior, accounting for the new ecosystem field in applicable plain response records, and the new public dashboard route.
+- O2.202–206, O2.215, O2.218 and O2.235–241 exercise length 64 and 65 independently where the ecosystem grammar permits, numeric wren prerelease versus alphanumeric, long numeric build metadata, crane leading zeros and absent numeric runs equal to zero. Check that record spellings remain original even for versions that compare equal.
+- O2.301–305 and O2.801–804 include free additions to an already-paid group after the current slot cap is reached and independent enumeration of underfill. Both planner modes use the version as released under the handoff contract.
+- O2.401–407 and O2.501–506 use the original caller-scoped retry rules. The freeze target is a body ID, with validation and state lookup distinguished from path ID validation. Check replay, exact body conflicts including comparator-equal version aliases, caller separation and hard restart at concurrency.
+- O2.601–603 use raw bytes exported by accepted Stage 1. Compare byte-for-byte replay for prior accepted and refused bodies, including an early path refusal, after import and hard restart. Also check native Stage 2 transfer, changed body under old key, corrupted import, and fresh plain reads with unchanged fix-by days.
+- O2.709 and O2.715 verify decimal values beyond JavaScript's safe integer range as required by O1.6. H2.5 covers missing, non-ops and unknown credentials, keyboard recovery, visible focus and loading, superseded responses and screenshots at representative widths.
+- H2.6 follows the documented sample command from a cold image and verifies the access instructions. Shared logs and screenshots contain no credential values.
+- H2.7–10 cover the one Stage 2 profile at default and maximum sizes, with distinct fresh pairs chosen after pin for the close evidence. Record raw losses, score, audit, peak request time, wall time and the exact two-suite harness and offline outputs.

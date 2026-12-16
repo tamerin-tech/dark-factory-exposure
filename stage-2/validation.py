@@ -1,7 +1,8 @@
 import json
 import re
-from functools import lru_cache
 from typing import NoReturn
+
+from versions import ECOSYSTEMS, parse_version
 
 
 class RequestError(Exception):
@@ -25,8 +26,6 @@ def conflict(code, message) -> NoReturn:
 
 ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-COMPONENT = r"(?:0|[1-9][0-9]{0,8})"
-VERSION = re.compile(rf"{COMPONENT}\.{COMPONENT}\.{COMPONENT}")
 
 
 def require_object(value, required, optional=()):
@@ -71,10 +70,27 @@ def require_windows(value):
         invalid("Deployment windows must be distinct.")
 
 
-@lru_cache(maxsize=16_384)
-def version_parts(value):
-    major, minor, patch = value.split(".")
-    return int(major), int(minor), int(patch)
+def require_ecosystem(value):
+    if not isinstance(value, str) or value not in ECOSYSTEMS:
+        invalid("The package ecosystem is invalid.")
+
+
+def package_key(record):
+    return record.get("ecosystem", "plain"), record["package"]
+
+
+def require_package(record):
+    ecosystem, package = package_key(record)
+    require_ecosystem(ecosystem)
+    require_string(package, PACKAGE)
+    return ecosystem, package
+
+
+def require_version(ecosystem, value):
+    try:
+        return parse_version(ecosystem, value)
+    except ValueError:
+        invalid("The version does not match its ecosystem.")
 
 
 def unique(value, values, message):
@@ -117,17 +133,19 @@ def validate_reset(body):
 
 
 def validate_release(body):
-    require_object(body, ("day", "package", "version"))
-    require_string(body["package"], PACKAGE)
-    require_string(body["version"], VERSION)
+    require_object(body, ("day", "package", "version"), ("ecosystem",))
+    ecosystem, _ = require_package(body)
+    require_version(ecosystem, body["version"])
 
 
 def validate_advisory(body):
     require_object(
-        body, ("day", "advisory_id", "package", "ranges", "severity", "likelihood")
+        body,
+        ("day", "advisory_id", "package", "ranges", "severity", "likelihood"),
+        ("ecosystem",),
     )
     require_string(body["advisory_id"], ID)
-    require_string(body["package"], PACKAGE)
+    ecosystem, _ = require_package(body)
     require_integer(body["severity"], 0, 100)
     require_integer(body["likelihood"], 0, 1000)
     require_array(body["ranges"])
@@ -135,13 +153,14 @@ def validate_advisory(body):
         invalid("An advisory must have from one to ten ranges.")
     for interval in body["ranges"]:
         require_object(interval, ("introduced", "fixed"))
-        introduced, fixed = interval["introduced"], interval["fixed"]
-        for endpoint in (introduced, fixed):
-            if endpoint is not None:
-                require_string(endpoint, VERSION)
-        if introduced is not None and fixed is not None:
-            if version_parts(introduced) >= version_parts(fixed):
-                invalid("A range's introduced version must precede its fixed version.")
+        introduced, fixed = (
+            None
+            if interval[field] is None
+            else require_version(ecosystem, interval[field])
+            for field in ("introduced", "fixed")
+        )
+        if introduced is not None and fixed is not None and introduced >= fixed:
+            invalid("A range's introduced version must precede its fixed version.")
 
 
 def validate_exploited(body):
@@ -151,12 +170,20 @@ def validate_exploited(body):
 def validate_scan(body):
     require_object(body, ("day", "packages"))
     require_array(body["packages"])
-    packages: set[str] = set()
+    packages: set[tuple[str, str]] = set()
     for entry in body["packages"]:
-        require_object(entry, ("package", "version"))
-        require_string(entry["package"], PACKAGE)
-        require_string(entry["version"], VERSION)
-        unique(entry["package"], packages, "A scan cannot list a package twice.")
+        require_object(entry, ("package", "version"), ("ecosystem",))
+        package = require_package(entry)
+        require_version(package[0], entry["version"])
+        unique(package, packages, "A scan cannot list a package twice.")
+
+
+def validate_freeze(body):
+    require_object(body, ("day", "deployment_id", "from", "until"))
+    require_string(body["deployment_id"], ID)
+    require_integer(body["day"], 0)
+    require_integer(body["from"], body["day"])
+    require_integer(body["until"], body["from"])
 
 
 def validate_change(body):
