@@ -657,6 +657,17 @@ class ServiceTests(unittest.TestCase):
             ),
             (201, old_response),
         )
+        self.assert_error(
+            self.request(
+                "POST",
+                "/releases",
+                "feed",
+                {**release, "ecosystem": "plain"},
+                "legacy-release",
+            ),
+            409,
+            "idempotency_key_reuse",
+        )
         self.assertEqual(self.request("GET", "/summary", "ops")[1]["day"], 6)
         self.assert_error(
             self.request("POST", "/releases", "feed", {**release, "day": 6}, "new-key"),
