@@ -2,6 +2,7 @@
 
 from bisect import bisect_left, bisect_right, insort
 from dataclasses import dataclass, field
+from fractions import Fraction
 from heapq import merge
 from itertools import accumulate
 
@@ -590,6 +591,11 @@ class _Maintenance:
         deployment_id, package = key[0], key[1:]
         context = self.context(deployment_id)
         first, end = context.root_domain(package)
+        coverage = installation.package.coverage
+        if not any(
+            installation.opened & ~coverage[index] for index in range(first, end)
+        ):
+            return []
         overdue = tuple(
             advisory
             for _, advisory, fix_by in installation.exposures
@@ -618,35 +624,104 @@ class _Maintenance:
                 ranked[signature] = choice
         return [targets[index] for _, index in sorted(ranked.values())[:6]]
 
+    def _candidate_bundle(self, key, release, budget):
+        deployment_id, package = key[0], key[1:]
+        context = self.context(deployment_id)
+        if self._price(deployment_id, package, release) <= self.remaining:
+            if context.needs_repairs({package: release}) == {}:
+                return {package: release}
+            if budget[0]:
+                bundle = self._bundle(key, (release,), budget)
+                if bundle is not None:
+                    return bundle
+        if budget[0]:
+            for alternative in self._alternative_roots(
+                key, self.installations[key], release
+            ):
+                bundle = self._bundle(key, (alternative,), budget)
+                if bundle is not None:
+                    return bundle
+                if budget[0] == 0:
+                    break
+        return None
+
+    def _bundle_gain(self, deployment_id, bundle):
+        gain = 0
+        for package, release in bundle.items():
+            installation = self.installations[(deployment_id, *package)]
+            target = installation.package.index[release.version]
+            coverage = installation.package.coverage[target]
+            old_risk, new_risk = 0, installation.package.risk[target]
+            for _, advisory, fix_by in installation.exposures:
+                old_risk += advisory.weight
+                if self.day > fix_by:
+                    premium = 4 * advisory.weight
+                    old_risk += premium
+                    if advisory.flag & coverage:
+                        new_risk += premium
+            gain += (old_risk - new_risk) * installation.criticality
+        return gain
+
     def add_candidates(self, proposal):
         budget = [8192]
+        offers: dict[tuple, dict] = {}
+        neutrals = []
         for upgrade in proposal:
             key = (upgrade["deployment_id"], upgrade["ecosystem"], upgrade["package"])
             deployment_id, package = key[0], key[1:]
             release = self.catalog.spelling[package][upgrade["version"]]
-            context = self.context(deployment_id)
-            if package in context.selected:
-                continue
-            affordable = self._price(deployment_id, package, release) <= self.remaining
-            if affordable and context.needs_repairs({package: release}) == {}:
-                self.add(deployment_id, {package: release})
-                continue
             installation = self.installations[key]
             target = installation.package.index[release.version]
+            if not installation.opened & ~installation.package.coverage[target]:
+                neutrals.append((deployment_id, package, release))
+                continue
+            bundle = self._candidate_bundle(key, release, budget)
+            if bundle is None:
+                continue
+            gain = self._bundle_gain(deployment_id, bundle)
+            if gain > 0:
+                groups = tuple(
+                    sorted(
+                        _slot_key((deployment_id, *name), move.order)
+                        for name, move in bundle.items()
+                    )
+                )
+                offers.setdefault(groups, {}).setdefault(
+                    deployment_id, (package, bundle, gain)
+                )
+
+        ranked = []
+        for slots, group in offers.items():
+            gain = sum(offer[2] for offer in group.values())
+            ranked.append((-Fraction(gain, len(slots)), -gain, slots))
+        for _, _, slots in sorted(ranked):
+            for deployment_id, (package, bundle, _) in offers[slots].items():
+                context = self.context(deployment_id)
+                if package in context.selected or any(
+                    name in context.selected and context.selected[name] is not release
+                    for name, release in bundle.items()
+                ):
+                    continue
+                added = {
+                    name: release
+                    for name, release in bundle.items()
+                    if name not in context.selected
+                }
+                cost = sum(
+                    self._price(deployment_id, name, release)
+                    for name, release in added.items()
+                )
+                if cost <= self.remaining and context.needs_repairs(added) == {}:
+                    self.add(deployment_id, added)
+
+        for deployment_id, package, release in neutrals:
+            context = self.context(deployment_id)
             if (
-                budget[0]
-                and installation.opened & ~installation.package.coverage[target]
+                package not in context.selected
+                and self._price(deployment_id, package, release) <= self.remaining
+                and context.needs_repairs({package: release}) == {}
             ):
-                bundle = self._bundle(key, (release,), budget) if affordable else None
-                if bundle is None and budget[0]:
-                    for alternative in self._alternative_roots(
-                        key, installation, release
-                    ):
-                        bundle = self._bundle(key, (alternative,), budget)
-                        if bundle is not None or budget[0] == 0:
-                            break
-                if bundle is not None:
-                    self.add(deployment_id, bundle)
+                self.add(deployment_id, {package: release})
 
     def valid(self):
         costs = set()

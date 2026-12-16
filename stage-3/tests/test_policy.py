@@ -315,6 +315,33 @@ class PolicyTests(unittest.TestCase):
 
 
 class DependencyTests(unittest.TestCase):
+    def test_candidate_accounts_for_risk_opened_by_a_supporting_upgrade(self):
+        deployments = [
+            deployment(
+                "bundle", [package("plain", name, "1.0.0") for name in ("app", "lib")]
+            ),
+            deployment("single", [package("plain", "other", "1.0.0")]),
+        ]
+        available = [
+            release("plain", "app", "1.0.0", ("lib", None, "2.0.0")),
+            release("plain", "app", "2.0.0", ("lib", "2.0.0", None)),
+            *releases("plain", "lib", "1.0.0", "2.0.0"),
+            *releases("plain", "other", "1.0.0", "2.0.0"),
+        ]
+        lib = advisory("lib-risk", "plain", "lib", 90, (None, "2.0.0"))
+        other = advisory("other-risk", "plain", "other", 60, (None, "2.0.0"))
+        introduced = advisory("app-risk", "plain", "app", 100, ("2.0.0", None))
+        snapshot = (
+            deployments,
+            available,
+            [lib, other, introduced],
+            [exposure("bundle", lib), exposure("single", other)],
+        )
+        self.assertEqual(
+            plan(snapshot, 2, "candidate"),
+            [upgrade("single", "plain", "other", "2.0.0")],
+        )
+
     def test_candidate_uses_the_best_compatible_alternative_to_blocked_target(self):
         inventory = [package("heron", "app", "1"), package("heron", "lib", "1")]
         available = releases("heron", "lib", "1", "2", "2.1", "3") + [
