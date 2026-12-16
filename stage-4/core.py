@@ -3,6 +3,7 @@ import re
 import sqlite3
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from collections.abc import Iterator
 from contextlib import closing
 from dataclasses import dataclass
 from operator import itemgetter
@@ -87,6 +88,18 @@ def parse_query(query):
         )
     except ValueError:
         invalid("The query parameters are invalid.")
+
+
+@dataclass(frozen=True)
+class PlanningExposures:
+    """Ordered exposure rows, with the deployment ID supplied by the group."""
+
+    groups: tuple[tuple[str, tuple[dict, ...]], ...]
+
+    def __iter__(self) -> Iterator[dict]:
+        for deployment_id, rows in self.groups:
+            for row in rows:
+                yield {**row, "deployment_id": deployment_id}
 
 
 class State:
@@ -404,8 +417,8 @@ class State:
             advisory_id: self.exposure_facts(advisory_id, day)
             for advisory_id in self.advisories
         }
-        exposures = []
-        layouts: dict[tuple, list[dict]] = {}
+        groups = []
+        layouts: dict[tuple, tuple[dict, ...]] = {}
         for deployment_id in deployment_ids:
             inventory = self.inventory[deployment_id]
             accepted = self.timeline.accepted_on(deployment_id, day)
@@ -414,34 +427,30 @@ class State:
                 tuple(self.opening_masks[deployment_id].items()),
                 tuple(accepted.items()),
             )
-            shared = layouts.get(layout)
-            if shared is not None:
-                exposures.extend(
-                    {**row, "deployment_id": deployment_id} for row in shared
-                )
-                continue
-            rows = []
-            for advisory_id, opened_day in sorted(self.opened[deployment_id].items()):
-                package, fix_interval, exploited = advisory_inputs[advisory_id]
-                deadline = opened_day + fix_interval
-                accepted_until = accepted.get(advisory_id)
-                rows.append(
-                    {
-                        "deployment_id": deployment_id,
-                        "advisory_id": advisory_id,
-                        "ecosystem": package[0],
-                        "package": package[1],
-                        "version": inventory[package],
-                        "opened_day": opened_day,
-                        "fix_by": deadline,
-                        "exploited": exploited,
-                        "overdue": accepted_until is None and day > deadline,
-                        "accepted_until": accepted_until,
-                    }
-                )
-            layouts[layout] = rows
-            exposures.extend(rows)
-        return exposures
+            if layout not in layouts:
+                rows = []
+                for advisory_id, opened_day in sorted(
+                    self.opened[deployment_id].items()
+                ):
+                    package, fix_interval, exploited = advisory_inputs[advisory_id]
+                    deadline = opened_day + fix_interval
+                    accepted_until = accepted.get(advisory_id)
+                    rows.append(
+                        {
+                            "advisory_id": advisory_id,
+                            "ecosystem": package[0],
+                            "package": package[1],
+                            "version": inventory[package],
+                            "opened_day": opened_day,
+                            "fix_by": deadline,
+                            "exploited": exploited,
+                            "overdue": accepted_until is None and day > deadline,
+                            "accepted_until": accepted_until,
+                        }
+                    )
+                layouts[layout] = tuple(rows)
+            groups.append((deployment_id, layouts[layout]))
+        return PlanningExposures(tuple(groups))
 
 
 @dataclass(frozen=True)

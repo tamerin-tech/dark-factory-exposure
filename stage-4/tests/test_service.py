@@ -546,7 +546,7 @@ class ServiceTests(unittest.TestCase):
             self.assertTrue(all(row["requires"] == [] for row in releases))
             self.assertEqual(advisories[0]["exploited_day"], None)
             self.assertEqual(
-                exposures,
+                list(exposures),
                 [
                     {
                         "deployment_id": "d.a",
@@ -588,12 +588,15 @@ class ServiceTests(unittest.TestCase):
         state = self.service.state
 
         def expect(accepted_until):
-            rows = state.planning_exposures(deployments, 10)
+            exposures = state.planning_exposures(deployments, 10)
+            rows = list(exposures)
             self.assertEqual(
                 rows,
                 [state.exposure(deployment, "A", 0, 10) for deployment in deployments],
             )
             self.assertEqual([row["accepted_until"] for row in rows], accepted_until)
+            first, second = (group[1] for group in exposures.groups)
+            self.assertEqual(first is second, accepted_until[0] == accepted_until[1])
 
         expect([None, None])
         result = self.request(
@@ -621,7 +624,7 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual((day, slots, policy), (0, 1, "candidate"))
             self.assertEqual(len(deployments), 2)
             self.assertEqual(len(releases), 2)
-            self.assertEqual(exposures, [])
+            self.assertEqual(list(exposures), [])
             return [upgrade]
 
         with patch("core.choose_upgrades", choose):
