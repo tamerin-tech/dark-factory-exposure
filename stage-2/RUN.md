@@ -17,8 +17,15 @@ service's current state.
 docker exec exposure-stage-2 python /app/sample.py
 ```
 
-Open `http://localhost:8080/dashboard`, enter the sample ops token from the protected
-access file printed by the loader, and select **Open**.
+Copy the protected access file out of the container.
+
+```sh
+docker cp exposure-stage-2:/tmp/exposure-sample-access ./exposure-sample-access
+```
+
+Open `http://localhost:8080/dashboard`, enter the ops token from the file, and select
+**Open dashboard**. When the published port and `PORT` differ, pass `--host-port` with
+the published port to `sample.py` so it prints the address to open.
 
 SQLite keeps committed state in `/data/exposure.sqlite3`. The named volume preserves state
 when the container is replaced. `/_test/reset` initializes the test service. The opaque

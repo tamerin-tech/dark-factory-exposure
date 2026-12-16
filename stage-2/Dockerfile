@@ -5,6 +5,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 RUN install -d -o 65532 -g 65532 -m 0700 /data
 RUN python -m pip install --quiet --disable-pip-version-check --no-cache-dir --no-deps zstandard==0.25.0
 COPY *.py ./
+COPY dashboard.html dashboard.css dashboard.js ./
 COPY tests/ ./tests/
 
 USER 65532:65532
