@@ -95,7 +95,7 @@ class Deployment:
         self.selected: dict[Package, Release] = {}
         self.incoming: dict[Package, set[Package]] = {}
         self.start: dict[Package, int] = {}
-        self.singletons: dict[Package, list[int]] = {}
+        self.singletons: dict[tuple[Package, int], list[int]] = {}
         self.hard_domains: dict[Package, tuple[int, int]] = {}
         for installed in packages:
             ecosystem = installed["ecosystem"]
@@ -145,20 +145,21 @@ class Deployment:
             self.hard_domains[package] = self._incoming_domain(package, fixed_only=True)
         return self.hard_domains[package]
 
-    def legal_singletons(self, package):
-        if package in self.singletons:
-            return self.singletons[package]
+    def legal_singletons(self, package, first_fix):
+        cache_key = (package, first_fix)
+        if cache_key in self.singletons:
+            return self.singletons[cache_key]
         first, end = self._incoming_domain(package, fixed_only=False)
         targets = self.catalog.targets[package]
         legal = [
             index
-            for index in range(first, end)
+            for index in range(max(first, first_fix), end)
             if all(
                 holds(self.selected.get(target) or self.running.get(target), required)
                 for target, required in targets[index].requires.items()
             )
         ]
-        self.singletons[package] = legal
+        self.singletons[cache_key] = legal
         return legal
 
     def _compatible_with_fixed(self, package, release, added):
