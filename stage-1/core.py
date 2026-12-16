@@ -5,11 +5,11 @@ from bisect import bisect_right
 from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass
-from threading import Lock, RLock
+from threading import Lock
 from typing import Callable
 from urllib.parse import parse_qsl, unquote, urlsplit
 
-from storage import Store, encode, open_archive, read_records
+from storage import Store, encode, open_archive, read_opened, read_records
 from validation import (
     ID,
     RequestError,
@@ -98,9 +98,12 @@ class State:
             state.releases[release["package"], release["version"]] = release
         for advisory in read_records(database, "advisory").values():
             state.add_advisory(advisory)
-        for entry in read_records(database, "deployment").values():
-            deployment, opened = entry["record"], entry["opened"]
-            state.add_deployment(deployment, opened)
+        for deployment in read_records(database, "deployment").values():
+            state.add_deployment(deployment)
+        for deployment_id, advisory_id, opened_day in read_opened(database):
+            day = int(opened_day)
+            require_integer(day, 0, state.day)
+            state.update_exposure(deployment_id, advisory_id, True, day)
         state.deployment_ids = sorted(state.deployments)
         state.plans = {
             plan["day"]: plan for plan in read_records(database, "plan").values()
@@ -122,16 +125,14 @@ class State:
         self.ranges[advisory_id] = compile_ranges(advisory["ranges"])
         self.fix_intervals[advisory_id] = remedy_days(advisory["severity"])
 
-    def add_deployment(self, deployment, opened):
+    def add_deployment(self, deployment):
         deployment_id = deployment["deployment_id"]
         self.deployments[deployment_id] = deployment
         inventory = {row["package"]: row["version"] for row in deployment["packages"]}
         self.inventory[deployment_id] = inventory
         for package in inventory:
             self.deployments_by_package[package].add(deployment_id)
-        self.opened[deployment_id] = opened
-        for advisory_id, opened_day in opened.items():
-            self.adjust_risk(deployment_id, advisory_id, opened_day, 1)
+        self.opened[deployment_id] = {}
 
     def adjust_risk(self, deployment_id, advisory_id, opened_day, sign):
         advisory = self.advisories[advisory_id]
@@ -149,12 +150,14 @@ class State:
 
     def update_exposure(self, deployment_id, advisory_id, is_open, day):
         opened = self.opened[deployment_id]
+        if is_open == (advisory_id in opened):
+            return False
         if is_open:
-            if advisory_id not in opened:
-                opened[advisory_id] = day
-                self.adjust_risk(deployment_id, advisory_id, day, 1)
-        elif advisory_id in opened:
+            opened[advisory_id] = day
+            self.adjust_risk(deployment_id, advisory_id, day, 1)
+        else:
             self.adjust_risk(deployment_id, advisory_id, opened.pop(advisory_id), -1)
+        return True
 
     def exposure(self, deployment_id, advisory_id, opened_day, day):
         advisory = self.advisories[advisory_id]
@@ -254,7 +257,7 @@ class Service:
         self.store = Store(filename)
         self.state = State.load(self.store.db)
         self.policy_mode = policy_mode
-        self.lock = RLock()
+        self.lock = Lock()
         self.import_lock = Lock()
         self.archive_cache: bytes | None = None
         self.import_cache: bytes | None = None
@@ -397,8 +400,8 @@ class Service:
                 self.save_token(state, team_caller(team["team_id"]), team["token"])
             for entry in body["deployments"]:
                 record = {**entry, "packages": [], "last_scan_day": None}
-                state.add_deployment(record, {})
-                self.save_deployment(state, record["deployment_id"])
+                state.add_deployment(record)
+                self.save_deployment(record)
         state.deployment_ids = sorted(state.deployments)
         self.state = state
         self.archive_cache = self.import_cache = None
@@ -426,15 +429,8 @@ class Service:
         self.store.put("token", caller, token)
         self.store.put("used_token", encode(token).decode("ascii"), None)
 
-    def save_deployment(self, state, deployment_id):
-        self.store.put(
-            "deployment",
-            deployment_id,
-            {
-                "record": state.deployments[deployment_id],
-                "opened": state.opened[deployment_id],
-            },
-        )
+    def save_deployment(self, deployment):
+        self.store.put("deployment", deployment["deployment_id"], deployment)
 
     def rotate_token(self, body, _record):
         if "team_id" in body:
@@ -469,11 +465,13 @@ class Service:
         state.add_advisory(advisory)
         self.store.put("advisory", advisory_id, advisory)
         intervals = state.ranges[advisory_id]
+        opened = []
         for deployment_id in state.deployments_by_package[package]:
             version = version_parts(state.inventory[deployment_id][package])
             if contains(intervals, version):
                 state.update_exposure(deployment_id, advisory_id, True, day)
-                self.save_deployment(state, deployment_id)
+                opened.append((deployment_id, advisory_id))
+        self.store.open_exposures(opened, day)
         return 201, {"advisory": advisory}
 
     def flag_exploited(self, body, advisory):
@@ -514,6 +512,8 @@ class Service:
         for package in inventory.keys() - previous.keys():
             state.deployments_by_package[package].add(deployment_id)
         day = body["day"]
+        opened: list[tuple[str, str]] = []
+        closed: list[tuple[str, str]] = []
         for package in previous.keys() | inventory.keys():
             current = inventory.get(package)
             if previous.get(package) == current:
@@ -523,10 +523,13 @@ class Service:
                 is_open = version is not None and contains(
                     state.ranges[advisory_id], version
                 )
-                state.update_exposure(deployment_id, advisory_id, is_open, day)
+                if state.update_exposure(deployment_id, advisory_id, is_open, day):
+                    (opened if is_open else closed).append((deployment_id, advisory_id))
+        self.store.open_exposures(opened, day)
+        self.store.close_exposures(closed)
         state.inventory[deployment_id] = inventory
         deployment.update(packages=packages, last_scan_day=day)
-        self.save_deployment(state, deployment_id)
+        self.save_deployment(deployment)
         return 200, {"deployment": deployment}
 
     def change_deployment(self, body, deployment):
@@ -542,7 +545,7 @@ class Service:
                 state.adjust_risk(deployment_id, advisory_id, opened_day, 1)
         if "windows" in body:
             deployment["windows"] = body["windows"]
-        self.save_deployment(state, deployment_id)
+        self.save_deployment(deployment)
         return 200, {"deployment": deployment}
 
     def create_plan(self, body, _record):

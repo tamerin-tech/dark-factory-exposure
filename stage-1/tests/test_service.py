@@ -302,16 +302,17 @@ class ServiceTests(unittest.TestCase):
 
         large_day = 2**80 + 71
         self.assertEqual(self.release("3.0.0", large_day)[0], 201)
-        self.assertEqual(
-            self.request("GET", "/summary", "ops")[1],
-            {
-                "day": large_day,
-                "open_exposures": 2,
-                "overdue": 2,
-                "exploited_open": 1,
-                "risk": 24250,
-            },
-        )
+        summary = {
+            "day": large_day,
+            "open_exposures": 2,
+            "overdue": 2,
+            "exploited_open": 1,
+            "risk": 24250,
+        }
+        self.assertEqual(self.request("GET", "/summary", "ops"), (200, summary))
+        self.stop()
+        self.start()
+        self.assertEqual(self.request("GET", "/summary", "ops"), (200, summary))
 
     def test_all_mutations_require_valid_key_bounds(self):
         self.release("1.0.0")
