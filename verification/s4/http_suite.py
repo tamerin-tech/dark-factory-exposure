@@ -6,6 +6,7 @@ import importlib.util
 import json
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -585,7 +586,7 @@ class Contract(s1.StageCase):
         candidate = self.service
         self.service = s1.Service(s1.OPTIONS.stage2_url)
         self.reset(self.fixture)
-        self.post("/releases", "feed", s1.release(), 201)
+        self.post("/releases", "feed", s1.release(version="1.0.0"), 201)
         self.post("/advisories", "feed", s1.advisory("notice", day=1), 201)
         self.scan(2, "1.0.0")
         self.post("/deployments/D:a/changes", "ops", {"day": 7, "criticality": 4})
@@ -685,6 +686,212 @@ class Contract(s1.StageCase):
         self.decoded(self.ask("POST", "/_test/import", raw=archive[1]), 204)
         check_rosters(179)
 
+    def test_15_ninety_thousand_acceptances_and_distinct_history_reads(self):
+        if s1.OPTIONS.group != "full":
+            self.skipTest("requires the full 90,000-acceptance workload")
+        teams = tuple(f"group-{n:02}" for n in range(20))
+        deployments = [
+            s1.deployment(f"host-{n:03}", teams[n % len(teams)]) for n in range(300)
+        ]
+        self.reset(self.reset_body(deployments, teams))
+        self.post("/releases", "feed", s1.release(), 201)
+        for deployment in deployments:
+            path = f"/deployments/{deployment['deployment_id']}/scans"
+            self.post(path, "scanner", s1.scan([("example", "1.9.0")]))
+        identifiers = [f"notice-{n:03}" for n in range(600)]
+        for identifier in identifiers:
+            self.post("/advisories", "feed", s1.advisory(identifier), 201)
+        intervals = [(20 + n % 89, 179 if n % 2 else 5 + n % 75) for n in range(300)]
+
+        def request(deployment, identifier, day, until):
+            body = dict(
+                deployment_id=deployment, advisory_id=identifier, until=until, day=day
+            )
+            return self.ask("POST", "/acceptances", "ops", body, key=s1.fresh())
+
+        def write_wave(pool, day, period):
+            for index, entry in enumerate(deployments[:150], 1):
+                deployment = entry["deployment_id"]
+                requests = list(zip(identifiers[:300], intervals, strict=True))
+                for start in range(0, len(requests), 50):
+
+                    def send(item):
+                        identifier, ends = item
+                        return request(deployment, identifier, day, ends[period])
+
+                    for response in pool.map(send, requests[start : start + 50]):
+                        self.assertEqual(201, response[0])
+                if index % 50 == 0:
+                    print(
+                        f"Acceptance workload wrote {day=} {index * len(requests)} records",
+                        flush=True,
+                    )
+
+        def expected(day):
+            accepted = 150 * sum(
+                day <= first or 5 <= day <= second for first, second in intervals
+            )
+            unaccepted = 180000 - accepted
+            overdue = unaccepted if day > 7 else 0
+            return dict(
+                day=day,
+                open_exposures=180000,
+                overdue=overdue,
+                exploited_open=0,
+                risk=270 * (unaccepted + 4 * overdue),
+            )
+
+        def verify_history(pool, label):
+            barrier = threading.Barrier(50)
+
+            def read(day):
+                barrier.wait(timeout=5)
+                started = time.monotonic()
+                response = self.get("/summary", as_of=day, known=179)
+                return day, response, time.monotonic() - started
+
+            replies = list(pool.map(read, range(50)))
+            for day, reply, _ in replies:
+                self.assertEqual(expected(day), reply)
+            print(
+                f"Acceptance history wave {label} peak={max(row[2] for row in replies):.6f}s",
+                flush=True,
+            )
+            for day in (74, 89, 107, 108, 178, 179):
+                self.assertEqual(
+                    expected(day), self.get("/summary", as_of=day, known=179)
+                )
+            records = self.exposures(
+                as_of=5, known=179, deployment_id="host-000", limit=2
+            )
+            self.assertEqual([20, 179], [row["accepted_until"] for row in records])
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=50) as pool:
+            write_wave(pool, 0, 0)
+            write_wave(pool, 5, 1)
+            self.post("/plans", "ops", {"day": 179, "slots": 0}, 201)
+            verify_history(pool, "before import")
+            archive = self.ask("GET", "/_test/export")
+            self.assertEqual(200, archive[0])
+            self.reset(self.fixture)
+            self.decoded(self.ask("POST", "/_test/import", raw=archive[1]), 204)
+            if s1.OPTIONS.container:
+                s1.FailureBattery.hard_restart(self)
+            verify_history(pool, "after import and recovery")
+
+    def test_16_withdrawal_remains_terminal_after_late_scan_and_recovery(self):
+        self.package()
+        self.publish()
+        self.scan(1, "2.0.0")
+        path = "/advisories/notice/withdrawal"
+        key = s1.fresh()
+        body = {"day": 5}
+        withdrawn = self.ask("POST", path, "feed", body, key=key)
+        self.decoded(withdrawn, 200)
+        self.scan(3, "1.0.0")
+        self.summary(4, 1, 285)
+        self.summary(4, known=4)
+        self.summary(5)
+        archive = self.ask("GET", "/_test/export")
+        self.assertEqual(200, archive[0])
+        self.reset(self.fixture)
+        self.decoded(self.ask("POST", "/_test/import", raw=archive[1]), 204)
+        if s1.OPTIONS.container:
+            s1.FailureBattery.hard_restart(self)
+        self.assertEqual(withdrawn, self.ask("POST", path, "feed", body, key=key))
+        self.denied(
+            "/advisories/notice/amendments",
+            "feed",
+            {"day": 5, "severity": 10},
+            409,
+            "withdrawn",
+        )
+        self.denied(
+            "/acceptances",
+            "ops",
+            dict(deployment_id="D.z", advisory_id="notice", day=5, until=6),
+            409,
+            "not_exposed",
+        )
+        self.summary(4, 1, 285)
+        self.summary(4, known=4)
+        self.summary(5)
+
+
+class StageOneContract(s1.Contract):
+    def test_04_precedence_and_refusals(self):
+        day = 20
+        path = "/deployments/D.z/scans"
+        gone = "/deployments/missing/scans"
+        self.post("/releases", "feed", s1.release(day=day), 201)
+        valid = s1.scan([("example", "1.9.0")], day)
+        key = s1.fresh()
+        answer = self.post(path, "scanner", valid, key=key)
+        invalid = {**valid, "unknown": 1}
+        self.denied(gone, None, invalid, 401, "unauthenticated", key=key)
+        self.denied(gone, "feed", invalid, 403, "forbidden", key=key)
+        self.denied(gone, "scanner", invalid, 404, "not_found", key=key)
+        self.denied(path, "scanner", invalid, 422, "validation_failed", key=key)
+        self.denied(
+            path,
+            "scanner",
+            {"day": 0, "packages": []},
+            409,
+            "idempotency_key_reuse",
+            key=key,
+        )
+        self.denied(
+            path,
+            "scanner",
+            s1.scan([("unreleased", "1.9.0")], day - 15),
+            409,
+            "stale_time",
+        )
+        self.denied(
+            path,
+            "scanner",
+            s1.scan([("unreleased", "1.9.0")], day - 14),
+            409,
+            "unknown_release",
+        )
+        self.denied(
+            path,
+            "scanner",
+            s1.scan([("example", "1.9.7")], day + 100),
+            409,
+            "unknown_release",
+        )
+        self.assertEqual(day, self.get("/summary")["day"])
+        self.denied("/releases", "feed", s1.release(day=0), 409, "stale_time")
+        self.denied("/releases", "feed", s1.release(day=day), 409, "already_released")
+        self.denied(
+            "/tokens",
+            "ops",
+            {"team_id": "missing", "token": s1.fresh(), "day": 0},
+            409,
+            "stale_time",
+        )
+        self.denied(
+            "/tokens",
+            "ops",
+            {"team_id": "missing", "token": s1.fresh(), "day": day},
+            404,
+            "not_found",
+        )
+        refusal = s1.fresh()
+        wanted = s1.scan([("later", "1.0.0")], day)
+        refused = self.ask("POST", path, "scanner", wanted, key=refusal)
+        self.error(refused, 409, "unknown_release")
+        self.post("/releases", "feed", s1.release("later", "1.0.0", day + 1), 201)
+        self.assertEqual(
+            refused, self.ask("POST", path, "scanner", wanted, key=refusal)
+        )
+        self.assertEqual(
+            answer,
+            self.post(path, "scanner", dict(reversed(list(valid.items()))), key=key),
+        )
+        self.assertEqual(day, self.state()["last_scan_day"])
+
 
 def project(value):
     if isinstance(value, dict):
@@ -739,7 +946,7 @@ def main():
             for name in args.select
         )
     else:
-        legacy = {1: s1.Contract, 2: s2.Contract, 3: s3.Contract}
+        legacy = {1: StageOneContract, 2: s2.Contract, 3: s3.Contract}
         suite = loader.loadTestsFromTestCase(legacy.get(args.legacy, Contract))
         if args.legacy == 1 and args.group != "contract":
             suite.addTests(loader.loadTestsFromTestCase(s1.FailureBattery))
