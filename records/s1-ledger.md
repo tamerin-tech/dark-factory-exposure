@@ -186,3 +186,16 @@ The §14 policy is a spec-defined starting point. H1.5 requires the factory to s
 | H1.14 | Close with two fresh default-size paired quarters per profile and verify simulator workloads at default and maximum scale. | Examiner | Record loss, starting loss, score, legality and time for each fresh pair and full-scale run. |
 
 No checker-printed requirements or verdicts are recorded at opening. Examiner audit and named checker results will amend this ledger by ID.
+
+
+## Examiner audit amendments
+
+Examiner's opening audit is in [verification/s1/ledger-audit.md](../verification/s1/ledger-audit.md) at main revision `d63ccd97708372f24be05a2c660f1d135898be03`. It reviewed O1.1–O1.1405 and H1.1–H1.14. The following proving checks refine the opening entries.
+
+- O1.301 and O1.208 exercise a day above signed 64-bit separately from the 180-day capacity run.
+- O1.406, O1.908 and O1.911 exercise mixed-case cursor order, exact-tail `has_more` and other-team concealment with a malformed query present.
+- O1.1204 checks that a valid authenticated and keyed request to flag a missing advisory returns 404. After publication, the same request must replay that first 404 when the request reaches key checking. O1.406 retains precedence. An unknown caller or a missing or invalid key has no valid ledger scope.
+- O1.1305 checks rejection of both unrelated input and a modified service export. Compare state before and after the rejected import.
+- O1.202–O1.212, H1.1, H1.4 and H1.6 collect the exact clean-cache commands, isolated runtime and resource cap evidence, and actual formatter, lint and type-check results. H1.3 checks protected root files in Stage 1 and adds the pure-copy check from Stage 2.
+- H1.8 and H1.14 preserve starting and candidate raw losses, paired seeds, mode, audit outcome, day count, call count, peak HTTP time and total runtime per size. The Stage 1 world provides one profile with default and maximum sizes. Raw losses preserve comparisons when the score clips a loss regression to zero.
+- H1.9 and H1.11 record the exact named-checker output and each published suite's weighted file pass rate. Add any checker-printed requirement as a new ID when observed.
