@@ -117,7 +117,7 @@ class State:
         self.opened = {}
         self.opening_masks = {}
         self.dirty_openings: set[str] = set()
-        self.plans = {}
+        self.planned_days: set[int] = set()
         self.history = History()
         self.timeline = Timeline()
         self.summaries = {}
@@ -191,12 +191,13 @@ class State:
                 state.adjust_opening_mask(deployment_id, advisory_id, opened_day, True)
         state.deployment_ids = sorted(state.deployments)
         state.dirty_openings.update(state.deployment_ids)
-        state.plans = {
-            plan["day"]: {
-                **plan,
-                "upgrades": [name_ecosystem(row) for row in plan["upgrades"]],
-            }
-            for plan in read_records(database, "plan").values()
+        # Planning only needs the occupied days. Keep the complete plans in
+        # storage and replay their original response bytes from the retry log.
+        state.planned_days = {
+            int(name)
+            for (name,) in database.execute(
+                "SELECT name FROM records WHERE kind = 'plan'"
+            )
         }
         return state
 
@@ -393,6 +394,7 @@ class State:
             for advisory_id, opened_day in sorted(self.opened[deployment_id].items()):
                 package, fix_interval, exploited = advisory_inputs[advisory_id]
                 deadline = opened_day + fix_interval
+                accepted_until = accepted.get(advisory_id)
                 exposures.append(
                     {
                         "deployment_id": deployment_id,
@@ -403,8 +405,8 @@ class State:
                         "opened_day": opened_day,
                         "fix_by": deadline,
                         "exploited": exploited,
-                        "overdue": advisory_id not in accepted and day > deadline,
-                        "accepted_until": accepted.get(advisory_id),
+                        "overdue": accepted_until is None and day > deadline,
+                        "accepted_until": accepted_until,
                     }
                 )
         return exposures
@@ -661,7 +663,7 @@ class Service:
                         self.state.history.append_checkpoint(previous_day, checkpoint)
                         self.store.put("metadata", "day", day)
                         self.state.day = day
-                response = encode(result)
+                response = result if isinstance(result, bytes) else encode(result)
                 sequence = self.store.remember(
                     caller, key, path, request, status, response
                 )
@@ -1012,14 +1014,16 @@ class Service:
     def create_plan(self, body, _record, _caller):
         state = self.state
         day, slots = body["day"], body["slots"]
-        if day in state.plans:
+        if day in state.planned_days:
             conflict("already_planned", "A plan already exists for that day.")
         upgrades = []
         if slots:
+            weekday = day % 7
             eligible_ids = [
                 deployment_id
                 for deployment_id in state.deployment_ids
-                if not state.is_frozen(deployment_id, day)
+                if weekday in state.deployments[deployment_id]["windows"]
+                and not state.is_frozen(deployment_id, day)
             ]
             upgrades = choose_upgrades(
                 day,
@@ -1037,10 +1041,10 @@ class Service:
                 state.planning_exposures(eligible_ids, day),
                 policy=self.policy_mode,
             )
-        plan = {"day": day, "slots": slots, "upgrades": upgrades}
-        state.plans[day] = plan
+        plan = encode({"day": day, "slots": slots, "upgrades": upgrades})
+        state.planned_days.add(day)
         self.store.put("plan", str(day), plan)
-        return 201, {"plan": plan}
+        return 201, b'{"plan":' + plan + b"}"
 
     def get_advisory(self, _team_id, _query, record):
         return {"advisory": record}

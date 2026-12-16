@@ -1458,11 +1458,31 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(
             outcomes, [(201, {"plan": {"day": 7, "slots": 0, "upgrades": []}})] * 50
         )
-        self.assert_error(
-            self.request("POST", "/plans", "ops", {"day": 7, "slots": 0}, "different"),
-            409,
-            "already_planned",
+        body = {"day": 7, "slots": 0}
+        response = 201, encode({"plan": {**body, "upgrades": []}})
+        _, snapshot = self.request("GET", "/_test/export")
+        self.stop()
+        self.start()
+
+        def assert_plan_preserved():
+            self.assertEqual(
+                self.request("POST", "/plans", "ops", body, "same-plan", raw=True),
+                response,
+            )
+            self.assert_error(
+                self.request("POST", "/plans", "ops", body, "new-key"),
+                409,
+                "already_planned",
+            )
+
+        assert_plan_preserved()
+        self.assertEqual(
+            self.request("POST", "/_test/reset", body=reset_data()), (204, None)
         )
+        self.assertEqual(
+            self.request("POST", "/_test/import", body=snapshot), (204, None)
+        )
+        assert_plan_preserved()
 
 
 if __name__ == "__main__":
