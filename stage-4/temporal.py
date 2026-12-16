@@ -99,6 +99,7 @@ class Timeline:
         self.acceptances: dict[str, dict[str, list[tuple[int, int]]]] = defaultdict(
             dict
         )
+        self.acceptance_masks: dict[str, list[tuple[int, int]]] = {}
         self.inventory_entries: dict[tuple[str, str, str], tuple[Package, str]] = {}
         self.coverage_cache: dict[tuple[Package, str, int], int] = {}
 
@@ -186,9 +187,9 @@ class Timeline:
                     )
                 )
         elif path == "/acceptances":
-            rows = self.acceptances[body["deployment_id"]].setdefault(
-                body["advisory_id"], []
-            )
+            deployment_id = body["deployment_id"]
+            self.acceptance_masks.pop(deployment_id, None)
+            rows = self.acceptances[deployment_id].setdefault(body["advisory_id"], [])
             until = max(body["until"], rows[-1][1]) if rows else body["until"]
             if rows and rows[-1][0] == day:
                 rows[-1] = day, until
@@ -234,6 +235,36 @@ class Timeline:
             if until is not None:
                 result[advisory_id] = until
         return result
+
+    def accepted_mask(self, deployment_id, day, advisory_bits):
+        intervals = self.acceptances.get(deployment_id)
+        if not intervals:
+            return 0
+        masks = self.acceptance_masks.get(deployment_id)
+        if masks is None:
+            # Union each advisory's intervals before toggling its bit at the
+            # inclusive start and the first day after the inclusive end.
+            boundaries: dict[int, int] = defaultdict(int)
+            for advisory_id, rows in intervals.items():
+                bit = advisory_bits[advisory_id]
+                start, end = rows[0]
+                for next_start, next_end in rows[1:]:
+                    if next_start <= end + 1:
+                        end = next_end
+                    else:
+                        boundaries[start] ^= bit
+                        boundaries[end + 1] ^= bit
+                        start, end = next_start, next_end
+                boundaries[start] ^= bit
+                boundaries[end + 1] ^= bit
+            masks = []
+            active = 0
+            for boundary, changed in sorted(boundaries.items()):
+                active ^= changed
+                masks.append((boundary, active))
+            self.acceptance_masks[deployment_id] = masks
+        index = bisect_right(masks, day, key=itemgetter(0)) - 1
+        return masks[index][1] if index >= 0 else 0
 
     def covered_package(self, state, package, version, phase, active=None):
         if version is None or not phase:
@@ -373,10 +404,7 @@ def summarize(state, day, known):
             criticality = state.timeline.settings_at(deployment_id, day)["criticality"]
         if not masks:
             continue
-        accepted = sum(
-            state.advisory_bits[advisory_id]
-            for advisory_id in state.timeline.accepted_on(deployment_id, day)
-        )
+        accepted = state.timeline.accepted_mask(deployment_id, day, state.advisory_bits)
         for opened_day, mask in masks:
             count += mask.bit_count()
             exploited += (mask & exploited_mask).bit_count()

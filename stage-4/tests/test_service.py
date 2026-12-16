@@ -905,6 +905,20 @@ class ServiceTests(unittest.TestCase):
             self.request("POST", "/acceptances", "red", accepted, "first-acceptance"),
             acceptance,
         )
+        self.assertEqual(
+            self.request(
+                "POST",
+                "/acceptances",
+                "red",
+                {**accepted, "day": 18, "until": 18},
+                "resume",
+            )[0],
+            201,
+        )
+        self.assertEqual(
+            self.request("GET", "/summary?as_of=17", "ops")[1]["risk"], 14250
+        )
+        self.assertEqual(self.request("GET", "/summary?as_of=18", "ops")[1]["risk"], 0)
         withdrawn = feed("withdrawal", {"day": 19}, "withdraw")
         self.assertEqual(withdrawn[1]["advisory"]["withdrawn_day"], 19)
         self.assertEqual(exposure(18)["opened_day"], 9)
