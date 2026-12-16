@@ -6,6 +6,7 @@ import importlib.util
 import json
 import sys
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -684,6 +685,137 @@ class Contract(s1.StageCase):
             self.reset(self.fixture)
         self.decoded(self.ask("POST", "/_test/import", raw=archive[1]), 204)
         check_rosters(179)
+
+    def test_15_ninety_thousand_acceptances_and_distinct_history_reads(self):
+        if s1.OPTIONS.group != "full":
+            self.skipTest("requires the full 90,000-acceptance workload")
+        teams = tuple(f"group-{n:02}" for n in range(20))
+        deployments = [
+            s1.deployment(f"host-{n:03}", teams[n % len(teams)]) for n in range(300)
+        ]
+        self.reset(self.reset_body(deployments, teams))
+        self.post("/releases", "feed", s1.release(), 201)
+        for deployment in deployments:
+            path = f"/deployments/{deployment['deployment_id']}/scans"
+            self.post(path, "scanner", s1.scan([("example", "1.9.0")]))
+        identifiers = [f"notice-{n:03}" for n in range(600)]
+        for identifier in identifiers:
+            self.post("/advisories", "feed", s1.advisory(identifier), 201)
+        intervals = [(20 + n % 89, 179 if n % 2 else 5 + n % 75) for n in range(300)]
+
+        def request(deployment, identifier, day, until):
+            body = dict(
+                deployment_id=deployment, advisory_id=identifier, until=until, day=day
+            )
+            return self.ask("POST", "/acceptances", "ops", body, key=s1.fresh())
+
+        def write_wave(pool, day, period):
+            for index, entry in enumerate(deployments[:150], 1):
+                deployment = entry["deployment_id"]
+                requests = list(zip(identifiers[:300], intervals, strict=True))
+                for start in range(0, len(requests), 50):
+
+                    def send(item):
+                        identifier, ends = item
+                        return request(deployment, identifier, day, ends[period])
+
+                    for response in pool.map(send, requests[start : start + 50]):
+                        self.assertEqual(201, response[0])
+                if index % 50 == 0:
+                    print(
+                        f"Acceptance workload wrote {day=} {index * len(requests)} records",
+                        flush=True,
+                    )
+
+        def expected(day):
+            accepted = 150 * sum(
+                day <= first or 5 <= day <= second for first, second in intervals
+            )
+            unaccepted = 180000 - accepted
+            overdue = unaccepted if day > 7 else 0
+            return dict(
+                day=day,
+                open_exposures=180000,
+                overdue=overdue,
+                exploited_open=0,
+                risk=270 * (unaccepted + 4 * overdue),
+            )
+
+        def verify_history(pool, label):
+            barrier = threading.Barrier(50)
+
+            def read(day):
+                barrier.wait(timeout=5)
+                started = time.monotonic()
+                response = self.get("/summary", as_of=day, known=179)
+                return day, response, time.monotonic() - started
+
+            replies = list(pool.map(read, range(50)))
+            for day, reply, _ in replies:
+                self.assertEqual(expected(day), reply)
+            print(
+                f"Acceptance history wave {label} peak={max(row[2] for row in replies):.6f}s",
+                flush=True,
+            )
+            for day in (74, 89, 107, 108, 178, 179):
+                self.assertEqual(
+                    expected(day), self.get("/summary", as_of=day, known=179)
+                )
+            records = self.exposures(
+                as_of=5, known=179, deployment_id="host-000", limit=2
+            )
+            self.assertEqual([20, 179], [row["accepted_until"] for row in records])
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=50) as pool:
+            write_wave(pool, 0, 0)
+            write_wave(pool, 5, 1)
+            self.post("/plans", "ops", {"day": 179, "slots": 0}, 201)
+            verify_history(pool, "before import")
+            archive = self.ask("GET", "/_test/export")
+            self.assertEqual(200, archive[0])
+            self.reset(self.fixture)
+            self.decoded(self.ask("POST", "/_test/import", raw=archive[1]), 204)
+            if s1.OPTIONS.container:
+                s1.FailureBattery.hard_restart(self)
+            verify_history(pool, "after import and recovery")
+
+    def test_16_withdrawal_remains_terminal_after_late_scan_and_recovery(self):
+        self.package()
+        self.publish()
+        self.scan(1, "2.0.0")
+        path = "/advisories/notice/withdrawal"
+        key = s1.fresh()
+        body = {"day": 5}
+        withdrawn = self.ask("POST", path, "feed", body, key=key)
+        self.decoded(withdrawn, 200)
+        self.scan(3, "1.0.0")
+        self.summary(4, 1, 285)
+        self.summary(4, known=4)
+        self.summary(5)
+        archive = self.ask("GET", "/_test/export")
+        self.assertEqual(200, archive[0])
+        self.reset(self.fixture)
+        self.decoded(self.ask("POST", "/_test/import", raw=archive[1]), 204)
+        if s1.OPTIONS.container:
+            s1.FailureBattery.hard_restart(self)
+        self.assertEqual(withdrawn, self.ask("POST", path, "feed", body, key=key))
+        self.denied(
+            "/advisories/notice/amendments",
+            "feed",
+            {"day": 5, "severity": 10},
+            409,
+            "withdrawn",
+        )
+        self.denied(
+            "/acceptances",
+            "ops",
+            dict(deployment_id="D.z", advisory_id="notice", day=5, until=6),
+            409,
+            "not_exposed",
+        )
+        self.summary(4, 1, 285)
+        self.summary(4, known=4)
+        self.summary(5)
 
 
 class StageOneContract(s1.Contract):
