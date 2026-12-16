@@ -128,6 +128,43 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(plan(snapshot, 1, mode), [])
                 self.assertEqual(plan(snapshot, 2, mode), expected)
 
+    def test_candidate_keeps_plan_order_with_certified_requirements(self):
+        inventory = [package("wren", name, "1.0.0") for name in ("app", "lib")]
+        available = [
+            release("wren", "app", "1.0.0", ("lib", "1.0.0", None)),
+            release("wren", "lib", "1.0.0"),
+            release("wren", "lib", "2.0.0", ("app", "1.0.0", None)),
+            release("wren", "lib", "3.0.0"),
+        ]
+        active = advisory("active", "wren", "lib", 80, (None, "2.0.0"))
+        accepted = advisory("accepted", "wren", "lib", 90, (None, "3.0.0"))
+        introduced = advisory("introduced", "wren", "lib", 20, ("3.0.0", None))
+        deployments = [deployment("a", inventory), deployment("b", inventory)]
+        snapshot = (
+            deployments,
+            available,
+            [active, accepted, introduced],
+            [
+                row
+                for dep in deployments
+                for row in (
+                    exposure(dep["deployment_id"], active),
+                    {**exposure(dep["deployment_id"], accepted), "accepted_until": 30},
+                )
+            ],
+        )
+        self.assertTrue(
+            policy.Catalog(12, available).requirements_always_hold(deployments, 12)
+        )
+        with patch.object(
+            policy.Catalog, "requirements_always_hold", return_value=False
+        ):
+            reference = plan(snapshot, 1, "candidate")
+        self.assertEqual(plan(snapshot, 1, "candidate"), reference)
+        self.assertEqual(
+            reference, [upgrade(dep, "wren", "lib", "2.0.0") for dep in "ab"]
+        )
+
     def test_baseline_can_share_a_selected_version_after_using_last_slot(self):
         urgent = advisory("high", "heron", "libz", 100, ("1.5", "3.0"))
         regular = advisory("low", "heron", "libz", 20, (None, "2.0"))
