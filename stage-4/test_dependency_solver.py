@@ -227,6 +227,18 @@ class DependencySolverTest(unittest.TestCase):
             ),
             {library: 1, helper: 2},
         )
+        self.assertEqual(
+            deployment.complete(
+                {},
+                library,
+                (1, 2),
+                price,
+                1,
+                cheapest=True,
+                target_loss=lambda _package, _target: 0,
+            ),
+            {library: 1, helper: 2},
+        )
         self.assertIsNone(
             deployment.complete(
                 {}, library, (1, 2), price, 1, cheapest=True, visit=lambda: False
