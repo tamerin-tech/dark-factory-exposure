@@ -1,78 +1,116 @@
-"""Load local sample data through the running Stage 1 HTTP service."""
+"""Load a disposable Stage 2 fleet into the service on this container's loopback."""
 
+import argparse
 import json
 import os
 import secrets
-from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
-def post(path, body, bearer=None):
-    headers = {"Content-Type": "application/json"}
-    if bearer is not None:
-        headers["Authorization"] = f"Bearer {bearer}"
-        headers["Idempotency-Key"] = secrets.token_hex(16)
-    port = int(os.environ.get("PORT", "8080"))
-    request = Request(
-        f"http://127.0.0.1:{port}{path}", json.dumps(body).encode(), headers
-    )
-    with urlopen(request, timeout=5) as response:
-        return response.status
+# Each row supplies the released spelling, scanner spelling, and fixed release.
+PACKAGES = (
+    ("plain", "image-codec", "1.4.2", "1.4.2", "1.5.0", 96),
+    ("wren", "request-client", "1.8.0-rc.2", "1.8.0-rc.2+build.04", "1.8.0", 83),
+    ("heron", "report-engine", "2.0.dev2", "2.dev2", "2.0", 63),
+    ("crane", "image-codec", "2:0.9~rc1-1", "2:00.09~rc1-01", "2:0.9-1", 72),
+)
 
 
-def main():
-    creds = {
-        role: secrets.token_urlsafe(24) for role in ("feed", "scanner", "ops", "team")
-    }
+def load(port: int) -> str:
+    base = f"http://127.0.0.1:{port}"
+    roles = {role: secrets.token_urlsafe(24) for role in ("feed", "scanner", "ops")}
+    teams = [
+        {"team_id": name, "token": secrets.token_urlsafe(24)}
+        for name in ("compute", "reports")
+    ]
+    deployments = [
+        {
+            "deployment_id": f"{region}-{index:02}",
+            "team_id": teams[index % len(teams)]["team_id"],
+            "criticality": 1 + index % 5,
+            "windows": [index % 7, (index + 3) % 7],
+        }
+        for region in ("east", "central", "west")
+        for index in range(1, 21)
+    ]
+    sequence = 0
+
+    def post(path, body, expected, role=None):
+        nonlocal sequence
+        sequence += 1
+        headers = {"Content-Type": "application/json"}
+        if role is not None:
+            headers["Authorization"] = f"Bearer {roles[role]}"
+            headers["Idempotency-Key"] = f"sample-{sequence}"
+        request = Request(
+            base + path, json.dumps(body).encode(), headers, method="POST"
+        )
+        try:
+            with urlopen(request, timeout=10) as response:
+                if response.status != expected:
+                    raise SystemExit(f"POST {path} returned HTTP {response.status}")
+        except HTTPError as error:
+            raise SystemExit(f"POST {path} returned HTTP {error.code}") from None
+        except URLError:
+            raise SystemExit(f"Could not reach the service at {base}") from None
+
     post(
         "/_test/reset",
         {
-            "teams": [{"team_id": "demo", "token": creds["team"]}],
-            "deployments": [
-                {
-                    "deployment_id": "demo-app",
-                    "team_id": "demo",
-                    "criticality": 3,
-                    "windows": [0, 1],
-                }
-            ],
-            **{f"{role}_token": creds[role] for role in ("feed", "scanner", "ops")},
+            "teams": teams,
+            "deployments": deployments,
+            **{f"{role}_token": value for role, value in roles.items()},
         },
+        204,
     )
-    for version in ("1.0.0", "1.1.0"):
+    installed = []
+    for ecosystem, package, released, scanned, fixed, severity in PACKAGES:
+        named = {"ecosystem": ecosystem, "package": package}
+        for version in (released, fixed):
+            post("/releases", {**named, "version": version, "day": 0}, 201, "feed")
         post(
-            "/releases",
-            {"day": 0, "package": "demo-lib", "version": version},
-            creds["feed"],
+            "/advisories",
+            {
+                **named,
+                "advisory_id": f"EX-{ecosystem}",
+                "ranges": [{"introduced": None, "fixed": fixed}],
+                "severity": severity,
+                "likelihood": 150,
+                "day": 0,
+            },
+            201,
+            "feed",
         )
+        installed.append({**named, "version": scanned})
+    for deployment in deployments:
+        deployment_id = deployment["deployment_id"]
+        post(
+            f"/deployments/{deployment_id}/scans",
+            {"packages": installed, "day": 0},
+            200,
+            "scanner",
+        )
+    post("/advisories/EX-wren/exploited", {"day": 3}, 200, "feed")
     post(
-        "/advisories",
-        {
-            "day": 0,
-            "advisory_id": "DEMO-1",
-            "package": "demo-lib",
-            "severity": 75,
-            "likelihood": 150,
-            "ranges": [{"introduced": None, "fixed": "1.1.0"}],
-        },
-        creds["feed"],
+        f"/deployments/{deployments[0]['deployment_id']}/changes",
+        {"criticality": 5, "day": 14},
+        200,
+        "ops",
     )
-    post(
-        "/deployments/demo-app/scans",
-        {
-            "day": 0,
-            "packages": [{"package": "demo-lib", "version": "1.0.0"}],
-        },
-        creds["scanner"],
+    return roles["ops"]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--dashboard-port", type=int, help="host port when Docker maps a different port"
     )
-    path = Path(os.environ.get("EXPOSURE_DB", "/data/exposure.sqlite3")).with_name(
-        "sample-access.json"
-    )
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as output:
-        os.fchmod(output.fileno(), 0o600)
-        json.dump(creds, output)
-    print(f"Loaded demo-app. Local sample access is stored at {path}.")
+    args = parser.parse_args()
+    port = int(os.environ.get("PORT", "8080"))
+    credential = load(port)
+    print(f"Dashboard  http://127.0.0.1:{args.dashboard_port or port}/dashboard")
+    print(f"Ops token  {credential}")
 
 
 if __name__ == "__main__":
