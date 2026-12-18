@@ -73,7 +73,7 @@ def _coverage(versions, ranges):
         end = len(versions) if fixed is None else bisect_left(versions, _version(fixed))
         if start < end:
             intervals.append((start, end))
-    merged = []
+    merged: list[tuple[int, int]] = []
     for start, end in sorted(intervals):
         if merged and start <= merged[-1][1]:
             merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
@@ -90,7 +90,9 @@ def _catalog(day, releases, advisories):
     for index, row in enumerate(advisories):
         starts, ends = _coverage(numeric, row["ranges"])
         severity, exploited_day = row["severity"], row["exploited_day"]
-        weight = severity * (10 if exploited_day is not None and exploited_day <= day else 1)
+        weight = severity * (
+            10 if exploited_day is not None and exploited_day <= day else 1
+        )
         bit = 1 << index
         entries[row["advisory_id"]] = _Advisory(severity, weight, bit, starts, ends)
         for start, end in zip(starts, ends):
@@ -108,17 +110,29 @@ def _catalog(day, releases, advisories):
     always_affected = affected.copy()
     for index in range(len(affected) - 2, -1, -1):
         always_affected[index] &= always_affected[index + 1]
-    newest_clear = next((index for index in range(len(affected) - 1, -1, -1)
-                         if affected[index] == 0), None)
-    return _Catalog(versions, {text: index for index, text in enumerate(versions)},
-                    entries, affected, always_affected, changes, event_count, newest_clear)
+    newest_clear = next(
+        (index for index in range(len(affected) - 1, -1, -1) if affected[index] == 0),
+        None,
+    )
+    return _Catalog(
+        versions,
+        {text: index for index, text in enumerate(versions)},
+        entries,
+        affected,
+        always_affected,
+        changes,
+        event_count,
+        newest_clear,
+    )
 
 
 def _eligible_pairs(day, deployments, releases, advisories, exposures, optimize):
     weekday = day % _WEEK
-    scoped = deployments if optimize else [
-        row for row in deployments if weekday in row["windows"]
-    ]
+    scoped = (
+        deployments
+        if optimize
+        else [row for row in deployments if weekday in row["windows"]]
+    )
     packages = {item["package"] for row in scoped for item in row["packages"]}
     release_groups = defaultdict(list)
     advisory_groups = defaultdict(list)
@@ -133,7 +147,9 @@ def _eligible_pairs(day, deployments, releases, advisories, exposures, optimize)
         for package, versions in release_groups.items()
         if len(versions) > 1 and (optimize or package in advisory_groups)
     }
-    current, future, preventive = {}, {}, {}
+    current: dict[_PairKey, _Pair] = {}
+    future: dict[_PairKey, _Pair] = {}
+    preventive: dict[_PairKey, _Pair] = {}
     for deployment in scoped:
         windows = tuple(deployment["windows"])
         batch = current if weekday in windows else future
@@ -145,12 +161,23 @@ def _eligible_pairs(day, deployments, releases, advisories, exposures, optimize)
             running = catalog.indices[item["version"]]
             first = running + 1
             key = deployment["deployment_id"], package
-            if (first < len(catalog.versions)
-                    and catalog.affected[running] & ~catalog.always_affected[first]):
-                batch[key] = _Pair(deployment["criticality"], windows, catalog, first, {})
-            elif (optimize and batch is current and catalog.affected[running] == 0
-                  and catalog.newest_clear is not None and catalog.newest_clear >= first):
-                preventive[key] = _Pair(deployment["criticality"], windows, catalog, first, {})
+            if (
+                first < len(catalog.versions)
+                and catalog.affected[running] & ~catalog.always_affected[first]
+            ):
+                batch[key] = _Pair(
+                    deployment["criticality"], windows, catalog, first, {}
+                )
+            elif (
+                optimize
+                and batch is current
+                and catalog.affected[running] == 0
+                and catalog.newest_clear is not None
+                and catalog.newest_clear >= first
+            ):
+                preventive[key] = _Pair(
+                    deployment["criticality"], windows, catalog, first, {}
+                )
 
     for row in exposures:
         key = row["deployment_id"], row["package"]
@@ -171,12 +198,18 @@ def _baseline_choices(day, pairs):
             if never_closes & advisory.bit:
                 continue
             weight = advisory.day_weight * (5 if day > fix_by else 1)
-            if weight > best_weight or (weight == best_weight and advisory_id < best_id):
+            if weight > best_weight or (
+                weight == best_weight and advisory_id < best_id
+            ):
                 best_id, best_weight = advisory_id, weight
         if best_id:
             target = catalog.advisories[best_id].first_clear(pair.first)
-            choices.append(_Choice(key, target, pair.criticality * best_weight, best_id))
-    return sorted(choices, key=lambda pick: (-pick.benefit, pick.pair[0], pick.advisory_id))
+            choices.append(
+                _Choice(key, target, pair.criticality * best_weight, best_id)
+            )
+    return sorted(
+        choices, key=lambda pick: (-pick.benefit, pick.pair[0], pick.advisory_id)
+    )
 
 
 def _new_fix_by(day, severity):
@@ -216,7 +249,7 @@ def _best_target(day, key, pair, duration):
 
     start = pair.first
     risk = sum(risk_changes[:start])
-    boundaries = catalog.changes[bisect_right(catalog.changes, start):]
+    boundaries = catalog.changes[bisect_right(catalog.changes, start) :]
     best = None
     for end in boundaries + [len(catalog.versions)]:
         risk += risk_changes[start]
@@ -262,15 +295,17 @@ def _waiting_losses(day, pair, pick):
 def _exchange_cycle(day, slots, current, windows, schedule, waiting):
     """Find a negative-cost cycle that moves at most one upgrade per day."""
     count = len(schedule)
-    edges = [[] for _ in schedule]
+    edges: list[list[_Move]] = [[] for _ in schedule]
     for source, picks in enumerate(schedule):
         for target in range(count):
             if source == target:
                 continue
             weekday = (day + target) % _WEEK
             allowed = (
-                pick for pick in picks
-                if weekday in windows[pick.pair] and (target != 0 or pick.pair in current)
+                pick
+                for pick in picks
+                if weekday in windows[pick.pair]
+                and (target != 0 or pick.pair in current)
             )
             pick = min(
                 allowed,
@@ -283,8 +318,9 @@ def _exchange_cycle(day, slots, current, windows, schedule, waiting):
                     edges[source].append((target, 0, None))
             else:
                 price = waiting[pick.pair][target] - waiting[pick.pair][source]
-                edges[source].append((target, 0, None) if empty and price > 0
-                                     else (target, price, pick))
+                edges[source].append(
+                    (target, 0, None) if empty and price > 0 else (target, price, pick)
+                )
 
     # One move per source keeps jobs distinct. Each visited-day mask is a
     # subproblem, so the search cannot grow beyond one maintenance week.
@@ -316,14 +352,18 @@ def _schedule(day, slots, current, pairs, ranked):
         return today
 
     windows = {key: pair.windows for key, pair in pairs.items()}
-    waiting = {pick.pair: _waiting_losses(day, pairs[pick.pair], pick) for pick in ranked}
+    waiting = {
+        pick.pair: _waiting_losses(day, pairs[pick.pair], pick) for pick in ranked
+    }
     assigned = {pick.pair for pick in today}
     schedule = [today]
     for delay in range(1, _WEEK + 1):
         weekday = (day + delay) % _WEEK
         picks = [
-            pick for pick in ranked
-            if pick.benefit > 0 and pick.pair not in assigned
+            pick
+            for pick in ranked
+            if pick.benefit > 0
+            and pick.pair not in assigned
             and weekday in windows[pick.pair]
         ][:slots]
         assigned.update(pick.pair for pick in picks)
@@ -343,7 +383,9 @@ def _schedule(day, slots, current, pairs, ranked):
 def _optimized_choices(day, slots, current, future):
     pairs = current | future
     work = sum(
-        len(pair.catalog.versions) + len(pair.catalog.advisories) + pair.catalog.event_count
+        len(pair.catalog.versions)
+        + len(pair.catalog.advisories)
+        + pair.catalog.event_count
         for pair in pairs.values()
     )
     if work > _WORK_BUDGET:
@@ -366,8 +408,10 @@ def _valid(choices, pairs, required):
         if pair is None or not pair.first <= pick.target < len(pair.catalog.versions):
             return False
         affected = pair.catalog.affected[pick.target]
-        if not any(not affected & pair.catalog.advisories[advisory_id].bit
-                   for advisory_id in pair.open_exposures):
+        if not any(
+            not affected & pair.catalog.advisories[advisory_id].bit
+            for advisory_id in pair.open_exposures
+        ):
             return False
     return True
 
@@ -385,7 +429,11 @@ def _preventive_choices(pairs, slots):
 
 def _valid_prevention(additions, preventive, repairs, slots):
     unique = {pick.pair for pick in additions}
-    if len(additions) > slots or len(unique) != len(additions) or unique & repairs.keys():
+    if (
+        len(additions) > slots
+        or len(unique) != len(additions)
+        or unique & repairs.keys()
+    ):
         return False
     for pick in additions:
         pair = preventive.get(pick.pair)
@@ -396,14 +444,16 @@ def _valid_prevention(additions, preventive, repairs, slots):
     return True
 
 
-def choose_upgrades(*, day, slots, deployments, releases, advisories, exposures,
-                    policy="optimized") -> list[dict]:
+def choose_upgrades(
+    *, day, slots, deployments, releases, advisories, exposures, policy="optimized"
+) -> list[dict]:
     """Return the plan without changing any record from the service snapshot."""
     optimized = policy == "optimized"
     if not slots or (not exposures and not optimized):
         return []
-    current, future, preventive = _eligible_pairs(day, deployments, releases, advisories,
-                                                  exposures, optimized)
+    current, future, preventive = _eligible_pairs(
+        day, deployments, releases, advisories, exposures, optimized
+    )
     choices = None
     if optimized:
         optimized_choices = _optimized_choices(day, slots, current, future)
@@ -417,7 +467,12 @@ def choose_upgrades(*, day, slots, deployments, releases, advisories, exposures,
     if choices is None:
         choices = _baseline_choices(day, current)[:slots]
     return [
-        {"deployment_id": pick.pair[0], "package": pick.pair[1],
-         "version": (current.get(pick.pair) or preventive[pick.pair]).catalog.versions[pick.target]}
+        {
+            "deployment_id": pick.pair[0],
+            "package": pick.pair[1],
+            "version": (
+                current.get(pick.pair) or preventive[pick.pair]
+            ).catalog.versions[pick.target],
+        }
         for pick in choices
     ]
