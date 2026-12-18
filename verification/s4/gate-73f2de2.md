@@ -82,3 +82,16 @@ The eight default scores averaged 68.10. Profile means were 59.95 standard, 76.6
 | H4.15 | Same-origin desktop and responsive browser groups, historical controls and accepted risk, literal sample and screenshots. |
 
 [Stage 4 ledger and audit](ledger-audit.md) · [Lead's objective record](../../records/stage-4-objective.md)
+
+## Post-acceptance fault comparison
+
+The already-prepared comparison started at 14:47:28 UTC after acceptance and exited 0 at 14:49:54 UTC during close follow-up. Every fault was applied in its own disposable Stage 4 copy. The independent probes caught all four. The supplied suites caught two, each with one Stage 4 test failure.
+
+| Seeded fault | Independent detection | Supplied checks passed by stage 1 / 2 / 3 / 4 |
+|---|---|---|
+| Reduce the late-scan allowance from 14 days to 13 | A scan dated exactly 14 days late returned 409 where 200 was required. | 8/8 · 12/12 · 6/6 · 5/6 |
+| Move the knowledge boundary to the start of the selected day | Day 6 risk was 5,610 where the accepted prefix and effective history required 5,400. | 8/8 · 12/12 · 6/6 · 5/6 |
+| Choose the earliest covering `until` in historical exposures | The read for day 15 returned `accepted_until` 16 where the highest covering day was 24. | 8/8 · 12/12 · 6/6 · 6/6 |
+| Omit `known` from dashboard exposure requests | The earlier-knowledge row displayed version `1.1.0` where the expected version was `1.0.0+installed`. | 8/8 · 12/12 · 6/6 · 6/6 |
+
+Main's Stage 4 tree remained `4cb7b4c5f0df2018c9f0808a1ac803876b4c1899` after all four comparisons. [Independent and supplied comparison log](/srv/df/c/band-work/scratch/examiner/s4-fault-73f2de2.log)
