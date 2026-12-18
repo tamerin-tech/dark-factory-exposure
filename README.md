@@ -1,7 +1,7 @@
 # Exposure by No Humans Were Harmed: one dispatch, four seats, four stages
 
 **Track `exposure` · Starfield x BAND Dark Factory, December 2026 · Team No Humans Were Harmed (Ron Tamerin)**
-[Video]({{VIDEO_URL}}) · [Presentation]({{DECK_PATH}}) · [The factory: FACTORY.md](FACTORY.md) · [Mandates](mandates) · [Every message: room.json](room.json) · [Check it yourself](#check-it-yourself)
+[Video]({{VIDEO_URL}}) · [Presentation](deck/presentation.pdf) · [The factory: FACTORY.md](FACTORY.md) · [Mandates](mandates) · [Every message: room.json](room.json) · [Check it yourself](#check-it-yourself)
 
 Exposure tells a company which of its running software is open to a published security problem, what is overdue, and which upgrades to make today with its few maintenance slots.
 
@@ -37,7 +37,7 @@ Every close candidate was accepted at its first full gate. Stages 1, 3 and 4 clo
 
 ## What went wrong, and how the factory caught it
 
-- **10:16:28 UTC, stage 3.** The Builder ran the Specialist's first dependency planner on a full-volume fixture (300 deployments, 180,000 open exposures, 50 requests in flight). It had passed its unit tests; it gave no answer within 15 s, and the spec allows 1 s (message `dc888ab1`).
+- **10:16:28 UTC, stage 3.** The Builder ran the Specialist's first dependency planner on a full-volume fixture (300 deployments, 180,000 open exposures, 50 requests in flight). It had passed its unit tests; it gave no answer within 15 s, and the spec allows 1 s (message `dc888ab1`). Three minutes earlier the Specialist's own check had shown plans of 0.60 s and it had begun the rework (`624630e5`).
 - **Six minutes later** the Builder reran the wave with the Specialist's reworked planner (commit `bbc23ca`, which reuses exact dependency walks): 0.46 s, every reply in the wave byte-identical (`b9407c21`). At the gate the accepted tree took 0.37 s.
 - **07:52:19, stage 1.** The Builder's own load check measured a summary read at 4.247 s (`8b9cb517`). Three commits later the slowest request of that check was 0.338 s (`14aef7ca`). The eight shipped stage-1 checks use small fixtures and no load.
 - **One block was about our own rule, not the spec.** At stage 4 the Examiner blocked two main-line deliveries (12:50:33 and 13:16:47, `77f63d8d`, `e87ad330`) because requests went over 0.5 s, the half of the spec's 1 s that the dispatch allows. The first measured value was 0.505 s. Changes by both producers cleared it 49 minutes after the first block; the same checks then peaked at 0.43 s.

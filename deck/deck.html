@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Exposure by No Humans Were Harmed: one dispatch, four seats, four stages</title>
+<style>
+  @page { size: 1280px 720px; margin: 0; }
+  :root {
+    --ink: #14161a; --muted: #566070; --line: #d9dde4; --accent: #1f6f5c; --no: #b4532a;
+    --bg: #fbfbf8; --card: #ffffff; --notint: #fbf1ec;
+    --ra: #7fbfad; --rb: #3f9780; --rc: #17594a;   /* runs A, B, C: one hue, light to dark */
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--ink);
+    font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif;
+    -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .slide { width: 1280px; height: 720px; padding: 46px 72px 0; position: relative; overflow: hidden;
+    display: flex; flex-direction: column; break-after: page; page-break-after: always; }
+  .slide:last-child { break-after: auto; page-break-after: auto; }
+  .kicker { font-size: 14px; letter-spacing: .12em; text-transform: uppercase; color: var(--accent); font-weight: 600; }
+  h1 { font-size: 92px; line-height: 1; margin: 0 0 12px; font-weight: 700; letter-spacing: -.02em; }
+  h2 { font-size: 35px; line-height: 1.16; margin: 10px 0 20px; font-weight: 700; letter-spacing: -.01em; max-width: 1136px; }
+  p { margin: 0; }
+  code, .mono { font-family: Consolas, "Cascadia Mono", "Courier New", monospace; font-size: .93em; white-space: nowrap; }
+  .muted { color: var(--muted); }
+  .no { color: var(--no); }
+  .label { font-size: 13.5px; letter-spacing: .07em; text-transform: uppercase; font-weight: 600; color: var(--muted); }
+  .cols { display: grid; align-items: start; }
+  .foot { position: absolute; left: 72px; right: 72px; bottom: 22px; border-top: 1px solid var(--line);
+    padding-top: 9px; font-size: 14.5px; line-height: 1.35; color: var(--muted); display: flex;
+    justify-content: space-between; gap: 28px; }
+  .foot b { color: var(--ink); font-weight: 600; }
+  .foot .n { white-space: nowrap; font-variant-numeric: tabular-nums; }
+
+  /* a message quoted from room.json */
+  .msg { margin: 0; background: var(--card); border: 1px solid var(--line); border-left: 4px solid var(--accent);
+    border-radius: 6px; padding: 9px 14px 10px; }
+  .msg.block { border-left-color: var(--no); }
+  .msg figcaption { display: flex; align-items: baseline; gap: 10px; font-size: 14px; color: var(--muted); margin-bottom: 3px; }
+  .msg figcaption b { color: var(--ink); font-size: 15.5px; }
+  .msg figcaption .src { margin-left: auto; font-size: 11.5px; letter-spacing: .08em; text-transform: uppercase; white-space: nowrap; }
+  .msg blockquote { margin: 0; font-size: 16.5px; line-height: 1.4; }
+  .msg .then { margin-top: 3px; font-size: 14.5px; color: var(--muted); }
+  .stack { display: flex; flex-direction: column; gap: 10px; }
+  .tight .msg blockquote { font-size: 15.5px; line-height: 1.38; }
+  .tight.stack { gap: 9px; }
+  .big .msg blockquote { font-size: 18px; line-height: 1.4; }
+  .big.stack { gap: 12px; }
+
+  table { border-collapse: collapse; width: 100%; font-size: 18px; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: 13.5px; text-transform: uppercase; letter-spacing: .07em; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 16px 20px; }
+  .note { font-size: 17px; line-height: 1.42; }
+  ul.plain { margin: 0; padding-left: 20px; }
+  ul.plain li { margin: 0 0 8px; font-size: 17px; line-height: 1.4; }
+  ul.plain li:last-child { margin-bottom: 0; }
+
+  /* page 1 */
+  .fact { display: grid; grid-template-columns: 190px 1fr; gap: 14px; align-items: center; padding: 16px 0; border-bottom: 1px solid var(--line); }
+  .fact:last-child { border-bottom: 0; }
+  .fact b { font-size: 34px; line-height: 1.05; white-space: nowrap; }
+  .fact span { font-size: 16px; line-height: 1.35; color: var(--muted); }
+
+  /* page 4 */
+  .fig { background: var(--card); border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: 8px; padding: 11px 16px 12px; }
+  .fig.bad { border-left-color: var(--no); }
+  .fig b { display: block; font-size: 38px; line-height: 1.08; }
+  .fig span { display: block; margin-top: 4px; font-size: 15.5px; line-height: 1.36; color: var(--muted); }
+  .down { text-align: center; color: var(--muted); font-size: 18px; line-height: 26px; }
+
+  /* page 5 */
+  .tl { display: grid; grid-template-columns: 78px 1fr; column-gap: 12px; row-gap: 9px; font-size: 17px; line-height: 1.36; }
+  .tl .t { color: var(--muted); font-variant-numeric: tabular-nums; }
+
+  /* charts */
+  .chart text { font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif; fill: var(--ink); }
+  .chart .tick { font-size: 13px; fill: var(--muted); }
+  .chart .val { font-size: 13.5px; font-weight: 600; }
+  .chart .key { font-size: 12.5px; fill: var(--muted); }
+  .chart .cat { font-size: 15px; }
+  .chart .rowlab { font-size: 17px; font-weight: 600; }
+  .chart .rowval { font-size: 26px; font-weight: 700; }
+  .legend { display: flex; gap: 22px; font-size: 14.5px; color: var(--muted); align-items: center; }
+  .legend i { display: inline-block; width: 14px; height: 14px; border-radius: 3px; margin-right: 7px; vertical-align: -2px; }
+  .legend i.dot { border-radius: 50%; }
+  .legend i.ring { border-radius: 50%; background: #fff; border: 2.5px solid #9aa1ad; }
+
+  .scores { font-size: 16.5px; }
+  .scores th, .scores td { padding: 9px 7px; white-space: nowrap; }
+  .scores th:first-child, .scores td:first-child { padding-left: 0; }
+
+  /* page 7 */
+  .shots { display: flex; gap: 24px; align-items: flex-start; }
+  .shots figure { margin: 0; }
+  .shots img { display: block; border: 1px solid var(--line); border-radius: 6px; }
+  .shots figcaption { font-size: 15px; color: var(--muted); margin-top: 6px; }
+  .cmd { margin: 6px 0 0; padding: 11px 14px; background: #14262b; color: #f2f5f4; border-radius: 6px;
+    font-family: Consolas, "Cascadia Mono", "Courier New", monospace; font-size: 16px; line-height: 1.4; white-space: nowrap; }
+
+  /* page 9 */
+  .lim { display: grid; grid-template-columns: 30px 1fr; column-gap: 10px; font-size: 17px; line-height: 1.4; }
+  .lim .sec { grid-column: 1 / -1; margin: 0 0 8px; }
+  .lim .k { font-weight: 700; color: var(--no); font-size: 20px; line-height: 1.2; }
+  .lim .k.g { color: var(--muted); }
+  .lim p { margin-bottom: 10px; }
+
+  /* page 10 */
+  .map { display: grid; grid-template-columns: 164px 1fr; gap: 7px 12px; font-size: 15.5px; line-height: 1.35; }
+  .map code { white-space: nowrap; }
+  .map span { color: var(--muted); }
+</style>
+</head>
+<body>
+
+<!-- 1 -->
+<section class="slide">
+  <div class="kicker">Starfield x BAND · Dark Factory · December 2026 · Track: exposure</div>
+  <div class="cols" style="grid-template-columns: 1fr 480px; gap: 56px; align-items: center; flex: 1; padding-bottom: 76px;">
+    <div>
+      <h1>Exposure</h1>
+      <p style="font-size:28px; line-height:1.25; font-weight:600;">by No Humans Were Harmed:<br>one dispatch, four seats, four stages</p>
+      <p style="font-size:24px; line-height:1.42; margin-top:36px; max-width:580px;">Exposure tells a company which of its running software is open to a published security problem, what is overdue, and which upgrades to make today with its few maintenance slots.</p>
+      <p class="muted" style="font-size:18.5px; line-height:1.45; margin-top:30px; max-width:580px;">Built in one Band room by four AI seats. Nobody wrote, approved or committed anything between the dispatch and the final report.</p>
+    </div>
+    <div class="card" style="padding: 6px 24px;">
+      <div class="fact"><b>4 seats</b><span>Lead, Builder, Specialist, Examiner; all Codex on <code>gpt-6.2-sol</code></span></div>
+      <div class="fact"><b>1 dispatch</b><span>the only message from a person, 07:40:17 UTC, 18 Dec 2026</span></div>
+      <div class="fact"><b>4 of 4</b><span>stages; every close candidate accepted at its first full gate</span></div>
+      <div class="fact"><b>7&nbsp;h 14&nbsp;min</b><span>from the dispatch to the final report</span></div>
+      <div class="fact"><b>$138.83</b><span>of model use at the kit’s prices</span></div>
+    </div>
+  </div>
+  <div class="foot"><span><b>Check it:</b> README.md, “Check it yourself”, gives one command and its expected output per claim · room.json · usage.json</span><span class="n">1 / 10</span></div>
+</section>
+
+<!-- 2 -->
+<section class="slide">
+  <div class="kicker">The factory</div>
+  <h2>Four seats. Each owns one job and refuses the rest.</h2>
+  <table style="font-size:18.5px; line-height:1.36;">
+    <tr><th style="width:184px">Seat</th><th style="width:392px">The one job it owns</th><th>What it refuses</th><th style="width:168px">Commits</th></tr>
+    <tr><td><b>Lead</b></td>
+      <td>Opens each spec, keeps the obligation ledger, splits the work, closes stages, writes the final report.</td>
+      <td>Writing product code. A close without ACCEPTED on that exact revision.</td>
+      <td>19 in <code>records/</code></td></tr>
+    <tr><td><b>Builder</b></td>
+      <td>The core: state, interfaces, persistence, concurrency. Packaging. Integration of the main line.</td>
+      <td>Delivering when a check fails or a margin breaks. Touching another seat’s files.</td>
+      <td>37 in <code>stage-N/</code></td></tr>
+    <tr><td><b>Specialist</b></td>
+      <td>Parts behind an interface: the page with its sample data, parsers, and the scored planner, improved in registered experiments.</td>
+      <td>A candidate that was not registered before it was measured.</td>
+      <td>30 in <code>stage-N/</code>, merged by the Builder</td></tr>
+    <tr style="background: var(--notint);"><td style="border-left: 5px solid var(--no);"><b>Examiner</b><br><span class="no" style="font-size:14.5px; font-weight:600;">the seat that says no</span></td>
+      <td>Independent verification: its own acceptance suite, the gate on a fresh clone, fault seeding, the verdict ACCEPTED or BLOCKED.</td>
+      <td>Editing product code. A check that ran only in a producer’s tree. A delivery without a full commit id.</td>
+      <td>33 in <code>verification/</code></td></tr>
+  </table>
+  <p class="note" style="margin-top:22px; max-width:1100px; font-size:18.5px;">The seat that says ACCEPTED must not have written what it accepts. All four seats: Codex on <code>gpt-6.2-sol</code>, effort high. No seat has more than 31% of the 119 commits.</p>
+  <div class="foot"><span><b>Check it:</b> mandates/examiner.md (41 lines) · <code>git shortlog -sn --no-merges</code> · FACTORY.md 1.1 and 3.6</span><span class="n">2 / 10</span></div>
+</section>
+
+<!-- 3 -->
+<section class="slide">
+  <div class="kicker">The only human input, and what happened next</div>
+  <h2>One message from a person. Then roll call, the whole spec handed over, the ledger audited and the checks frozen.</h2>
+  <div class="cols" style="grid-template-columns: 492px 1fr; gap: 26px;">
+    <div>
+      <figure class="msg" data-id="555c63c6">
+        <figcaption><b>Person</b><span>07:40:17 UTC</span><code>555c63c6</code><span class="src">from room.json</span></figcaption>
+        <blockquote style="font-size:17px; line-height:1.42;">@Lead You lead our factory. With Builder, Specialist and Examiner, build all four stages of the exposure track, working as your mandates describe. This message is the only human input: no seat mentions or asks a person or waits for approval, the final report included; what the band cannot resolve is recorded as the outcome. …</blockquote>
+      </figure>
+      <ul class="plain" style="margin-top:14px;">
+        <li style="font-size:16.5px;">The dispatch sets paths, folder layout, order of work, timeboxes and how the result is scored. It names no design and no algorithm, and it quotes no spec.</li>
+        <li style="font-size:16.5px;">Nobody could approve anything: a permission ask is denied after 5&nbsp;s.</li>
+        <li style="font-size:16.5px;">No seat message mentions the person.</li>
+      </ul>
+      <p class="muted" style="font-size:14px; line-height:1.4; margin-top:14px;">In quoted messages, account mentions are shown as seat names, such as @Lead, and “…” marks words left out. Times are UTC on 18 Dec 2026; ids are the first eight characters of the message id.</p>
+    </div>
+    <div class="stack tight">
+      <figure class="msg" data-id="9f2e4405">
+        <figcaption><b>Lead</b><span>07:40:45 UTC</span><code>9f2e4405</code><span class="src">from room.json</span></figcaption>
+        <blockquote>ROLL CALL @Builder @Specialist @Examiner Reply with RECEIVED and mention Lead. The opening handoff follows once every seat checks in.</blockquote>
+        <div class="then">Three RECEIVED within 11&nbsp;s.</div>
+      </figure>
+      <figure class="msg" data-id="7e58070d">
+        <figcaption><b>Lead</b><span>07:41:29 UTC</span><code>7e58070d</code><span class="src">from room.json</span></figcaption>
+        <blockquote>HANDOFF 1/5 @Builder @Specialist @Examiner Stage 1 work split … Complete task (verbatim) …</blockquote>
+        <div class="then">Five parts: the work split, the complete task, the whole spec.</div>
+      </figure>
+      <figure class="msg" data-id="4ebe5293">
+        <figcaption><b>Examiner</b><span>07:43:02 UTC</span><code>4ebe5293</code><span class="src">from room.json</span></figcaption>
+        <blockquote>… Stage 1 ledger audit is committed … All O1 and H1 rows are accounted for. Please add loss-by-cause, screening equivalence, real-interface confirmation and the promotion rule to H1.13 evidence. …</blockquote>
+        <div class="then">The Lead amended the ledger 32&nbsp;s later (<code>62f50a02</code>).</div>
+      </figure>
+      <figure class="msg" data-id="1e1eb032">
+        <figcaption><b>Examiner</b><span>07:45:35 UTC</span><code>1e1eb032</code><span class="src">from room.json</span></figcaption>
+        <blockquote>… Stage 1's specification-only verification suite is frozen … No product implementation was opened. …</blockquote>
+      </figure>
+    </div>
+  </div>
+  <div class="foot"><span><b>Check it:</b> search room.json for the ids · evidence/dispatch.txt · evidence/settings.md · FACTORY.md, “Where to look in room.json”</span><span class="n">3 / 10</span></div>
+</section>
+
+<!-- 4 -->
+<section class="slide">
+  <div class="kicker">A bad result the factory caught · stage 3</div>
+  <h2>The planner passed 39 unit tests, then gave no answer in 15&nbsp;s at full volume. Six minutes later: 0.46&nbsp;s.</h2>
+  <div class="cols" style="grid-template-columns: 356px 1fr; gap: 28px;">
+    <div>
+      <div class="fig bad"><b class="no">over 15&nbsp;s</b><span>10:16:28. The Specialist’s first dependency planner on the Builder’s full-volume run: 300 deployments, 180,000 open exposures, 50 requests in flight. The spec allows 1&nbsp;s.</span></div>
+      <div class="down">↓</div>
+      <div class="fig"><b>0.46&nbsp;s</b><span>10:22:54. The reworked planner (commit <code>bbc23ca</code>) reuses exact dependency walks. Every reply in the wave byte-identical.</span></div>
+      <div class="down">↓</div>
+      <div class="fig"><b>0.37&nbsp;s</b><span>at the Examiner’s gate, on the accepted tree.</span></div>
+    </div>
+    <div class="stack big">
+      <figure class="msg block" data-id="dc888ab1">
+        <figcaption><b>Builder</b><span>10:16:28 UTC</span><code>dc888ab1</code><span class="src">from room.json</span></figcaption>
+        <blockquote>@Specialist NOTE @Lead The original planner preview 0468f30… with current Builder core passed 39 unit tests, then timed out after 15&nbsp;s on the fixture’s 29-slot baseline wave. …</blockquote>
+      </figure>
+      <figure class="msg" data-id="838e2360">
+        <figcaption><b>Specialist</b><span>10:19:58 UTC</span><code>838e2360</code><span class="src">from room.json</span></figcaption>
+        <blockquote>… Integratable W3.3 preview bbc23ca… has the same three response digests as the prior joint-maximum run. … Peaks were 0.355&nbsp;s baseline and 0.488&nbsp;s optimized. …</blockquote>
+      </figure>
+      <figure class="msg" data-id="b9407c21">
+        <figcaption><b>Builder</b><span>10:22:54 UTC</span><code>b9407c21</code><span class="src">from room.json</span></figcaption>
+        <blockquote>… At 180,000 exposures and 50 simultaneous requests on 2 vCPU and 3 GiB, the unprofiled peak was 0.461&nbsp;s baseline and 0.445&nbsp;s optimized at 29 slots, and 0.483&nbsp;s and 0.467&nbsp;s at 30 slots. … Every wave’s replies were byte-identical … This closes the timing check for the preview. …</blockquote>
+      </figure>
+      <p class="muted" style="font-size:17px; line-height:1.4; margin-top:4px;">Found by a producer’s own full-volume check, before any delivery reached the Examiner. At 10:13:44 the Specialist’s own check had shown plans of 0.60&nbsp;s, and it had begun the rework (<code>624630e5</code>).</p>
+    </div>
+  </div>
+  <div class="foot"><span><b>Check it:</b> room.json <code>dc888ab1</code>, <code>838e2360</code>, <code>b9407c21</code> · commit <code>bbc23ca</code> · README.md, “What went wrong, and how the factory caught it” · FACTORY.md 3.3</span><span class="n">4 / 10</span></div>
+</section>
+
+<!-- 5 -->
+<section class="slide">
+  <div class="kicker">The seat that says no</div>
+  <h2>The Examiner blocked stage 4 twice over our own margin. Its checks caught 16 of 16 seeded faults; the shipped checks, 4.</h2>
+  <div class="cols" style="grid-template-columns: 1fr 546px; gap: 34px;">
+    <div>
+      <figure class="msg block" data-id="77f63d8d">
+        <figcaption><b>Examiner</b><span>12:50:33 UTC</span><code>77f63d8d</code><span class="src">from room.json</span></figcaption>
+        <blockquote style="font-size:16px;">VERDICT BLOCKED V4.1 rev 716a5253…<br>@Lead @Builder @Specialist H4.06, “Margin on written time limits: half.” The independent carried Stage 1 full-volume fixture measured POST /plans at 0.505&nbsp;s on the integrated optimized image, above 0.500&nbsp;s. …</blockquote>
+      </figure>
+      <div class="tl" style="margin-top:16px;">
+        <span class="t">13:16:47</span><span><b class="no">Blocked again</b> on delivery <code>fa871f5</code>: plans pass, 50 late scans with the starting policy still time out at 0.5&nbsp;s (<code>e87ad330</code>).</span>
+        <span class="t">13:40:11</span><span><b>Cleared</b> 49 minutes after the first block, after changes by both producers. Worst request 0.43&nbsp;s (<code>a3e0eeb2</code>).</span>
+        <span class="t">14:47:19</span><span><b>ACCEPTED</b> on the close candidate: dense plans at most 0.274&nbsp;s (<code>74a7faa8</code>).</span>
+      </div>
+      <p style="margin-top:16px; padding:12px 14px; background: var(--notint); border-radius:6px; font-size:17px; line-height:1.4;"><b>Our own rule, not the spec.</b> The spec allows 1&nbsp;s; the dispatch allows half. The Examiner’s probes stop waiting at 0.5&nbsp;s, so nothing here shows a request over 1&nbsp;s and nothing rules one out. We count V4.1 as the factory enforcing its margin, not as a caught defect.</p>
+    </div>
+    <div>
+      <p style="font-size:17px; line-height:1.4; margin-bottom:16px;">After each ACCEPTED the Examiner put one fault in each of four copies of the accepted stage folder, then ran its own checks and the kit’s shipped suites against every copy.</p>
+<svg class="chart" viewBox="0 0 546 180" width="546" height="180" role="img" aria-label="Sixteen seeded faults, four per stage: the Examiner's checks caught 16, the shipped checks 4">
+  <text x="0" y="18" class="rowlab">The Examiner’s own checks</text>
+  <text x="546" y="20" class="rowval" text-anchor="end">16 of 16</text>
+  <circle cx="12" cy="44" r="12" fill="var(--rc)"/>
+  <circle cx="43" cy="44" r="12" fill="var(--rc)"/>
+  <circle cx="74" cy="44" r="12" fill="var(--rc)"/>
+  <circle cx="105" cy="44" r="12" fill="var(--rc)"/>
+  <circle cx="155" cy="44" r="12" fill="var(--rc)"/>
+  <circle cx="186" cy="44" r="12" fill="var(--rc)"/>
+  <circle cx="217" cy="44" r="12" fill="var(--rc)"/>
+  <circle cx="248" cy="44" r="12" fill="var(--rc)"/>
+  <circle cx="298" cy="44" r="12" fill="var(--rc)"/>
+  <circle cx="329" cy="44" r="12" fill="var(--rc)"/>
+  <circle cx="360" cy="44" r="12" fill="var(--rc)"/>
+  <circle cx="391" cy="44" r="12" fill="var(--rc)"/>
+  <circle cx="441" cy="44" r="12" fill="var(--rc)"/>
+  <circle cx="472" cy="44" r="12" fill="var(--rc)"/>
+  <circle cx="503" cy="44" r="12" fill="var(--rc)"/>
+  <circle cx="534" cy="44" r="12" fill="var(--rc)"/>
+  <text x="0" y="98" class="rowlab">The kit’s shipped checks</text>
+  <text x="546" y="100" class="rowval" text-anchor="end">4 of 16</text>
+  <circle cx="12" cy="124" r="10.75" fill="#fff" stroke="#9aa1ad" stroke-width="2.5"/>
+  <circle cx="43" cy="124" r="10.75" fill="#fff" stroke="#9aa1ad" stroke-width="2.5"/>
+  <circle cx="74" cy="124" r="10.75" fill="#fff" stroke="#9aa1ad" stroke-width="2.5"/>
+  <circle cx="105" cy="124" r="10.75" fill="#fff" stroke="#9aa1ad" stroke-width="2.5"/>
+  <circle cx="155" cy="124" r="12" fill="var(--rc)"/>
+  <circle cx="186" cy="124" r="10.75" fill="#fff" stroke="#9aa1ad" stroke-width="2.5"/>
+  <circle cx="217" cy="124" r="10.75" fill="#fff" stroke="#9aa1ad" stroke-width="2.5"/>
+  <circle cx="248" cy="124" r="10.75" fill="#fff" stroke="#9aa1ad" stroke-width="2.5"/>
+  <circle cx="298" cy="124" r="10.75" fill="#fff" stroke="#9aa1ad" stroke-width="2.5"/>
+  <circle cx="329" cy="124" r="12" fill="var(--rc)"/>
+  <circle cx="360" cy="124" r="10.75" fill="#fff" stroke="#9aa1ad" stroke-width="2.5"/>
+  <circle cx="391" cy="124" r="10.75" fill="#fff" stroke="#9aa1ad" stroke-width="2.5"/>
+  <circle cx="441" cy="124" r="12" fill="var(--rc)"/>
+  <circle cx="472" cy="124" r="12" fill="var(--rc)"/>
+  <circle cx="503" cy="124" r="10.75" fill="#fff" stroke="#9aa1ad" stroke-width="2.5"/>
+  <circle cx="534" cy="124" r="10.75" fill="#fff" stroke="#9aa1ad" stroke-width="2.5"/>
+  <text x="58.5" y="166" class="cat" text-anchor="middle">Stage 1</text>
+  <text x="201.5" y="166" class="cat" text-anchor="middle">Stage 2</text>
+  <text x="344.5" y="166" class="cat" text-anchor="middle">Stage 3</text>
+  <text x="487.5" y="166" class="cat" text-anchor="middle">Stage 4</text>
+</svg>
+      <div class="legend" style="margin-top:8px;"><span><i class="dot" style="background:var(--rc)"></i>fault caught</span><span><i class="ring"></i>faulty copy passed</span></div>
+      <p class="muted" style="font-size:16px; line-height:1.4; margin-top:14px;">Read the two numbers differently. The Examiner chose the faults and wrote the checks, so 16 of 16 says its checks cover what it thought of. The 4 of 16 is the useful number: what the shipped 3 to 9% of the checks would have let through.</p>
+    </div>
+  </div>
+  <div class="foot"><span><b>Check it:</b> room.json <code>77f63d8d</code>, <code>e87ad330</code>, <code>a3e0eeb2</code>, <code>74a7faa8</code> · FACTORY.md 3.4 and “Seeded faults” · the last section of each verification/sN/gate-*.md</span><span class="n">5 / 10</span></div>
+</section>
+
+<!-- 6 -->
+<section class="slide">
+  <div class="kicker">Estimated Exposure score · 0 is the spec’s starting policy, 100 is no loss</div>
+  <h2>Estimated score 50 / 60 / 68 / 64 for stages 1 to 4. Stage 4 did not improve from run B to run C.</h2>
+  <div class="cols" style="grid-template-columns: 640px 1fr; gap: 34px;">
+    <div>
+      <div class="legend" style="margin: 0 0 2px 44px;">
+        <span><i style="background:var(--ra)"></i>Run A, mandates v8</span>
+        <span><i style="background:var(--rb)"></i>Run B, v9</span>
+        <span><i style="background:var(--rc)"></i>Run C, v10, submitted</span>
+      </div>
+<svg class="chart" viewBox="0 0 640 378" width="640" height="378" role="img" aria-label="Estimated score per stage for runs A, B and C on the same 37 simulator quarters">
+  <line x1="44" y1="249.5" x2="632" y2="249.5" stroke="#e4e7ec" stroke-width="1"/>
+  <text x="36" y="254.0" class="tick" text-anchor="end">20</text>
+  <line x1="44" y1="177.0" x2="632" y2="177.0" stroke="#e4e7ec" stroke-width="1"/>
+  <text x="36" y="181.5" class="tick" text-anchor="end">40</text>
+  <line x1="44" y1="104.5" x2="632" y2="104.5" stroke="#e4e7ec" stroke-width="1"/>
+  <text x="36" y="109.0" class="tick" text-anchor="end">60</text>
+  <line x1="44" y1="32.0" x2="632" y2="32.0" stroke="#e4e7ec" stroke-width="1"/>
+  <text x="36" y="36.5" class="tick" text-anchor="end">80</text>
+  <text x="36" y="326.5" class="tick" text-anchor="end">0</text>
+  <path d="M67.5,322 V181.4 Q67.5,177.4 71.5,177.4 H87.5 Q91.5,177.4 91.5,181.4 V322 Z" fill="var(--ra)"/>
+  <text x="79.5" y="170.4" class="val" text-anchor="middle">39.9</text>
+  <text x="79.5" y="339" class="key" text-anchor="middle">A</text>
+  <path d="M105.5,322 V157.8 Q105.5,153.8 109.5,153.8 H125.5 Q129.5,153.8 129.5,157.8 V322 Z" fill="var(--rb)"/>
+  <text x="117.5" y="146.8" class="val" text-anchor="middle">46.4</text>
+  <text x="117.5" y="339" class="key" text-anchor="middle">B</text>
+  <path d="M143.5,322 V144.8 Q143.5,140.8 147.5,140.8 H163.5 Q167.5,140.8 167.5,144.8 V322 Z" fill="var(--rc)"/>
+  <text x="155.5" y="133.8" class="val" text-anchor="middle">50.0</text>
+  <text x="155.5" y="339" class="key" text-anchor="middle">C</text>
+  <text x="117.5" y="366" class="cat" text-anchor="middle">Stage 1</text>
+  <path d="M214.5,322 V137.5 Q214.5,133.5 218.5,133.5 H234.5 Q238.5,133.5 238.5,137.5 V322 Z" fill="var(--ra)"/>
+  <text x="226.5" y="126.5" class="val" text-anchor="middle">52.0</text>
+  <text x="226.5" y="339" class="key" text-anchor="middle">A</text>
+  <path d="M252.5,322 V113.9 Q252.5,109.9 256.5,109.9 H272.5 Q276.5,109.9 276.5,113.9 V322 Z" fill="var(--rb)"/>
+  <text x="264.5" y="102.9" class="val" text-anchor="middle">58.5</text>
+  <text x="264.5" y="339" class="key" text-anchor="middle">B</text>
+  <path d="M290.5,322 V107.4 Q290.5,103.4 294.5,103.4 H310.5 Q314.5,103.4 314.5,107.4 V322 Z" fill="var(--rc)"/>
+  <text x="302.5" y="96.4" class="val" text-anchor="middle">60.3</text>
+  <text x="302.5" y="339" class="key" text-anchor="middle">C</text>
+  <text x="264.5" y="366" class="cat" text-anchor="middle">Stage 2</text>
+  <path d="M361.5,322 V262.6 Q361.5,258.6 365.5,258.6 H381.5 Q385.5,258.6 385.5,262.6 V322 Z" fill="var(--ra)"/>
+  <text x="373.5" y="251.6" class="val" text-anchor="middle">17.5</text>
+  <text x="373.5" y="339" class="key" text-anchor="middle">A</text>
+  <path d="M399.5,322 V80.6 Q399.5,76.6 403.5,76.6 H419.5 Q423.5,76.6 423.5,80.6 V322 Z" fill="var(--rb)"/>
+  <text x="411.5" y="69.6" class="val" text-anchor="middle">67.7</text>
+  <text x="411.5" y="339" class="key" text-anchor="middle">B</text>
+  <path d="M437.5,322 V80.6 Q437.5,76.6 441.5,76.6 H457.5 Q461.5,76.6 461.5,80.6 V322 Z" fill="var(--rc)"/>
+  <text x="449.5" y="69.6" class="val" text-anchor="middle">67.7</text>
+  <text x="449.5" y="339" class="key" text-anchor="middle">C</text>
+  <text x="411.5" y="366" class="cat" text-anchor="middle">Stage 3</text>
+  <path d="M508.5,322 V261.8 Q508.5,257.8 512.5,257.8 H528.5 Q532.5,257.8 532.5,261.8 V322 Z" fill="var(--ra)"/>
+  <text x="520.5" y="250.8" class="val" text-anchor="middle">17.7</text>
+  <text x="520.5" y="339" class="key" text-anchor="middle">A</text>
+  <path d="M546.5,322 V99.1 Q546.5,95.1 550.5,95.1 H566.5 Q570.5,95.1 570.5,99.1 V322 Z" fill="var(--rb)"/>
+  <text x="558.5" y="88.1" class="val" text-anchor="middle">62.6</text>
+  <text x="558.5" y="339" class="key" text-anchor="middle">B</text>
+  <path d="M584.5,322 V95.4 Q584.5,91.4 588.5,91.4 H604.5 Q608.5,91.4 608.5,95.4 V322 Z" fill="var(--rc)"/>
+  <text x="596.5" y="84.4" class="val" text-anchor="middle">63.6</text>
+  <text x="596.5" y="339" class="key" text-anchor="middle">C</text>
+  <text x="558.5" y="366" class="cat" text-anchor="middle">Stage 4</text>
+  <line x1="44" y1="322" x2="632" y2="322" stroke="#aeb4bf" stroke-width="1.5"/>
+</svg>
+      <p class="muted" style="font-size:14.5px; margin: 0 0 0 44px;">Mean score per stage on the same 37 simulator quarters, three runs of the factory.</p>
+    </div>
+    <div>
+      <table class="scores">
+        <tr><th>Stage</th><th class="num">1</th><th class="num">2</th><th class="num">3</th><th class="num">4</th><th class="num">Weighted</th></tr>
+        <tr><td>Run C, the 37 quarters</td><td class="num">50.0</td><td class="num">60.3</td><td class="num">67.7</td><td class="num">63.6</td><td class="num">62.8</td></tr>
+        <tr><td>Run C, 36 other quarters</td><td class="num">56.1</td><td class="num">67.8</td><td class="num">73.2</td><td class="num">67.3</td><td class="num">68.0</td></tr>
+        <tr><td class="muted">Run B, the same 36</td><td class="num muted">53.7</td><td class="num muted">66.8</td><td class="num muted">72.4</td><td class="num muted">67.4</td><td class="num muted">67.4</td></tr>
+      </table>
+      <ul class="plain" style="margin-top:18px;">
+        <li><b>Stage 4, run B to run C:</b> 62.6 to 63.6 on the 37 quarters, 67.4 to 67.3 on the 36 others. Run C ran 11 planner rounds at stage 4; run B ran 3.</li>
+        <li>Played by the operator with the kit’s simulator and scorer against the closed stage folders. We quote the lower set first.</li>
+        <li>Run C’s loss was lower than the starting policy’s on 73 of 73 quarters.</li>
+        <li>The judges’ quarters are unseen.</li>
+      </ul>
+    </div>
+  </div>
+  <div class="foot"><span><b>Check it:</b> FACTORY.md, “Every score in one table” · evidence/measure/results-run-c.md · one JSON line per quarter in evidence/measure/raw/</span><span class="n">6 / 10</span></div>
+</section>
+
+<!-- 7 -->
+<section class="slide">
+  <div class="kicker">The product · stage 4</div>
+  <h2>A dashboard with a history view. One command loads a sample fleet.</h2>
+  <div class="shots">
+    <figure><img src="img/dashboard-desktop.png" width="614" height="384" alt="Dashboard on desktop: five summary figures and the open exposures of one ecosystem"><figcaption>Desktop: the current fleet, filtered to one ecosystem</figcaption></figure>
+    <figure><img src="img/dashboard-tablet-history.png" width="288" height="384" alt="Dashboard at tablet width showing day 2 as known on day 2"><figcaption>Tablet: day 2 as it was known on day 2</figcaption></figure>
+    <figure><img src="img/dashboard-phone.png" width="177" height="384" alt="Dashboard on a phone"><figcaption>Phone</figcaption></figure>
+  </div>
+  <div class="cols" style="grid-template-columns: 470px 1fr; gap: 28px; margin-top: 18px; align-items: center;">
+    <div>
+      <p class="label">After the first command in RUN.md</p>
+      <pre class="cmd">docker exec exposure-stage4 python sample_data.py</pre>
+    </div>
+    <p style="font-size:16.5px; line-height:1.42;">It prints the page address and a demo ops token. The sample has 60 deployments and 240 open exposures on day 14. Each figure has a one-line explanation; a failed refresh keeps the rows, marks them out of date and offers Retry.</p>
+  </div>
+  <div class="foot"><span><b>Check it:</b> README.md, “See the dashboard with data” · evidence/screens/ (desktop, tablet and phone; wrong token, loading, failed refresh, dark) · stage-4/RUN.md</span><span class="n">7 / 10</span></div>
+</section>
+
+<!-- 8 -->
+<section class="slide">
+  <div class="kicker">What it cost, and what each change bought</div>
+  <h2>Three runs on the same model, harness and machine. Only the mandates and the dispatch changed.</h2>
+  <table style="font-size:17px;">
+    <tr><th style="width:330px"></th><th>Run A</th><th>Run B</th><th style="color:var(--ink)">Run C, submitted</th></tr>
+    <tr><td>Mandates, date</td><td>v8, 15 Dec</td><td>v9, 16 Dec</td><td><b>v10, 18 Dec</b></td></tr>
+    <tr><td>Delivery time</td><td>2&nbsp;h 50&nbsp;min</td><td>6&nbsp;h 26&nbsp;min</td><td><b>7&nbsp;h 14&nbsp;min</b></td></tr>
+    <tr><td>Model spend</td><td>$46.86</td><td>$101.79</td><td><b>$138.83</b></td></tr>
+    <tr><td>Planner rounds per stage</td><td>stage 1 only</td><td>3, 3, 4, 3</td><td><b>12, 19, 10, 11</b></td></tr>
+    <tr><td>Estimated score, the same 37 quarters</td><td>39.9 / 52.0 / 17.5 / 17.7</td><td>46.4 / 58.5 / 67.7 / 62.6</td><td><b>50.0 / 60.3 / 67.7 / 63.6</b></td></tr>
+    <tr><td>Weighted (stage N counts N of 10)</td><td>26.7</td><td>61.7</td><td><b>62.8</b></td></tr>
+    <tr><td>Sample data for the dashboard</td><td>none</td><td>two steps</td><td><b>one command</b></td></tr>
+  </table>
+  <div class="cols" style="grid-template-columns: 1fr 1fr; gap: 18px; margin-top: 16px; align-items: stretch;">
+    <div class="card" style="padding:12px 18px;"><p style="font-size:17px; line-height:1.4;"><b>A to B: 3&nbsp;h 36&nbsp;min and $55 more</b> moved stages 3 and 4 from 17.5 and 17.7 to 67.7 and 62.6.</p></div>
+    <div class="card" style="padding:12px 18px;"><p style="font-size:17px; line-height:1.4;"><b>B to C: 48&nbsp;min and $37 more</b> bought 3.6 and 1.8 points at stages 1 and 2, nothing at stage 3, one point at stage 4, and a page and sample data that run B did not have.</p></div>
+  </div>
+  <p class="muted" style="font-size:15.5px; margin-top:12px;">Observed runs with several changes at once, not controlled experiments. Runs A and B were made while we developed the factory; only run C is submitted.</p>
+  <div class="foot"><span><b>Check it:</b> usage.json · FACTORY.md 4, “Three runs and what each change bought” · branches run-a and run-b</span><span class="n">8 / 10</span></div>
+</section>
+
+<!-- 9 -->
+<section class="slide">
+  <div class="kicker">Known limits, and what we do not claim</div>
+  <h2>Two defects we know of, found by audits made outside the band. The code is as the band delivered it.</h2>
+  <div class="cols" style="grid-template-columns: 1fr 420px; gap: 34px;">
+    <div class="lim">
+      <p class="label sec">The two defects</p>
+      <span class="k">1</span><p><b>Version order, stages 2 to 4.</b> In the <code>crane</code> ecosystem a version part made only of zeros and followed by <code>~</code> sorts wrongly: <code>0~rc1</code> is placed after <code>0</code>. The simulator never makes such versions; a hidden ordering check could.</p>
+      <span class="k">2</span><p><b>A slow plan on a contrived input, stages 3 and 4.</b> The search for upgrades has no step bound. A requirement chain that cannot be satisfied, with three alternative versions per package, took 1.5 to 2&nbsp;s at 10 packages. In 527 simulator quarters the slowest request was 0.28&nbsp;s.</p>
+      <p class="label sec" style="margin-top:4px;">Other limits</p>
+      <span class="k g">3</span><p><b>One model family.</b> All four seats run one model, and none of them found either defect. A second family on the Examiner seat is the first change we would make.</p>
+      <span class="k g">4</span><p><b>Dashboard.</b> It shows the first 50 rows with the total, and no way to reach the rest. Rows are in id order, so urgent rows are not first. At 1440 x 900 the first row is below the first screen.</p>
+      <span class="k g">5</span><p style="margin-bottom:0"><b>Upgrades that close nothing.</b> With spare slots the planner adds legal upgrades outside every known advisory range. A check that expects only closing upgrades would fail these plans.</p>
+    </div>
+    <div class="card" style="padding:16px 20px 16px;">
+      <p class="label" style="margin-bottom:10px;">What we do not claim</p>
+      <ul class="plain">
+        <li>A result on the hidden checks: 91 to 97% of each stage’s checks are held back.</li>
+        <li>A judged Exposure score: the held quarters and the organizers’ full mark are unseen.</li>
+        <li>Review across model families.</li>
+        <li>Mandates proven on many problems: an earlier version built the kit’s practice counter, this version built Exposure, and nothing else.</li>
+        <li>That 16 of 16 seeded faults means the Examiner’s checks catch everything.</li>
+      </ul>
+    </div>
+  </div>
+  <div class="foot"><span><b>Check it:</b> README.md, “Known limits” and “What we do not claim” · FACTORY.md 6.2 lists nine limits · evidence/audit/ reproduces limits 1 and 2</span><span class="n">9 / 10</span></div>
+</section>
+
+<!-- 10 -->
+<section class="slide">
+  <div class="kicker">Reuse</div>
+  <h2>For another problem, write a new dispatch and change four header lines. The mandate bodies stay.</h2>
+  <div class="cols" style="grid-template-columns: 1fr 486px; gap: 32px;">
+    <div>
+      <table style="font-size:16.5px; line-height:1.38;">
+        <tr><th style="width:236px">What</th><th style="width:146px">Where it lives</th><th>What you change</th></tr>
+        <tr><td>Who owns what, how work is handed over, what blocks a revision</td><td><code>mandates/*.md</code></td><td>Nothing in the bodies. Only the four header lines: harness, model, effort, provider.</td></tr>
+        <tr><td>Paths, order of work, timeboxes, margin, how the result is scored</td><td><code>dispatch.md</code></td><td>All of it: this is the one message you write per problem.</td></tr>
+        <tr><td>What to build</td><td>the spec files the dispatch names</td><td>Yours.</td></tr>
+      </table>
+      <p class="note" style="margin-top:18px;"><b>What this rests on, and no more.</b> The kit’s vocabulary scan passes on the mandates. An earlier version of the same four mandates built the kit’s practice counter track, 4 of 4 stages, with a different dispatch. This version built Exposure.</p>
+      <p class="note muted" style="margin-top:10px;">To stand it up: three scripts and a README in <code>evidence/setup/</code>, and the steps in FACTORY.md 2.1.</p>
+    </div>
+    <div class="card" style="padding:14px 20px 14px;">
+      <p class="label" style="margin-bottom:10px;">Where everything is</p>
+      <div class="map">
+        <code>FACTORY.md</code><span>the factory, its cost, what failed</span>
+        <code>mandates/</code><span>one standing instruction per seat</span>
+        <code>dispatch.md</code><span>the template; the text as sent is in <code>evidence/</code></span>
+        <code>room.json</code><span>every message, as downloaded</span>
+        <code>usage.json</code><span>tokens per model</span>
+        <code>stage-1/ to stage-4/</code><span>one service per stage, by Builder and Specialist</span>
+        <code>verification/</code><span>suites, gate records, fault comparisons, by the Examiner</span>
+        <code>records/</code><span>ledgers, planner rounds, close records, final report, by the Lead</span>
+        <code>evidence/</code><span>settings, setup, measurements, audit, screenshots, by the operator</span>
+        <code>run-a, run-b</code><span>branches: the two development runs</span>
+      </div>
+    </div>
+  </div>
+  <div class="foot"><span><b>Check it:</b> FACTORY.md, “Point it at another problem” · read mandates/specialist.md and judge whether it reads as rules for any product</span><span class="n">10 / 10</span></div>
+</section>
+
+</body>
+</html>
