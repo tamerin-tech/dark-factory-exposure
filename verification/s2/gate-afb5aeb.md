@@ -64,3 +64,16 @@ The two default quarters averaged 67.05. Doubling just the 90-day default dimens
 | H2.05–H2.09 | Paired scores, post-acceptance faults, volume and half-margin evidence, exact toolchain comparison, pinned image and credential-safe log checks. |
 | H2.10–H2.12 | Two isolated file pass rates, prescribed offline lines, and exact-tree and changed-path review. |
 | H2.13–H2.15 | Lead's round and pin record, exact clean clone, screenshot review and browser-state checks. |
+
+## Post-acceptance faults
+
+Each fault ran after acceptance in a separate copy of the exact Stage 2 tree. The supplied isolated comparison ran both suites against each copy. The test finished with exit 0 and the accepted service tree stayed unchanged.
+
+| Seeded fault | Independent assertion | Supplied suite 1 | Supplied suite 2 |
+|---|---|---:|---:|
+| Drop zero padding from heron release comparison | An equivalent release returned 201 instead of 409. | 8/8 | 10/12 |
+| Echo the yank request's alias spelling | The response returned `0!2.0.0` instead of the released `2.0`. | 8/8 | 12/12 |
+| Make the freeze's final day exclusive | The plan upgraded D3 on its final frozen day. | 8/8 | 12/12 |
+| Render 49 exposure rows rather than 50 | The visible exposure list failed the exact row count. | 8/8 | 12/12 |
+
+The independent checks caught 4/4. The supplied checks caught 1/4, with both misses for the caught mutation in suite 2. [Fault evidence](/srv/df/c/band-work/scratch/examiner/s2-fault-afb5aeb.log)
