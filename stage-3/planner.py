@@ -850,7 +850,9 @@ def _closing_targets(pair, advisory_id, eligible=None):
 
 def _ranked_exposures(day, pairs):
     ranked = {}
-    shared = {}
+    shared: dict[
+        tuple[int, int, int], tuple[dict[str, int], list[tuple[int, str]]]
+    ] = {}
     for key, pair in pairs.items():
         identity = id(pair.catalog), pair.first, pair.criticality
         saved = shared.get(identity)
@@ -1070,7 +1072,7 @@ def _complete_dependencies(day, slots, deployments, catalog, pairs, inventory, p
             plan.add(pick)
         if not plan.legal():
             plan = _DeploymentPlans(slots, deployments, catalog)
-            support_losses = {}
+            support_losses: dict[_PairKey, tuple[int, ...]] = {}
             for pick in sorted(picks, key=lambda row: (-row.benefit, row.pair)):
                 if plan.choice(pick.pair) is not None:
                     continue
