@@ -242,7 +242,9 @@ class Deployment:
         slots: int,
         *,
         fewest: bool = True,
+        cheapest: bool = False,
         minimum_cost: Callable[[Package], int] | None = None,
+        visit: Callable[[], bool] | None = None,
     ) -> Plan | None:
         """Return a legal addition that upgrades the specified root package.
 
@@ -253,13 +255,21 @@ class Deployment:
         if package in existing:
             return None
         best: Plan | None = None
+        best_rank: tuple[int, int] | None = None
         seen: set[tuple[tuple[Package, int], ...]] = set()
         plan = existing.copy()
         added: Plan = {}
 
+        def rank(cost: int, size: int) -> tuple[int, int]:
+            return cost if cheapest else 0, size
+
         def search(cost: int) -> bool:
-            nonlocal best
-            if cost > slots or (best is not None and len(added) >= len(best)):
+            nonlocal best, best_rank
+            if visit is not None and not visit():
+                return True
+            if cost > slots or (
+                best_rank is not None and rank(cost, len(added)) >= best_rank
+            ):
                 return False
             state = tuple(sorted(added.items()))
             if state in seen:
@@ -281,22 +291,25 @@ class Deployment:
                     first = violation
             if first is None:
                 best = added.copy()
-                return not fewest or len(best) == 1
+                best_rank = rank(cost, len(best))
+                return not fewest or best_rank == (0, 1)
             # Distinct unassigned endpoints are all mandatory. An incumbent
             # with no more changes already settles this branch's minimum.
-            lower_bound = len(added) + len(mandatory)
-            if best is not None and lower_bound >= len(best):
-                return False
+            cost_bound = cost
             if minimum_cost is not None:
-                if cost + sum(minimum_cost(name) for name in mandatory) > slots:
-                    return False
+                cost_bound += sum(minimum_cost(name) for name in mandatory)
+            lower_bound = rank(cost_bound, len(added) + len(mandatory))
+            if cost_bound > slots or (
+                best_rank is not None and lower_bound >= best_rank
+            ):
+                return False
             for repaired, target in self._repairs(plan, *first):
                 plan[repaired] = added[repaired] = target
                 stop = search(cost + price(repaired, target))
                 del plan[repaired], added[repaired]
                 if stop:
                     return True
-                if best is not None and lower_bound >= len(best):
+                if best_rank is not None and lower_bound >= best_rank:
                     break
             return False
 

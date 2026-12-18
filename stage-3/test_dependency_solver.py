@@ -177,3 +177,45 @@ class DependencySolverTest(unittest.TestCase):
         self.assertIsNone(
             deployment.complete({packages[0]: 1}, packages[1], (1,), lambda *_: 0, 0)
         )
+
+    def test_proposal_can_prefer_paid_groups_without_changing_the_baseline(self):
+        library, helper = ("heron", "lib"), ("heron", "helper")
+        releases = [
+            {"ecosystem": "heron", "package": name, "version": version, "day": 0}
+            for name, version in (
+                ("lib", "1"),
+                ("lib", "3"),
+                ("helper", "1"),
+                ("helper", "2"),
+            )
+        ]
+        releases.append(
+            {
+                "ecosystem": "heron",
+                "package": "lib",
+                "version": "2",
+                "day": 0,
+                "requires": [
+                    {"package": "helper", "range": {"introduced": "2", "fixed": None}}
+                ],
+            }
+        )
+        deployment = ReleaseCatalog(0, releases).deployment(
+            [row for row in releases if row["version"] == "1"]
+        )
+
+        def price(package, target):
+            return int(package == library and target == 2)
+
+        self.assertEqual(
+            deployment.complete({}, library, (1, 2), price, 1), {library: 2}
+        )
+        self.assertEqual(
+            deployment.complete({}, library, (1, 2), price, 1, cheapest=True),
+            {library: 1, helper: 1},
+        )
+        self.assertIsNone(
+            deployment.complete(
+                {}, library, (1, 2), price, 1, cheapest=True, visit=lambda: False
+            )
+        )

@@ -13,6 +13,8 @@ _WORK_BUDGET = 400_000
 _GREEDY_BUDGET = 240_000
 _LOOKAHEAD_BUDGET = 160_000
 _ROLLOUT_BUDGET = 150_000
+_DEPENDENCY_PROPOSAL_BUDGET = 160_000
+_ALTERNATE_TARGETS = 4
 _WEEK = 7
 _PairKey = tuple[str, str, str]
 _Package = tuple[str, str]
@@ -679,6 +681,7 @@ class _DeploymentPlans:
         self.shared_targets: dict[_Package, tuple[int, ...]] | None = None
         self.completions: dict[tuple, dict[_Package, int] | None] = {}
         self.choices: list[_Choice] = []
+        self.proposal_work = _DEPENDENCY_PROPOSAL_BUDGET
 
     def installation(self, deployment: str) -> Deployment:
         if deployment not in self.installations:
@@ -729,7 +732,9 @@ class _DeploymentPlans:
             and eligible[index] == target
         )
 
-    def complete(self, key: _PairKey, targets) -> dict[_Package, int] | None:
+    def complete(
+        self, key: _PairKey, targets, *, cheapest=False
+    ) -> dict[_Package, int] | None:
         if self.choice(key) is not None:
             return None
         deployment = key[0]
@@ -752,6 +757,11 @@ class _DeploymentPlans:
         eligible = tuple(targets)
         if not eligible:
             return None
+
+        def visit() -> bool:
+            self.proposal_work -= max(1, len(installation.installed))
+            return self.proposal_work >= 0
+
         # Paid groups only grow. A given remaining budget has one pricing
         # state throughout a walk, shared by equivalent deployments.
         identity = (
@@ -759,6 +769,7 @@ class _DeploymentPlans:
             package,
             eligible,
             remaining,
+            cheapest,
             tuple(
                 sorted(
                     (name, target)
@@ -774,7 +785,9 @@ class _DeploymentPlans:
                 eligible,
                 price,
                 remaining,
+                cheapest=cheapest,
                 minimum_cost=lambda name: int(name not in self.paid_packages),
+                visit=visit if cheapest else None,
             )
         return self.completions[identity]
 
@@ -953,6 +966,31 @@ def _walk_dependencies(day, pairs, plan):
     return plan.choices
 
 
+def _propose_bundle(day, pick, plan, pairs):
+    bundle = plan.complete(pick.pair, (pick.target,), cheapest=True)
+    if (
+        bundle is not None
+        or pick.pair not in pairs
+        or pick.pair[1:] not in plan.catalog.related
+        or plan.proposal_work <= 0
+    ):
+        return bundle
+    pair = pairs[pick.pair]
+    options = sorted(
+        (
+            option
+            for option in _options(day, pick.pair, pair, 1, 1, None)
+            if option.benefit > 0 and option.target != pick.target
+        ),
+        key=lambda option: (-option.benefit, -option.target),
+    )
+    for option in options[:_ALTERNATE_TARGETS]:
+        bundle = plan.complete(pick.pair, (option.target,), cheapest=True)
+        if bundle is not None:
+            return bundle
+    return None
+
+
 def _complete_dependencies(day, slots, deployments, catalog, pairs, inventory, picks):
     plan = _DeploymentPlans(slots, deployments, catalog)
     if picks is not None and _valid(picks, pairs, slots, inventory, check_fill=False):
@@ -963,7 +1001,7 @@ def _complete_dependencies(day, slots, deployments, catalog, pairs, inventory, p
             for pick in sorted(picks, key=lambda row: (-row.benefit, row.pair)):
                 if plan.choice(pick.pair) is not None:
                     continue
-                bundle = plan.complete(pick.pair, (pick.target,))
+                bundle = _propose_bundle(day, pick, plan, pairs)
                 if bundle is not None:
                     for package, target in bundle.items():
                         plan.add(_Choice((pick.pair[0], *package), target))
