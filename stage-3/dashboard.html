@@ -45,7 +45,10 @@
     <div id="dashboard" aria-busy="false" hidden>
       <section class="summary" aria-labelledby="summary-title">
         <header class="section-header">
-          <h2 id="summary-title">Fleet summary</h2>
+          <div>
+            <h2 id="summary-title">Fleet summary</h2>
+            <p id="view-day" data-testid="dashboard-view-day">Current fleet</p>
+          </div>
           <p><span id="snapshot-status">Read</span> <time id="last-read"></time></p>
         </header>
         <dl class="metrics">
@@ -72,9 +75,22 @@
           <div>
             <dt>Reporting day</dt>
             <dd><span class="metric-number" data-testid="summary-day"></span>
-                <p>Latest accepted day covered by the data.</p></dd>
+                <p id="reporting-context">Latest accepted day covered by the data.</p></dd>
           </div>
         </dl>
+        <form id="history-form" class="history-form">
+          <div class="history-input">
+            <label for="as-of">As of day</label>
+            <input id="as-of" data-testid="dashboard-as-of" type="text"
+                   inputmode="numeric" autocomplete="off"
+                   aria-describedby="history-hint history-error">
+          </div>
+          <button type="submit" data-testid="dashboard-history-apply">View day</button>
+          <button type="button" id="current-day" data-testid="dashboard-current-day">Current day</button>
+          <p id="history-hint">Read the fleet at the end of a recorded day.</p>
+          <p id="history-error" class="notice error" data-testid="dashboard-history-error"
+             role="alert" hidden></p>
+        </form>
       </section>
       <section class="exposure-section" aria-labelledby="exposures-title">
         <header class="section-header list-toolbar">

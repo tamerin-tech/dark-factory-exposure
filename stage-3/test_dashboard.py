@@ -26,6 +26,7 @@ class Fixture:
         self.credential = secrets.token_urlsafe(24)
         self.delay = 0.0
         self.slow_filters: dict[str, float] = {}
+        self.slow_dates: dict[str, float] = {}
         self.failed = False
         self.rejected = False
         self.requests: list[tuple[str, dict[str, list[str]]]] = []
@@ -49,6 +50,7 @@ class Fixture:
                 "fix_by": DAY - 2 if index % 3 != 2 else DAY + 4,
                 "overdue": index % 3 != 2,
                 "exploited": index % 3 == 0,
+                "via": ["current-root"] if index != 1 else [],
             }
             for index in range(65)
         ]
@@ -85,12 +87,24 @@ class Handler(BaseHTTPRequestHandler):
             self.respond(403, b"{}", "application/json")
             return
         ecosystem = query.get("ecosystem", [""])[0]
-        time.sleep(fixture.delay + fixture.slow_filters.get(ecosystem, 0.0))
+        as_of = query.get("as_of", [""])[0]
+        if as_of and (not as_of.isdecimal() or not DAY - 10 <= int(as_of) <= DAY):
+            self.respond(422, b"{}", "application/json")
+            return
+        time.sleep(
+            fixture.delay
+            + fixture.slow_filters.get(ecosystem, 0.0)
+            + fixture.slow_dates.get(as_of, 0.0)
+        )
         if fixture.failed:
             self.respond(503, b"{}", "application/json")
             return
         if path.path == "/summary":
-            payload = fixture.summary
+            payload = (
+                {**fixture.summary, "day": int(as_of), "risk": 44}
+                if as_of
+                else fixture.summary
+            )
         else:
             rows = [
                 row
@@ -103,6 +117,16 @@ class Handler(BaseHTTPRequestHandler):
                     row
                     for row in rows
                     if (row["deployment_id"], row["advisory_id"]) > cursor
+                ]
+            if as_of:
+                rows = [
+                    {
+                        **row,
+                        "via": ["earlier-root", "worker"],
+                        "exploited": False,
+                        "overdue": int(as_of) > row["fix_by"],
+                    }
+                    for row in rows
                 ]
             limit = int(query.get("limit", ["100"])[0])
             payload = {"exposures": rows[:limit], "has_more": len(rows) > limit}
@@ -300,6 +324,86 @@ class DashboardBrowserTest(unittest.TestCase):
         self.assertNotEqual(dark, light)
         self.assertTrue(seen)
         self.assertTrue(all(url.startswith(self.origin + "/") for url in seen))
+
+    def test_history_keeps_the_day_on_every_page_and_refresh(self):
+        page = self.page
+        self.open_fleet()
+        date = str(DAY - 5)
+        field = page.get_by_test_id("dashboard-as-of")
+        self.fixture.slow_dates[date] = 0.2
+        self.expect(page.get_by_test_id("exposure-d-01/A-1-via")).to_have_text(
+            "No top-level package"
+        )
+        page.get_by_test_id("exposures-ecosystem").select_option("crane")
+        self.expect(page.locator("#list-caption")).to_contain_text("Crane")
+        field.fill(date)
+        field.press("Enter")
+        self.expect(page.locator("#loading-status")).to_be_visible()
+        self.expect(page.get_by_test_id("summary-day")).to_have_text(str(DAY))
+        self.expect(page.get_by_test_id("summary-day")).to_have_text(date)
+        self.expect(page.get_by_test_id("dashboard-view-day")).to_have_text(
+            f"End of day {date}"
+        )
+        self.expect(page.get_by_test_id("exposure-d-00/A-0-via")).to_have_text(
+            "earlier-root, worker"
+        )
+        self.expect(page.get_by_test_id("exposure-d-00/A-0-state")).to_have_text("open")
+        self.expect(page.locator("#list-caption")).to_have_text(
+            "Showing 50 of 58 · Crane"
+        )
+        self.assertIn(("/summary", {"as_of": [date]}), self.fixture.requests)
+        self.assertIn(
+            (
+                "/exposures",
+                {
+                    "ecosystem": ["crane"],
+                    "limit": ["500"],
+                    "after": ["d-49/A-4"],
+                    "as_of": [date],
+                },
+            ),
+            self.fixture.requests,
+        )
+        self.fixture.failed = True
+        page.get_by_test_id("dashboard-refresh").click()
+        self.expect(page.locator("#snapshot-status")).to_contain_text("Out of date")
+        self.fixture.failed = False
+        page.get_by_role("button", name="Retry").click()
+        self.expect(page.locator("#request-error")).to_be_hidden()
+        self.expect(page.get_by_test_id("summary-day")).to_have_text(date)
+        page.get_by_test_id("dashboard-current-day").click()
+        self.ready()
+        self.expect(page.get_by_test_id("dashboard-view-day")).to_have_text(
+            "Current fleet"
+        )
+        self.expect(page.get_by_test_id("exposures-ecosystem")).to_have_value("crane")
+
+    def test_history_rejects_invalid_days_and_discards_superseded_results(self):
+        page = self.page
+        self.open_fleet()
+        field = page.get_by_test_id("dashboard-as-of")
+        error = page.get_by_test_id("dashboard-history-error")
+        field.fill("-1")
+        field.press("Enter")
+        self.expect(error).to_contain_text("nonnegative")
+        self.expect(field).to_have_attribute("aria-invalid", "true")
+        self.ready()
+        field.fill(str(DAY + 1))
+        field.press("Enter")
+        self.expect(error).to_contain_text("outside the available history")
+        self.expect(field).to_be_focused()
+        self.ready()
+        slow, fast = str(DAY - 8), str(DAY - 5)
+        self.fixture.slow_dates[slow] = 0.45
+        field.fill(slow)
+        field.press("Enter")
+        self.expect(page.locator("#loading-status")).to_be_visible()
+        field.fill(fast)
+        field.press("Enter")
+        self.expect(page.get_by_test_id("summary-day")).to_have_text(fast)
+        page.wait_for_timeout(500)
+        self.expect(page.get_by_test_id("summary-day")).to_have_text(fast)
+        self.expect(error).to_be_hidden()
 
 
 if __name__ == "__main__":
