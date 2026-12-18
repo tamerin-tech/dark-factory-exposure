@@ -1,5 +1,6 @@
 """Solve simultaneous release requirements for one installed deployment."""
 
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -70,17 +71,35 @@ class ReleaseCatalog:
             package: tuple(sorted(choices, key=lambda release: release.version))
             for package, choices in eligible.items()
         }
+        self.keys = {
+            package: tuple(row.version for row in rows)
+            for package, rows in self.targets.items()
+        }
+        self.requiring = {
+            package
+            for package, rows in self.targets.items()
+            if any(row.requires for row in rows)
+        }
         self.related = related
+        self.deployments: dict[tuple[tuple[Package, Version], ...], Deployment] = {}
 
     def deployment(self, rows: Iterable[dict]) -> "Deployment":
-        installed = {}
+        versions = []
         for row in rows:
             package = row.get("ecosystem", "plain"), row["package"]
             if package in self.related:
                 key = version_key(package[0], row["version"])
-                release = self.installed.get(package, {}).get(key)
-                installed[package] = release if release is not None else _Release(key)
-        return Deployment(installed, self.targets)
+                versions.append((package, key))
+        identity = tuple(sorted(versions))
+        if identity not in self.deployments:
+            installed = {
+                package: self.installed.get(package, {}).get(key, _Release(key))
+                for package, key in identity
+            }
+            self.deployments[identity] = Deployment(
+                installed, self.targets, self.keys, self.requiring
+            )
+        return self.deployments[identity]
 
 
 class Deployment:
@@ -90,16 +109,25 @@ class Deployment:
         self,
         installed: dict[Package, _Release],
         targets: dict[Package, tuple[_Release, ...]],
+        keys: dict[Package, tuple[Version, ...]],
+        requiring: set[Package],
     ):
-        self.installed = dict(sorted(installed.items()))
+        self.installed = installed
         self.targets = targets
+        self.keys = keys
+        self.requiring = requiring
+        self.singles: dict[
+            tuple[Package, int, tuple[tuple[Package, int], ...]],
+            range | tuple[int, ...],
+        ] = {}
+        self.legal_plans: dict[tuple[tuple[Package, int], ...], bool] = {}
 
     def _release(self, package: Package, plan: Plan) -> _Release:
         if package in plan:
             return self.targets[package][plan[package]]
         return self.installed[package]
 
-    def _violation(self, plan: Plan) -> tuple[Package, _Requirement] | None:
+    def _violations(self, plan: Plan) -> Iterable[tuple[Package, _Requirement]]:
         # Unrelated, already broken requirements do not constrain a change.
         for package in self.installed:
             release = self._release(package, plan)
@@ -109,18 +137,69 @@ class Deployment:
                     if needed not in self.installed or not wanted.holds(
                         self._release(needed, plan).version
                     ):
-                        return package, wanted
-        return None
+                        yield package, wanted
 
     def legal(self, plan: Plan) -> bool:
-        return self._violation(plan) is None
-
-    def can_add(self, existing: Plan, package: Package, target: int) -> bool:
-        if package in existing:
-            return False
-        return package not in self.installed or self.legal(
-            {**existing, package: target}
+        identity = tuple(
+            sorted(
+                (name, target)
+                for name, target in plan.items()
+                if name in self.installed
+            )
         )
+        if not identity:
+            return True
+        if identity not in self.legal_plans:
+            self.legal_plans[identity] = (
+                next(iter(self._violations(plan)), None) is None
+            )
+        return self.legal_plans[identity]
+
+    def single_targets(
+        self, existing: Plan, package: Package, first: int
+    ) -> range | tuple[int, ...]:
+        """Eligible targets whose own and reverse requirements already hold."""
+        keys = self.keys[package]
+        if package not in self.installed:
+            return range(first, len(keys))
+        identity = (
+            package,
+            first,
+            tuple(
+                sorted(
+                    (name, version)
+                    for name, version in existing.items()
+                    if name in self.installed
+                )
+            ),
+        )
+        if identity in self.singles:
+            return self.singles[identity]
+
+        current = {name: self._release(name, existing) for name in self.installed}
+        last = len(keys)
+        for release in current.values():
+            for wanted in release.requires:
+                if wanted.package != package:
+                    continue
+                if wanted.introduced is not None:
+                    first = max(first, bisect_left(keys, wanted.introduced))
+                if wanted.fixed is not None:
+                    last = min(last, bisect_left(keys, wanted.fixed))
+        result: range | tuple[int, ...] = range(first, last)
+        if package in self.requiring:
+            releases = self.targets[package]
+            result = tuple(
+                index
+                for index in result
+                if all(
+                    wanted.package in current
+                    and wanted.holds(current[wanted.package].version)
+                    for wanted in releases[index].requires
+                )
+            )
+        self.singles[identity] = result
+        return result
 
     def _repairs(
         self, existing: Plan, source: Package, wanted: _Requirement
@@ -154,6 +233,7 @@ class Deployment:
         slots: int,
         *,
         fewest: bool = True,
+        minimum_cost: Callable[[Package], int] | None = None,
     ) -> Plan | None:
         """Return a legal addition that upgrades the specified root package.
 
@@ -176,16 +256,35 @@ class Deployment:
             if state in seen:
                 return False
             seen.add(state)
-            violation = self._violation(plan)
-            if violation is None:
+            first = None
+            mandatory = set()
+            for violation in self._violations(plan):
+                source, wanted = violation
+                free = wanted.package if source in plan else source
+                if free in plan or free not in self.installed:
+                    return False
+                mandatory.add(free)
+                if first is None:
+                    first = violation
+            if first is None:
                 best = added.copy()
                 return not fewest or len(best) == 1
-            for repaired, target in self._repairs(plan, *violation):
+            # Distinct unassigned endpoints are all mandatory. An incumbent
+            # with no more changes already settles this branch's minimum.
+            lower_bound = len(added) + len(mandatory)
+            if best is not None and lower_bound >= len(best):
+                return False
+            if minimum_cost is not None:
+                if cost + sum(minimum_cost(name) for name in mandatory) > slots:
+                    return False
+            for repaired, target in self._repairs(plan, *first):
                 plan[repaired] = added[repaired] = target
                 stop = search(cost + price(repaired, target))
                 del plan[repaired], added[repaired]
                 if stop:
                     return True
+                if best is not None and lower_bound >= len(best):
+                    break
             return False
 
         for target in targets:
