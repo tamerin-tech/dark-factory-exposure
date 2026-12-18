@@ -302,7 +302,7 @@ class Store:
 
     def run_writer(self):
         db = self.connect()
-        db.execute("PRAGMA cache_size = -32768")
+        db.execute("PRAGMA cache_size = -65536")
         db.execute("PRAGMA wal_autocheckpoint = 0")
         try:
             self.drain_writes(db)
@@ -387,6 +387,7 @@ class Store:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys = ON")
         db.execute("PRAGMA synchronous = FULL")
+        db.execute("PRAGMA temp_store = MEMORY")
         return db
 
     @contextmanager
@@ -397,6 +398,7 @@ class Store:
             try:
                 if write and connection is None:
                     db.execute("PRAGMA wal_autocheckpoint = 0")
+                    db.execute("PRAGMA cache_size = -65536")
                 changes_before = db.total_changes
                 db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 yield db
@@ -1215,6 +1217,7 @@ def update_after_late_scan(db, deployment, criticality, active):
         )
     }
     rows, remove = [], []
+    retime: defaultdict[tuple[str, str], list[str]] = defaultdict(list)
     risk: defaultdict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
     for advisory, (ecosystem, opened, severity, exploited) in active.items():
         old = previous.get(advisory)
@@ -1226,12 +1229,22 @@ def update_after_late_scan(db, deployment, criticality, active):
             weight_delta(risk[old[1]], -1, criticality, severity, exploited)
         if opened is not None:
             due = str(int(opened) + delivery_buffer(severity))
-            rows.append((deployment, advisory, opened, due, ecosystem))
+            if old is None:
+                rows.append((deployment, advisory, opened, due, ecosystem))
+            else:
+                retime[opened, due].append(advisory)
             weight_delta(risk[due], 1, criticality, severity, exploited)
     db.executemany(
         "DELETE FROM open_exposures WHERE deployment_id = ? AND advisory_id = ?", remove
     )
-    insert_exposures(db, rows, update=True)
+    insert_exposures(db, rows)
+    for (opened, due), advisories in retime.items():
+        placeholders = ",".join("?" for _ in advisories)
+        db.execute(
+            f"""UPDATE open_exposures SET opened_day = ?, fix_by = ?
+                WHERE deployment_id = ? AND advisory_id IN ({placeholders})""",
+            (opened, due, deployment, *advisories),
+        )
     adjust_risk(db, risk)
 
 
