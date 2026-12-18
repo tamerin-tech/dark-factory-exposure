@@ -1023,10 +1023,13 @@ def plan(db, body, _resource, policy):
         freezes=freezes,
         policy=policy,
     )
+    encoded_upgrades = json_text(upgrades)
     db.execute(
-        "INSERT INTO plans VALUES (?, ?, ?)", (str(day), slots, json_text(upgrades))
+        "INSERT INTO plans VALUES (?, ?, ?)", (str(day), slots, encoded_upgrades)
     )
-    return 201, {"plan": {"day": day, "slots": slots, "upgrades": upgrades}}
+    plan_header = json_text({"day": day, "slots": slots})
+    # Persist and return the same serialized upgrade array.
+    return 201, '{"plan":' + plan_header[:-1] + ',"upgrades":' + encoded_upgrades + "}}"
 
 
 def planner_exposures(db, day, package_lists, advisories):

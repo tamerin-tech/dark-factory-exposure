@@ -366,7 +366,7 @@ class ExposureHandler(BaseHTTPRequestHandler):
             db.execute("ROLLBACK TO operation")
             status, response = error.status, error.body
         db.execute("RELEASE operation")
-        response_json = json_text(response)
+        response_json = response if isinstance(response, str) else json_text(response)
         db.execute(
             "INSERT INTO responses VALUES (?, ?, ?, ?, ?, ?, ?)",
             (*identity, path, request_fingerprint, status, response_json),
