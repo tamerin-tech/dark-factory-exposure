@@ -48,6 +48,7 @@
           <div>
             <h2 id="summary-title">Fleet summary</h2>
             <p id="view-day" data-testid="dashboard-view-day">Current fleet</p>
+            <p id="view-known" data-testid="dashboard-view-known" hidden></p>
           </div>
           <p><span id="snapshot-status">Read</span> <time id="last-read"></time></p>
         </header>
@@ -85,9 +86,15 @@
                    inputmode="numeric" autocomplete="off"
                    aria-describedby="history-hint history-error">
           </div>
+          <div class="history-input">
+            <label for="known-on">Known on day</label>
+            <input id="known-on" data-testid="dashboard-known" type="text"
+                   inputmode="numeric" autocomplete="off"
+                   aria-describedby="history-hint history-error">
+          </div>
           <button type="submit" data-testid="dashboard-history-apply">View day</button>
           <button type="button" id="current-day" data-testid="dashboard-current-day">Current day</button>
-          <p id="history-hint">Read the fleet at the end of a recorded day.</p>
+          <p id="history-hint">Choose a fleet day. Leave Known on day blank to use the latest information, or enter a day on or after the fleet day.</p>
           <p id="history-error" class="notice error" data-testid="dashboard-history-error"
              role="alert" hidden></p>
         </form>

@@ -27,6 +27,7 @@ class Fixture:
         self.delay = 0.0
         self.slow_filters: dict[str, float] = {}
         self.slow_dates: dict[str, float] = {}
+        self.slow_knowledge: dict[str, float] = {}
         self.failed = False
         self.rejected = False
         self.requests: list[tuple[str, dict[str, list[str]]]] = []
@@ -51,6 +52,7 @@ class Fixture:
                 "overdue": index % 3 != 2,
                 "exploited": index % 3 == 0,
                 "via": ["current-root"] if index != 1 else [],
+                "accepted_until": None,
             }
             for index in range(65)
         ]
@@ -88,13 +90,20 @@ class Handler(BaseHTTPRequestHandler):
             return
         ecosystem = query.get("ecosystem", [""])[0]
         as_of = query.get("as_of", [""])[0]
+        known = query.get("known", [""])[0]
         if as_of and (not as_of.isdecimal() or not DAY - 10 <= int(as_of) <= DAY):
+            self.respond(422, b"{}", "application/json")
+            return
+        if known and (
+            not as_of or not known.isdecimal() or not int(as_of) <= int(known) <= DAY
+        ):
             self.respond(422, b"{}", "application/json")
             return
         time.sleep(
             fixture.delay
             + fixture.slow_filters.get(ecosystem, 0.0)
             + fixture.slow_dates.get(as_of, 0.0)
+            + fixture.slow_knowledge.get(known, 0.0)
         )
         if fixture.failed:
             self.respond(503, b"{}", "application/json")
@@ -122,12 +131,21 @@ class Handler(BaseHTTPRequestHandler):
                 rows = [
                     {
                         **row,
-                        "via": ["earlier-root", "worker"],
+                        "via": ["as-known-root"]
+                        if known
+                        else ["earlier-root", "worker"],
                         "exploited": False,
                         "overdue": int(as_of) > row["fix_by"],
                     }
                     for row in rows
                 ]
+                if known:
+                    rows = [
+                        {**row, "accepted_until": DAY + 10, "overdue": False}
+                        if row["deployment_id"] == "d-00"
+                        else row
+                        for row in rows
+                    ]
             limit = int(query.get("limit", ["100"])[0])
             payload = {"exposures": rows[:limit], "has_more": len(rows) > limit}
         self.respond(200, json.dumps(payload).encode(), "application/json")
@@ -404,6 +422,71 @@ class DashboardBrowserTest(unittest.TestCase):
         page.wait_for_timeout(500)
         self.expect(page.get_by_test_id("summary-day")).to_have_text(fast)
         self.expect(error).to_be_hidden()
+
+    def test_known_day_and_acceptance_survive_paging_refresh_and_retry(self):
+        page = self.page
+        self.open_fleet()
+        as_of = str(DAY - 1)
+        known = str(DAY)
+        history_field = page.get_by_test_id("dashboard-as-of")
+        knowledge_field = page.get_by_test_id("dashboard-known")
+        error = page.get_by_test_id("dashboard-history-error")
+        page.get_by_test_id("exposures-ecosystem").select_option("crane")
+        history_field.fill(as_of)
+        knowledge_field.fill(str(DAY - 2))
+        knowledge_field.press("Enter")
+        self.expect(error).to_contain_text("on or after")
+        self.expect(knowledge_field).to_be_focused()
+        knowledge_field.fill(str(DAY + 1))
+        knowledge_field.press("Enter")
+        self.expect(error).to_contain_text("outside the available history")
+        self.expect(knowledge_field).to_have_attribute("aria-invalid", "true")
+
+        self.fixture.slow_knowledge[as_of] = 0.35
+        knowledge_field.fill(as_of)
+        knowledge_field.press("Enter")
+        self.expect(page.locator("#loading-status")).to_be_visible()
+        knowledge_field.fill(known)
+        knowledge_field.press("Enter")
+        knowledge_label = page.get_by_test_id("dashboard-view-known")
+        self.expect(knowledge_label).to_have_text(f"Known through day {known}")
+        self.expect(page.locator("#list-caption")).to_have_text(
+            "Showing 50 of 58 · Crane"
+        )
+        row = page.get_by_test_id("exposure-d-00/A-0")
+        self.expect(row).to_contain_text("Fix-by day has passed")
+        self.expect(
+            page.get_by_test_id("exposure-d-00/A-0-accepted-until")
+        ).to_have_text(str(DAY + 10))
+        self.expect(page.get_by_test_id("exposure-d-00/A-0-state")).to_have_text("open")
+        self.assertIn(
+            ("/summary", {"as_of": [as_of], "known": [known]}), self.fixture.requests
+        )
+        self.assertIn(
+            (
+                "/exposures",
+                {
+                    "ecosystem": ["crane"],
+                    "limit": ["500"],
+                    "after": ["d-49/A-4"],
+                    "as_of": [as_of],
+                    "known": [known],
+                },
+            ),
+            self.fixture.requests,
+        )
+        self.fixture.failed = True
+        page.get_by_test_id("dashboard-refresh").click()
+        self.expect(page.locator("#snapshot-status")).to_contain_text("Out of date")
+        self.expect(knowledge_label).to_have_text(f"Known through day {known}")
+        self.fixture.failed = False
+        page.get_by_role("button", name="Retry").click()
+        self.expect(page.locator("#request-error")).to_be_hidden()
+        self.expect(knowledge_label).to_have_text(f"Known through day {known}")
+        page.get_by_test_id("dashboard-current-day").click()
+        self.ready()
+        self.expect(knowledge_field).to_have_value("")
+        self.expect(knowledge_label).to_be_hidden()
 
 
 if __name__ == "__main__":
