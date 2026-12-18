@@ -7,7 +7,7 @@ from threading import Barrier
 from cases import release, requirement, s1, s2
 
 
-def dense(http, *, restart=None):
+def dense(http, *, restart=None, compare_baseline=None):
     http.reset(s1.reset_body(deployments=300, teams=20))
     active = [f"p{index:03d}" for index in range(30)]
     for index in range(100):
@@ -38,35 +38,22 @@ def dense(http, *, restart=None):
         )
         s2.disclose(http, advisory)
     s1.read_summary(http, 0, 180_000, risk=48_600_000)
-    plan, peak = s2.raw_plan_race(
-        http, {"day": 1, "slots": 31}, "dense-dependency-plan"
-    )
-    result = json.loads(plan[1])["plan"]["upgrades"]
-    pairs = {(f"D{index}", package) for index in range(1, 301) for package in active}
-    shown = {(item["deployment_id"], item["package"]) for item in result}
-    s1.require(
-        shown == pairs and len(result) == len(pairs),
-        "full dense repair omitted or repeated an upgrade pair",
-    )
-    s1.require(
-        all(
-            item["version"] == "2.0" and item["ecosystem"] == "heron" for item in result
-        ),
-        "dense plan selected unexpected target",
-    )
-    print(
-        f"PASS dense dependency plan 9,000 upgrades and 50 identical replies, peak {peak:.3f}s",
-        flush=True,
-    )
+    if compare_baseline is not None:
+        snapshot = s1.good(
+            http.get(s1.EXPORT, None), 200, "dense starting-policy fixture export"
+        )
+        compare_baseline(snapshot, active)
+    plan = dependency_waves(http, active, "optimized")
     s2.scan(
-        http, "D1", [s2.installed(package, "2.0", "heron") for package in active], 2
+        http, "D1", [s2.installed(package, "2.0", "heron") for package in active], 3
     )
-    s1.read_summary(http, 2, 179_400, risk=48_438_000)
+    s1.read_summary(http, 3, 179_400, risk=48_438_000)
     s2.plan(http, 179, 0)
     for day, count, risk, overdue in (
         (0, 180_000, 48_600_000, 0),
         (1, 180_000, 48_600_000, 0),
-        (2, 179_400, 48_438_000, 0),
+        (2, 180_000, 48_600_000, 0),
+        (3, 179_400, 48_438_000, 0),
         (179, 179_400, 242_190_000, 179_400),
     ):
         s1.good(
@@ -118,7 +105,7 @@ def dense(http, *, restart=None):
             "POST",
             s1.PLAN,
             "ops",
-            {"day": 1, "slots": 31},
+            {"day": 2, "slots": 30},
             key="dense-dependency-plan",
         )
         == plan,
@@ -128,3 +115,37 @@ def dense(http, *, restart=None):
         f"PASS dense historical recovery; request peak {http.slowest:.3f}s, transfer peak {http.slowest_transfer:.3f}s",
         flush=True,
     )
+
+
+def dependency_waves(http, active, policy):
+    under, peak = s2.raw_plan_race(http, {"day": 1, "slots": 29}, "too-few-dense-slots")
+    s1.equal(
+        json.loads(under[1])["plan"]["upgrades"],
+        [],
+        "29 slots cannot close any dense exposure",
+    )
+    print(
+        f"PASS {policy} 29-slot empty plan with 50 identical replies, peak {peak:.3f}s",
+        flush=True,
+    )
+    plan, peak = s2.raw_plan_race(
+        http, {"day": 2, "slots": 30}, "dense-dependency-plan"
+    )
+    result = json.loads(plan[1])["plan"]["upgrades"]
+    pairs = {(f"D{index}", package) for index in range(1, 301) for package in active}
+    shown = {(item["deployment_id"], item["package"]) for item in result}
+    s1.require(
+        shown == pairs and len(result) == len(pairs),
+        "full dense repair omitted or repeated an upgrade pair",
+    )
+    s1.require(
+        all(
+            item["version"] == "2.0" and item["ecosystem"] == "heron" for item in result
+        ),
+        "dense plan selected unexpected target",
+    )
+    print(
+        f"PASS {policy} 30-slot dense plan 9,000 upgrades and 50 identical replies, peak {peak:.3f}s",
+        flush=True,
+    )
+    return plan
