@@ -388,6 +388,12 @@ class PlannerTest(unittest.TestCase):
                 [upgrade("a", "2.0.0", package="unflagged")],
             )
 
+    def test_waiting_cost_counts_fix_by_crossings_on_a_common_scale(self):
+        self.assertEqual(planner._projected_loss(10, 100, 10, 1, 1), 100)
+        self.assertEqual(planner._projected_loss(10, 100, 10, 1, 2), 300)
+        self.assertEqual(planner._projected_loss(10, 100, 10, 2, 2), 800)
+        self.assertEqual(planner._projected_loss(10, 100, 10, 2, 4), 1000)
+
     def test_exploit_incidence_uses_time_at_risk_in_each_age_band(self):
         observations = [
             {"published_day": 0, "exploited_day": 2},

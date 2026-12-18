@@ -333,12 +333,13 @@ def _fix_by(day, severity):
     return day + 180
 
 
-def _projected_loss(day, daily_weight, fix_by, duration):
-    if duration == 1:
-        return daily_weight * (5 if day > fix_by else 1)
-    late = max(0, day + duration - max(day, fix_by + 1))
+def _projected_loss(day, daily_weight, fix_by, duration, delay):
+    horizon = max(duration, delay)
+    late = max(0, day + horizon - max(day, fix_by + 1))
+    # Put each deployment's forecast on the same scale before grouping.
+    projected = daily_weight * duration * (horizon + 4 * late) // horizon
     today = daily_weight * (5 if day > fix_by else 1)
-    return daily_weight * (duration + 4 * late) + today * duration
+    return projected + today * duration if duration > 1 else projected
 
 
 def _options(day, key, pair, duration, delay, incidence):
@@ -349,10 +350,14 @@ def _options(day, key, pair, duration, delay, incidence):
         fix_by = pair.exposures.get(advisory_id)
         if fix_by is None:
             loss = _projected_loss(
-                day, advisory.daily_weight, _fix_by(day, advisory.severity), duration
+                day,
+                advisory.daily_weight,
+                _fix_by(day, advisory.severity),
+                duration,
+                delay,
             )
         else:
-            loss = _projected_loss(day, advisory.daily_weight, fix_by, duration)
+            loss = _projected_loss(day, advisory.daily_weight, fix_by, duration, delay)
         if incidence is not None:
             scale = incidence.scale
             if advisory.daily_weight == advisory.severity:
