@@ -18,6 +18,8 @@ from threading import Lock, Semaphore, Thread
 from time import monotonic
 from typing import Any
 
+import historical
+import provenance
 from validation import (
     affected,
     canonical_version,
@@ -28,7 +30,8 @@ from validation import (
     package_ecosystem,
 )
 
-SCHEMA = """
+SCHEMA = (
+    """
 CREATE TABLE IF NOT EXISTS clock (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     day TEXT NOT NULL
@@ -63,8 +66,11 @@ CREATE TABLE IF NOT EXISTS releases (
     version TEXT NOT NULL,
     day TEXT NOT NULL,
     yanked_day TEXT,
+    requires TEXT NOT NULL CHECK (json_valid(requires) AND json_type(requires) = 'array'),
     PRIMARY KEY (ecosystem, package, version_identity)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS releases_with_requirements
+    ON releases (ecosystem, package, version_identity) WHERE requires <> '[]';
 CREATE TABLE IF NOT EXISTS running (
     deployment_id TEXT NOT NULL REFERENCES deployments,
     ecosystem TEXT NOT NULL,
@@ -163,9 +169,11 @@ CREATE TABLE IF NOT EXISTS responses (
     PRIMARY KEY (role, subject, request_key)
 ) STRICT, WITHOUT ROWID;
 """
+    + historical.SCHEMA
+)
 
 
-TABLES = {
+STAGE_2_TABLES = {
     "clock": 2,
     "teams": 1,
     "callers": 5,
@@ -180,13 +188,15 @@ TABLES = {
     "plans": 3,
     "responses": 7,
 }
-STATE_FORMAT = "exposure-stage-2-v1"
+TABLES = {**STAGE_2_TABLES, "releases": 7, "history_bounds": 2, "risk_history": 2}
+STATE_FORMAT = "exposure-stage-3-v1"
+STAGE_2_FORMAT = "exposure-stage-2-v1"
 LEGACY_FORMAT = "exposure-stage-1-v1"
 LEGACY_TABLES = {
     name: {"releases": 3, "running": 3, "advisories": 7, "open_exposures": 4}.get(
         name, width
     )
-    for name, width in TABLES.items()
+    for name, width in STAGE_2_TABLES.items()
     if name != "freezes"
 }
 
@@ -219,6 +229,7 @@ class Store:
             self.anchor.execute("PRAGMA journal_mode = WAL")
             self.anchor.executescript(SCHEMA)
             self.anchor.execute("INSERT OR IGNORE INTO clock VALUES (1, '0')")
+            self.anchor.execute("INSERT OR IGNORE INTO history_bounds VALUES (1, '0')")
             self.anchor.execute("INSERT OR IGNORE INTO state_generation VALUES (1, 0)")
             self.export_queries = {name: self.export_query(name) for name in TABLES}
             if not self.anchor.execute(
@@ -341,6 +352,7 @@ class Store:
         with self.transaction(write=True) as db:
             clear(db)
             db.execute("INSERT INTO clock VALUES (1, '0')")
+            db.execute("INSERT INTO history_bounds VALUES (1, '0')")
             db.executemany(
                 "INSERT INTO teams VALUES (?)",
                 [(team["team_id"],) for team in body["teams"]],
@@ -417,12 +429,16 @@ def validated_snapshot(body):
     if (
         type(body) is not dict
         or body.keys() != {"format", "sha256", "state"}
-        or body["format"] not in (STATE_FORMAT, LEGACY_FORMAT)
+        or body["format"] not in (STATE_FORMAT, STAGE_2_FORMAT, LEGACY_FORMAT)
     ):
         invalid("The import document has an unsupported format.")
     state, checksum = body["state"], body["sha256"]
-    legacy = body["format"] == LEGACY_FORMAT
-    tables = LEGACY_TABLES if legacy else TABLES
+    source = body["format"]
+    tables = {
+        STATE_FORMAT: TABLES,
+        STAGE_2_FORMAT: STAGE_2_TABLES,
+        LEGACY_FORMAT: LEGACY_TABLES,
+    }[source]
     if type(state) is str:
         unpacked = zlib.decompress(base64.b64decode(state, validate=True))
         digest = hashlib.sha256(unpacked).hexdigest()
@@ -452,7 +468,21 @@ def validated_snapshot(body):
         or not decimal_day(state["clock"][0][1])
     ):
         invalid("The import document contains an invalid day.")
-    return migrate_legacy_state(state) if legacy else state
+    if source == LEGACY_FORMAT:
+        state = migrate_legacy_state(state)
+    if source != STATE_FORMAT:
+        state["releases"] = [(*row, "[]") for row in state["releases"]]
+        floor = state["clock"][0][1] if source == STAGE_2_FORMAT else "0"
+        state["history_bounds"] = [(1, floor)]
+        state["risk_history"] = []
+    if (
+        len(state["history_bounds"]) != 1
+        or state["history_bounds"][0][0] != 1
+        or not decimal_day(state["history_bounds"][0][1])
+        or int(state["history_bounds"][0][1]) > int(state["clock"][0][1])
+    ):
+        invalid("The import document contains an invalid history floor.")
+    return state
 
 
 def migrate_legacy_state(state):
@@ -591,11 +621,19 @@ def publish_release(db, body, _resource):
         (ecosystem, package, identity),
     ).fetchone():
         conflict("already_released", "That package version has already been released.")
+    requires = body.get("requires", [])
     db.execute(
-        "INSERT INTO releases VALUES (?, ?, ?, ?, ?, NULL)",
-        (ecosystem, package, identity, body["version"], str(body["day"])),
+        "INSERT INTO releases VALUES (?, ?, ?, ?, ?, NULL, ?)",
+        (
+            ecosystem,
+            package,
+            identity,
+            body["version"],
+            str(body["day"]),
+            json_text(requires),
+        ),
     )
-    return 201, {"release": {**body, "ecosystem": ecosystem}}
+    return 201, {"release": {**body, "ecosystem": ecosystem, "requires": requires}}
 
 
 def release_identity(body):
@@ -895,7 +933,7 @@ def change(db, body, deployment):
     }
 
 
-def exposure_response(row, day):
+def exposure_response(row, day, via):
     (
         deployment_id,
         advisory_id,
@@ -917,40 +955,87 @@ def exposure_response(row, day):
         "fix_by": fix_by,
         "exploited": bool(exploited),
         "overdue": day > fix_by,
+        "via": via,
     }
 
 
-def exposure_page(db, deployment_id, team_id, limit, after, ecosystem):
-    conditions, params = [], []
+def exposure_page(db, deployment_id, team_id, limit, after, ecosystem, as_of=None):
+    current = current_day(db)
+    historical_view = as_of is not None and as_of < current
+    day = current if as_of is None else as_of
+    conditions, params = [], {"day": str(day), "count": limit + 1}
     if deployment_id is not None:
-        conditions.append("e.deployment_id = ?")
-        params.append(deployment_id)
+        conditions.append("e.deployment_id = :deployment")
+        params["deployment"] = deployment_id
     if team_id is not None:
         conditions.append(
-            "e.deployment_id IN (SELECT deployment_id FROM deployments WHERE team_id = ?)"
+            "e.deployment_id IN (SELECT deployment_id FROM deployments WHERE team_id = :team)"
         )
-        params.append(team_id)
+        params["team"] = team_id
     if after is not None:
-        conditions.append("(e.deployment_id, e.advisory_id) > (?, ?)")
-        params.extend(after)
+        conditions.append(
+            "(e.deployment_id, e.advisory_id) > (:after_deployment, :after_advisory)"
+        )
+        params["after_deployment"], params["after_advisory"] = after
     if ecosystem is not None:
-        conditions.append("e.ecosystem = ?")
-        params.append(ecosystem)
-    where = "WHERE " + " AND ".join(conditions) if conditions else ""
-    params.append(limit + 1)
-    rows = db.execute(
-        f"{EXPOSURE_QUERY} {where} ORDER BY e.deployment_id, e.advisory_id LIMIT ?",
-        params,
-    ).fetchall()
-    day = current_day(db)
+        conditions.append(
+            "a.ecosystem = :ecosystem"
+            if historical_view
+            else "e.ecosystem = :ecosystem"
+        )
+        params["ecosystem"] = ecosystem
+    if historical_view:
+        entries = historical.exposure_rows(db, conditions, params)
+        deployment_ids = {row[0] for row in entries[:limit]}
+        packages = {
+            deployment: {
+                (row["ecosystem"], row["package"]): row["version"]
+                for row in historical.latest_scan(db, deployment, str(day))[1]
+            }
+            for deployment in deployment_ids
+        }
+        sources = provenance.historical_sources(db, packages)
+        rows = [
+            (*entry[:4], packages[entry[0]][(entry[2], entry[3])], *entry[4:])
+            for entry in entries[:limit]
+        ]
+    else:
+        where = "WHERE " + " AND ".join(conditions) if conditions else ""
+        entries = db.execute(
+            f"{EXPOSURE_QUERY} {where} ORDER BY e.deployment_id, e.advisory_id LIMIT :count",
+            params,
+        ).fetchall()
+        rows = entries[:limit]
+        sources = provenance.current_sources(db, {row[0] for row in rows})
     return {
-        "exposures": [exposure_response(row, day) for row in rows[:limit]],
-        "has_more": len(rows) > limit,
+        "exposures": [
+            exposure_response(
+                row, day, sources.get(row[0], {}).get((row[2], row[3]), [row[3]])
+            )
+            for row in rows
+        ],
+        "has_more": len(entries) > limit,
     }
 
 
-def summary(db):
-    day = str(current_day(db))
+def summary(db, as_of=None):
+    current = current_day(db)
+    if as_of is not None and as_of < current:
+        totals = {
+            "day": as_of,
+            "open_exposures": 0,
+            "overdue": 0,
+            "exploited_open": 0,
+            "risk": 0,
+        }
+        for fix_by, count, exploited, risk in historical.risk_buckets(db, str(as_of)):
+            overdue = as_of > int(fix_by)
+            totals["open_exposures"] += count
+            totals["overdue"] += count if overdue else 0
+            totals["exploited_open"] += exploited
+            totals["risk"] += risk * (5 if overdue else 1)
+        return totals
+    day = str(current)
     row = db.execute(
         """
         SELECT COALESCE(SUM(open_count), 0) AS open_exposures, COALESCE(SUM(overdue * open_count), 0) AS overdue,
@@ -992,9 +1077,11 @@ def plan(db, body, _resource, policy):
             "package": package,
             "version": version,
             "day": int(released),
+            "yanked_day": day_or_none(yanked),
+            "requires": json.loads(requires) if requires != "[]" else [],
         }
-        for ecosystem, package, version, released in db.execute(
-            "SELECT ecosystem, package, version, day FROM releases WHERE yanked_day IS NULL ORDER BY ecosystem, package, version"
+        for ecosystem, package, version, released, yanked, requires in db.execute(
+            "SELECT ecosystem, package, version, day, yanked_day, requires FROM releases ORDER BY ecosystem, package, version"
         )
     ]
     advisories = [

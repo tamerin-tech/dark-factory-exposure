@@ -1,4 +1,4 @@
-"""HTTP entry point for the Stage 2 exposure API and dashboard."""
+"""HTTP entry point for the Stage 3 exposure API and dashboard."""
 
 import os
 import re
@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
 import store
+from historical import archive_risk, check_day, deployment_at_day
 import validation
 from validation import ApiError, conflict, invalid, json_text, not_found
 
@@ -27,16 +28,17 @@ def get_advisory(_db, _params, advisory, _caller):
     return {"advisory": store.advisory_response(advisory)}
 
 
-def get_deployment(db, _params, deployment, _caller):
-    return {
-        "deployment": store.deployment_response(
-            deployment, store.deployment_packages(db, deployment["deployment_id"])
-        )
-    }
+def get_deployment(db, query, deployment, _caller):
+    day = as_of_day(db, query)
+    if day is not None and day < store.current_day(db):
+        deployment, packages = deployment_at_day(db, deployment, str(day))
+    else:
+        packages = store.deployment_packages(db, deployment["deployment_id"])
+    return {"deployment": store.deployment_response(deployment, packages)}
 
 
-def get_summary(db, _params, _resource, _caller):
-    return store.summary(db)
+def get_summary(db, query, _resource, _caller):
+    return store.summary(db, as_of_day(db, query))
 
 
 def get_exposures(db, query, _resource, caller):
@@ -61,7 +63,20 @@ def get_exposures(db, query, _resource, caller):
     ecosystem = query_value(query, "ecosystem")
     if ecosystem is not None:
         validation.ecosystem_name(ecosystem)
-    return store.exposure_page(db, deployment_id, team_id, limit, after, ecosystem)
+    return store.exposure_page(
+        db, deployment_id, team_id, limit, after, ecosystem, as_of_day(db, query)
+    )
+
+
+def as_of_day(db, query):
+    value = query_value(query, "as_of")
+    if value is None:
+        return None
+    if not re.fullmatch(r"[0-9]+", value):
+        invalid("as_of must be a nonnegative integer day.")
+    requested = int(value)
+    check_day(db, requested, store.current_day(db))
+    return requested
 
 
 def query_value(query, parameter, default=None):
@@ -75,7 +90,7 @@ def query_value(query, parameter, default=None):
 
 ROUTES = (
     Route("POST", r"/releases", ("feed",), store.publish_release, validation.release),
-    Route("POST", r"/yanks", ("feed",), store.yank, validation.release),
+    Route("POST", r"/yanks", ("feed",), store.yank, validation.yank),
     Route("POST", r"/freezes", ("ops", "team"), store.freeze, validation.freeze),
     Route(
         "POST", r"/advisories", ("feed",), store.publish_advisory, validation.advisory
@@ -349,10 +364,13 @@ class ExposureHandler(BaseHTTPRequestHandler):
 
         db.execute("SAVEPOINT operation")
         try:
-            if body["day"] < store.current_day(db):
+            current = store.current_day(db)
+            if body["day"] < current:
                 conflict(
                     "stale_time", "The request day precedes the highest accepted day."
                 )
+            if body["day"] > current:
+                archive_risk(db, current)
             if route.action is store.plan:
                 status, response = route.action(db, body, resource, self.server.policy)
             elif route.action is store.freeze:

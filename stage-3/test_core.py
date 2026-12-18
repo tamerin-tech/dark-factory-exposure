@@ -1,4 +1,4 @@
-"""Tests for Stage 2 HTTP behavior and durable state transfer."""
+"""Tests for Stage 3 HTTP behavior and durable state transfer."""
 
 import base64
 import http.client
@@ -15,7 +15,14 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from app import ExposureServer
-from store import LEGACY_FORMAT, LEGACY_TABLES, Store, fingerprint
+from store import (
+    LEGACY_FORMAT,
+    LEGACY_TABLES,
+    STAGE_2_FORMAT,
+    STAGE_2_TABLES,
+    Store,
+    fingerprint,
+)
 from validation import json_text
 
 
@@ -239,6 +246,7 @@ class CoreTest(unittest.TestCase):
                         "fix_by": 9,
                         "exploited": True,
                         "overdue": True,
+                        "via": ["library"],
                     }
                 ],
             },
@@ -352,7 +360,7 @@ class CoreTest(unittest.TestCase):
 
         with ThreadPoolExecutor(max_workers=50) as pool:
             replies = list(pool.map(replay, range(50)))
-        expected = (201, {"release": {**body, "ecosystem": "plain"}})
+        expected = (201, {"release": {**body, "ecosystem": "plain", "requires": []}})
         self.assertTrue(all(reply == expected for reply in replies))
         self.error(409, "already_released", "feed", "/releases", body)
 
@@ -424,7 +432,10 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(snapshot["day"], body["day"])
         self.assertEqual(snapshot["slots"], body["slots"])
         self.assertIn(running, snapshot["deployments"])
-        self.assertEqual(snapshot["exposures"], [exposure])
+        self.assertEqual(
+            snapshot["exposures"],
+            [{key: value for key, value in exposure.items() if key != "via"}],
+        )
         self.assertEqual(snapshot["freezes"], [])
         self.assertEqual(
             self.expect(200, "ops", "/deployments/d:a")["deployment"], running
@@ -445,7 +456,8 @@ class CoreTest(unittest.TestCase):
             entry = {"ecosystem": ecosystem, "package": "library"}
             body = {**entry, "version": released, "day": 0}
             self.assertEqual(
-                self.expect(201, "feed", "/releases", body), {"release": body}
+                self.expect(201, "feed", "/releases", body),
+                {"release": {**body, "requires": []}},
             )
             self.error(
                 409,
@@ -569,7 +581,23 @@ class CoreTest(unittest.TestCase):
         planner_input = chooser.call_args.kwargs
         self.assertEqual(planner_input["freezes"], [freeze])
         self.assertEqual(
-            planner_input["releases"], [{**package, "version": "1", "day": 0}]
+            planner_input["releases"],
+            [
+                {
+                    **package,
+                    "version": "1",
+                    "day": 0,
+                    "yanked_day": None,
+                    "requires": [],
+                },
+                {
+                    **package,
+                    "version": "2.0",
+                    "day": 0,
+                    "yanked_day": 1,
+                    "requires": [],
+                },
+            ],
         )
         self.assertEqual(planner_input["exposures"][0]["ecosystem"], "heron")
 
@@ -659,7 +687,264 @@ class CoreTest(unittest.TestCase):
             ("plain", "1.0.0", 9),
         )
         self.assertEqual(self.expect(200, "ops", "/summary")["day"], 9)
+        self.assertEqual(self.expect(200, "ops", "/summary?as_of=3")["risk"], 180)
+        self.assertEqual(
+            self.expect(200, "north", "/exposures?as_of=3")["exposures"][0]["via"],
+            ["library"],
+        )
         self.error(409, "already_released", "feed", "/releases", {**release, "day": 9})
+
+    def test_requirements_use_canonical_installed_releases_and_top_level_paths(self):
+        def requirement(package, floor=None, cap=None):
+            return {"package": package, "range": {"introduced": floor, "fixed": cap}}
+
+        def released(package, version="1.0.0", **fields):
+            return {
+                "ecosystem": "wren",
+                "package": package,
+                "version": version,
+                "day": 0,
+                **fields,
+            }
+
+        body = released(
+            "api",
+            "1.0.0+released",
+            requires=[requirement("library", "9.0.0"), requirement("helper")],
+        )
+        self.assertEqual(self.expect(201, "feed", "/releases", body), {"release": body})
+        for malformed in (
+            [requirement("bad", "1.0.0+one", "1.0.0+two")],
+            [requirement("api")],
+            [requirement("library"), requirement("library")],
+            [requirement(f"pkg{index}") for index in range(11)],
+            [{"package": "library", "range": {"introduced": None}}],
+            [{**requirement("library"), "ecosystem": "heron"}],
+        ):
+            self.error(
+                422,
+                "validation_failed",
+                "feed",
+                "/releases",
+                {**body, "requires": malformed},
+            )
+        self.error(422, "validation_failed", "feed", "/yanks", body)
+        for release in (
+            released("helper", requires=[requirement("library")]),
+            released("worker", requires=[requirement("library")]),
+            released("library"),
+            released("ring-a", requires=[requirement("ring-b")]),
+            released("ring-b", requires=[requirement("ring-a")]),
+            released("api", "2.0.0"),
+        ):
+            self.expect(201, "feed", "/releases", release)
+        for package in ("library", "ring-a"):
+            self.expect(
+                201,
+                "feed",
+                "/advisories",
+                {
+                    "ecosystem": "wren",
+                    "package": package,
+                    "advisory_id": package,
+                    "day": 1,
+                    "severity": 90,
+                    "likelihood": 1,
+                    "ranges": [{"introduced": None, "fixed": "2.0.0"}],
+                },
+            )
+
+        def scan(versions, day):
+            self.expect(
+                200,
+                "scanner",
+                "/deployments/d:a/scans",
+                {
+                    "day": day,
+                    "packages": [
+                        {"ecosystem": "wren", "package": package, "version": version}
+                        for package, version in versions.items()
+                    ],
+                },
+            )
+
+        packages = dict.fromkeys(
+            ("helper", "worker", "library", "ring-a", "ring-b"), "1.0.0"
+        )
+        scan({**packages, "api": "1.0.0+inventory"}, 1)
+        self.expect(
+            200,
+            "feed",
+            "/yanks",
+            {"ecosystem": "wren", "package": "api", "version": "1.0.0", "day": 2},
+        )
+        first = self.expect(200, "north", "/exposures?ecosystem=wren")["exposures"]
+        self.assertEqual(
+            [(row["package"], row["via"]) for row in first],
+            [("library", ["api", "worker"]), ("ring-a", [])],
+        )
+        scan({"library": "1.0.0+latest", "api": "2.0.0"}, 3)
+        current = self.expect(200, "north", "/exposures")["exposures"]
+        self.assertEqual(
+            [(row["version"], row["via"]) for row in current],
+            [("1.0.0+latest", ["library"])],
+        )
+        past = self.expect(
+            200,
+            "north",
+            "/exposures?as_of=2&deployment_id=d:a&ecosystem=wren&limit=1&after=d:a%2Flibrary",
+        )
+        self.assertEqual(past, {"exposures": [first[1]], "has_more": False})
+        self.assertEqual(
+            self.expect(200, "north", "/exposures?as_of=2")["exposures"], first
+        )
+
+    def test_history_uses_end_of_day_intervals_and_survives_restart_and_transfer(self):
+        for version in ("1.0.0", "1.9.0", "1.10.0"):
+            self.release(version)
+        self.publish("A", 95, 1)
+        self.scan("d:a", "1.0.0", 2)
+        self.scan("d:a", "1.9.0", 2)
+        self.expect(
+            200, "ops", "/deployments/d:a/changes", {"day": 3, "criticality": 3}
+        )
+        self.expect(200, "ops", "/deployments/d:a/changes", {"day": 3, "windows": [4]})
+        self.expect(200, "feed", "/advisories/A/exploited", {"day": 4})
+        self.scan("d:a", "1.10.0", 14)
+        self.scan("d:a", "1.0.0", 14)
+        self.scan("d:a", "1.10.0", 14)
+        self.scan("d:a", "1.0.0", 20)
+        self.error(422, "validation_failed", "ops", "/summary?as_of=21")
+        self.error(422, "validation_failed", "ops", "/summary?as_of=1&as_of=2")
+        self.error(404, "not_found", "south", "/deployments/d:a?as_of=-1")
+        for query, expected in (
+            ("limit=0&as_of=-1", "limit"),
+            ("after=x&as_of=-1", "after"),
+        ):
+            error = self.expect(422, "ops", f"/exposures?{query}")["error"]
+            self.assertIn(expected, error["message"])
+
+        for day, count, overdue, exploited, risk in (
+            (0, 0, 0, 0, 0),
+            (2, 1, 0, 0, 190),
+            (3, 1, 0, 0, 285),
+            (4, 1, 0, 1, 2850),
+            (9, 1, 0, 1, 2850),
+            (10, 1, 1, 1, 14250),
+            (14, 0, 0, 0, 0),
+            (19, 0, 0, 0, 0),
+            (20, 1, 0, 1, 2850),
+        ):
+            self.assertEqual(
+                self.expect(200, "ops", f"/summary?as_of={day}"),
+                {
+                    "day": day,
+                    "open_exposures": count,
+                    "overdue": overdue,
+                    "exploited_open": exploited,
+                    "risk": risk,
+                },
+            )
+            rows = self.expect(200, "north", f"/exposures?as_of={day}")["exposures"]
+            self.assertEqual(len(rows), count)
+            if rows:
+                self.assertEqual(
+                    (rows[0]["exploited"], rows[0]["overdue"]),
+                    (bool(exploited), bool(overdue)),
+                )
+                self.assertEqual(rows[0]["opened_day"], 20 if day == 20 else 2)
+
+        path = "/deployments/d:a?as_of=3"
+        answer = self.expect(200, "north", path)
+        deployment = answer["deployment"]
+        self.assertEqual(
+            (
+                deployment["criticality"],
+                deployment["windows"],
+                deployment["last_scan_day"],
+            ),
+            (3, [4], 2),
+        )
+        self.assertEqual(
+            deployment["packages"],
+            [{"ecosystem": "plain", "package": "library", "version": "1.9.0"}],
+        )
+        self.assertIsNone(
+            self.expect(200, "north", "/deployments/d:a?as_of=0")["deployment"][
+                "last_scan_day"
+            ]
+        )
+        snapshot = self.expect(200, None, "/_test/export")
+        self.service.close()
+        self.service = RunningService(self.path)
+        self.assertEqual(self.expect(200, "north", path), answer)
+        self.assertEqual(self.service.ask("/_test/import", snapshot), (204, None))
+        self.assertEqual(self.expect(200, "north", path), answer)
+        self.assertEqual(self.expect(200, "ops", "/summary?as_of=10")["risk"], 14250)
+
+    def test_stage_two_import_preserves_history_floor_and_completed_response_bytes(
+        self,
+    ):
+        body = {"ecosystem": "heron", "package": "library", "version": "1.0", "day": 8}
+        self.expect(201, "feed", "/releases", body, key="old-heron")
+        self.expect(
+            200,
+            "scanner",
+            "/deployments/d:a/scans",
+            {
+                "day": 8,
+                "packages": [
+                    {
+                        "ecosystem": "heron",
+                        "package": "library",
+                        "version": "1",
+                    }
+                ],
+            },
+        )
+        native = self.expect(200, None, "/_test/export")
+        state = json.loads(zlib.decompress(base64.b64decode(native["state"])))
+        previous = {name: state[name] for name in STAGE_2_TABLES}
+        previous["releases"] = [row[:-1] for row in previous["releases"]]
+        response = json_text({"release": body})
+        for row in previous["responses"]:
+            if row[3] == "/releases":
+                row[6] = response
+        encoded = json_text(previous)
+        legacy = {
+            "format": STAGE_2_FORMAT,
+            "sha256": fingerprint(encoded),
+            "state": previous,
+        }
+        self.assertEqual(self.service.ask("/_test/import", legacy), (204, None))
+
+        def check_transfer():
+            for endpoint in ("/summary", "/exposures", "/deployments/d:a"):
+                self.error(422, "validation_failed", "ops", f"{endpoint}?as_of=7")
+            self.assertEqual(
+                self.expect(200, "north", "/deployments/d:a?as_of=8")["deployment"][
+                    "packages"
+                ],
+                [
+                    {"ecosystem": "heron", "package": "library", "version": "1"},
+                ],
+            )
+            self.assertEqual(
+                self.service.ask(
+                    "/releases",
+                    body,
+                    bearer=self.bearers["feed"],
+                    key="old-heron",
+                    raw=True,
+                ),
+                (201, response.encode()),
+            )
+
+        check_transfer()
+        self.expect(201, "feed", "/releases", {**body, "version": "2", "day": 12})
+        snapshot = self.expect(200, None, "/_test/export")
+        self.assertEqual(self.service.ask("/_test/import", snapshot), (204, None))
+        check_transfer()
 
 
 if __name__ == "__main__":

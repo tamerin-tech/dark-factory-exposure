@@ -138,10 +138,42 @@ def reset(body):
     distinct(deployments, "deployment ids")
 
 
-def release(body):
-    fields(body, ("day", "package", "version"), ("ecosystem",))
+def release_identity(body):
     matching_string(body["package"], "package", PACKAGE)
     checked_version(package_ecosystem(body), body["version"])
+
+
+def yank(body):
+    fields(body, ("day", "package", "version"), ("ecosystem",))
+    release_identity(body)
+
+
+def release(body):
+    fields(body, ("day", "package", "version"), ("ecosystem", "requires"))
+    release_identity(body)
+    ecosystem = package_ecosystem(body)
+    requirements = body.get("requires", [])
+    array(requirements, "requires", 0, 10)
+    packages = []
+    for requirement in requirements:
+        fields(requirement, ("package", "range"))
+        package = requirement["package"]
+        matching_string(package, "package", PACKAGE)
+        if package == body["package"]:
+            invalid("A release cannot require its own package.")
+        version_range(ecosystem, requirement["range"])
+        packages.append(package)
+    distinct(packages, "required packages")
+
+
+def version_range(ecosystem, bounds):
+    fields(bounds, ("introduced", "fixed"))
+    introduced, fixed = (
+        checked_version(ecosystem, bounds[name]) if bounds[name] is not None else None
+        for name in ("introduced", "fixed")
+    )
+    if introduced is not None and fixed is not None and introduced >= fixed:
+        invalid("An introduced version must precede its fixed version.")
 
 
 def advisory(body):
@@ -157,15 +189,7 @@ def advisory(body):
     integer(body["likelihood"], "likelihood", 0, 1_000)
     array(body["ranges"], "ranges", 1, 10)
     for bounds in body["ranges"]:
-        fields(bounds, ("introduced", "fixed"))
-        introduced, fixed = (
-            checked_version(ecosystem, bounds[name])
-            if bounds[name] is not None
-            else None
-            for name in ("introduced", "fixed")
-        )
-        if introduced is not None and fixed is not None and introduced >= fixed:
-            invalid("An introduced version must precede its fixed version.")
+        version_range(ecosystem, bounds)
 
 
 def exploited(body):
