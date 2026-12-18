@@ -1,4 +1,4 @@
-"""Load a disposable Stage 2 fleet into the service on this container's loopback."""
+"""Load a disposable fleet with dependency ancestry and historical changes."""
 
 import argparse
 import json
@@ -83,15 +83,55 @@ def load(port: int) -> str:
             "feed",
         )
         installed.append({**named, "version": scanned})
+    web = {"ecosystem": "wren", "package": "web-frontend", "version": "1.0.0"}
+    worker = {"ecosystem": "wren", "package": "report-worker", "version": "1.0.0"}
+    for client in (web, worker):
+        post(
+            "/releases",
+            {
+                **client,
+                "day": 0,
+                "requires": [
+                    {
+                        "package": "request-client",
+                        "range": {"introduced": "1.8.0-rc.2", "fixed": "1.8.0"},
+                    }
+                ],
+            },
+            201,
+            "feed",
+        )
+    post(
+        "/releases",
+        {
+            **web,
+            "version": "2.0.0",
+            "day": 0,
+            "requires": [
+                {
+                    "package": "request-client",
+                    "range": {"introduced": "1.8.0", "fixed": None},
+                }
+            ],
+        },
+        201,
+        "feed",
+    )
     for deployment in deployments:
         deployment_id = deployment["deployment_id"]
         post(
             f"/deployments/{deployment_id}/scans",
-            {"packages": installed, "day": 0},
+            {"packages": [*installed, web], "day": 0},
             200,
             "scanner",
         )
     post("/advisories/EX-wren/exploited", {"day": 3}, 200, "feed")
+    post(
+        "/deployments/central-01/scans",
+        {"packages": [*installed, worker], "day": 8},
+        200,
+        "scanner",
+    )
     post(
         f"/deployments/{deployments[0]['deployment_id']}/changes",
         {"criticality": 5, "day": 14},
@@ -111,6 +151,9 @@ def main():
     credential = load(port)
     print(f"Dashboard  http://127.0.0.1:{args.dashboard_port or port}/dashboard")
     print(f"Ops token  {credential}")
+    print(
+        "History    Select Wren and view day 2 to compare central-01 with the current fleet."
+    )
 
 
 if __name__ == "__main__":

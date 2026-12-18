@@ -1,9 +1,10 @@
-"""Select legal Stage 2 upgrades from one consistent service snapshot."""
+"""Select legal upgrades from one consistent service snapshot."""
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
 
+from dependency_solver import Deployment, ReleaseCatalog, available_on
 from versioning import version_key
 
 
@@ -186,7 +187,16 @@ def _availability(day, deployment, freezes, forecast):
     return mask
 
 
-def _pairs(day, deployments, releases, advisories, exposures, freezes, forecast):
+def _pairs(
+    day,
+    deployments,
+    releases,
+    advisories,
+    exposures,
+    freezes,
+    forecast,
+    include_support=False,
+):
     freeze_dates: dict[str, list[tuple[int, int]]] = defaultdict(list)
     for row in freezes:
         if row["until"] >= day and row["from"] <= day + _WEEK:
@@ -205,7 +215,7 @@ def _pairs(day, deployments, releases, advisories, exposures, freezes, forecast)
     advisory_rows: dict[_Package, list[dict]] = defaultdict(list)
     for row in releases:
         package = _package(row)
-        if package in packages and row["day"] <= day:
+        if package in packages and available_on(row, day):
             release_rows[package].append(row["version"])
     for row in advisories:
         package = _package(row)
@@ -214,7 +224,7 @@ def _pairs(day, deployments, releases, advisories, exposures, freezes, forecast)
     catalogs = {
         package: _catalog(day, package[0], versions, advisory_rows[package])
         for package, versions in release_rows.items()
-        if forecast or package in advisory_rows
+        if forecast or include_support or package in advisory_rows
     }
     pairs: dict[_PairKey, _Pair] = {}
     for deployment, available, wait in eligible:
@@ -635,7 +645,7 @@ def _add_spare_groups(choices, inventory, pairs, slots):
         choices.extend(groups[group])
 
 
-def _valid(choices, pairs, slots, inventory):
+def _valid(choices, pairs, slots, inventory, *, check_fill=True):
     selected = {pick.pair for pick in choices}
     if len(selected) != len(choices):
         return False
@@ -651,7 +661,134 @@ def _valid(choices, pairs, slots, inventory):
         else:
             shared.add((ecosystem, package, pair.catalog.keys[pick.target]))
     cost = ordinary + len(shared)
-    return cost <= slots and (cost == slots or not pairs.keys() - selected)
+    return cost <= slots and (
+        not check_fill or cost == slots or not pairs.keys() - selected
+    )
+
+
+class _DeploymentPlans:
+    def __init__(self, slots, deployments, catalog):
+        self.slots = slots
+        self.catalog = catalog
+        self.packages = {row["deployment_id"]: row["packages"] for row in deployments}
+        self.installations: dict[str, Deployment] = {}
+        self.planned: dict[str, dict[_Package, int]] = defaultdict(dict)
+        self.paid: set[_Group] = set()
+        self.choices: list[_Choice] = []
+
+    def installation(self, deployment: str) -> Deployment:
+        if deployment not in self.installations:
+            self.installations[deployment] = self.catalog.deployment(
+                self.packages[deployment]
+            )
+        return self.installations[deployment]
+
+    def choice(self, key: _PairKey) -> int | None:
+        return self.planned[key[0]].get(key[1:])
+
+    def add(self, pick: _Choice) -> None:
+        self.choices.append(pick)
+        self.planned[pick.pair[0]][pick.pair[1:]] = pick.target
+        self.paid.add(pick.group())
+
+    def can_add(self, pick: _Choice) -> bool:
+        if pick.group() not in self.paid and len(self.paid) >= self.slots:
+            return False
+        deployment = pick.pair[0]
+        return self.installation(deployment).can_add(
+            self.planned[deployment], pick.pair[1:], pick.target
+        )
+
+    def complete(self, key: _PairKey, targets) -> dict[_Package, int] | None:
+        deployment = key[0]
+
+        def price(package: _Package, target: int) -> int:
+            return int(_Choice((deployment, *package), target).group() not in self.paid)
+
+        return self.installation(deployment).complete(
+            self.planned[deployment],
+            key[1:],
+            targets,
+            price,
+            self.slots - len(self.paid),
+        )
+
+    def legal(self) -> bool:
+        return all(
+            self.installation(deployment).legal(choices)
+            for deployment, choices in self.planned.items()
+        )
+
+
+def _closing_targets(pair, advisory_id):
+    advisory = pair.catalog.advisories[advisory_id]
+    target = advisory.first_clear(pair.first)
+    while target < len(pair.catalog.versions):
+        yield target
+        target = advisory.first_clear(target + 1)
+
+
+def _ranked_exposures(day, pairs):
+    ranked = []
+    for key, pair in pairs.items():
+        never_closes = pair.catalog.always_covered[pair.first]
+        for advisory_id, fix_by in pair.exposures.items():
+            advisory = pair.catalog.advisories[advisory_id]
+            if not never_closes & advisory.bit:
+                weight = advisory.daily_weight * (5 if day > fix_by else 1)
+                ranked.append((-weight * pair.criticality, key, advisory_id))
+    ranked.sort(key=lambda row: (row[0], row[1][0], row[2]))
+    return ranked
+
+
+def _walk_dependencies(day, pairs, plan):
+    """Walk singles in §14 order, then try the first legal minimum-size set."""
+    ranked = _ranked_exposures(day, pairs)
+    while True:
+        changed = False
+        for _, key, advisory_id in ranked:
+            if plan.choice(key) is not None:
+                continue
+            for target in _closing_targets(pairs[key], advisory_id):
+                pick = _Choice(key, target)
+                if plan.can_add(pick):
+                    plan.add(pick)
+                    changed = True
+                    break
+        if changed:
+            continue
+        for _, key, advisory_id in ranked:
+            if plan.choice(key) is not None:
+                continue
+            bundle = plan.complete(key, _closing_targets(pairs[key], advisory_id))
+            if bundle is not None:
+                for package, target in bundle.items():
+                    plan.add(_Choice((key[0], *package), target))
+                break
+        else:
+            return plan.choices
+
+
+def _complete_dependencies(day, slots, deployments, catalog, pairs, inventory, picks):
+    plan = _DeploymentPlans(slots, deployments, catalog)
+    if picks is not None and _valid(picks, pairs, slots, inventory, check_fill=False):
+        for pick in picks:
+            plan.add(pick)
+        if not plan.legal():
+            plan = _DeploymentPlans(slots, deployments, catalog)
+            for pick in sorted(picks, key=lambda row: (-row.benefit, row.pair)):
+                if plan.choice(pick.pair) is not None:
+                    continue
+                bundle = plan.complete(pick.pair, (pick.target,))
+                if bundle is not None:
+                    for package, target in bundle.items():
+                        plan.add(_Choice((pick.pair[0], *package), target))
+    if picks is None or len(plan.paid) < slots:
+        _walk_dependencies(day, pairs, plan)
+    if plan.legal() and _valid(plan.choices, pairs, slots, inventory, check_fill=False):
+        return plan.choices
+    # The exact baseline is also the fallback when an optimized proposal fails.
+    return _walk_dependencies(day, pairs, _DeploymentPlans(slots, deployments, catalog))
 
 
 def choose_upgrades(
@@ -669,8 +806,18 @@ def choose_upgrades(
     optimized = policy == "optimized"
     if not slots or (not exposures and not optimized):
         return []
+    catalog = None
+    if any(row.get("requires") for row in releases):
+        catalog = ReleaseCatalog(day, releases)
     pairs, inventory, future = _pairs(
-        day, deployments, releases, advisories, exposures, freezes, optimized
+        day,
+        deployments,
+        releases,
+        advisories,
+        exposures,
+        freezes,
+        optimized,
+        include_support=catalog is not None,
     )
     choices = (
         _optimized_choices(day, slots, pairs, future, advisories) if optimized else None
@@ -679,7 +826,11 @@ def choose_upgrades(
         _add_safe_members(choices, inventory)
         _add_spare_groups(choices, inventory, pairs, slots)
         choices.sort(key=lambda pick: pick.pair)
-    if choices is None or not _valid(choices, pairs, slots, inventory):
+    if catalog is not None and any(key[1:] in catalog.related for key in inventory):
+        choices = _complete_dependencies(
+            day, slots, deployments, catalog, pairs, inventory, choices
+        )
+    elif choices is None or not _valid(choices, pairs, slots, inventory):
         choices = _baseline(day, slots, pairs)
     return [
         {
