@@ -80,7 +80,7 @@ def populate(http):
 def mature_revision(http, active, restart):
     path = "/advisories/A000/amendments"
     s1.good(
-        http.post(path, "feed", {"day": 160, "severity": 60}),
+        http.post(path, "feed", {"day": 160, "severity": 60}, key="capacity-amend"),
         200,
         "full-fleet severity amendment",
     )
@@ -91,8 +91,17 @@ def mature_revision(http, active, restart):
     s1.equal(copies[0], 201, "concurrent acceptances all replay one commit")
     old = [s2.installed(package, "0!1.0", "heron") for package in active]
     for index in range(1, 52):
-        s2.scan(http, f"D{index}", old, 170)
-    s2.plan(http, 178, 0)
+        s1.good(
+            http.post(
+                f"/deployments/D{index}/scans",
+                "scanner",
+                {"day": 170, "packages": old},
+                key=f"capacity-next-scan-{index}",
+            ),
+            200,
+            "later matching scan",
+        )
+    s2.plan(http, 178, 0, key="capacity-calendar")
     corrected = {
         "day": 164,
         "packages": [s2.installed(package, "2.0", "heron") for package in active],

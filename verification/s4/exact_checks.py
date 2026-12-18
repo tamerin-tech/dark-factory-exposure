@@ -102,8 +102,11 @@ def isolated(materials, repo, reports, run_id, stages, previous):
         dest,
     )
     for line in result.stdout.splitlines():
-        if re.fullmatch(r"stage [1-4]: \S+|highest contiguous stage: [0-4]", line):
-            print(line, flush=True)
+        verdict = re.match(
+            r"\s*(stage [1-4]: \S+|highest contiguous stage: [0-4])(?:\s|$)", line
+        )
+        if verdict:
+            print(verdict.group(1), flush=True)
     report = dest / "report.json"
     if not report.is_file():
         raise ValueError(

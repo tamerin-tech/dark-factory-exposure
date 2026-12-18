@@ -53,6 +53,11 @@ def full_service_checks(image):
         def run():
             with service(image, "optimized") as (name, port, http):
                 check(http, lambda: hard_restart(name, port, http))
+                print(
+                    f"{label}: peak ordinary request {http.slowest:.4f}s; "
+                    f"peak reset or import {http.slowest_transfer:.4f}s",
+                    flush=True,
+                )
                 check_logs(name)
 
         return probe(label, run)
