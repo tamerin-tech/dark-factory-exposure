@@ -6,8 +6,7 @@ from functools import lru_cache
 
 ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
 PACKAGE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
-VERSION_COMPONENT = r"(?:0|[1-9][0-9]{0,8})"
-VERSION = re.compile(rf"{VERSION_COMPONENT}\.{VERSION_COMPONENT}\.{VERSION_COMPONENT}")
+ECOSYSTEMS = ("plain", "wren", "heron", "crane")
 
 
 class ApiError(Exception):
@@ -140,13 +139,18 @@ def reset(body):
 
 
 def release(body):
-    fields(body, ("day", "package", "version"))
+    fields(body, ("day", "package", "version"), ("ecosystem",))
     matching_string(body["package"], "package", PACKAGE)
-    matching_string(body["version"], "version", VERSION)
+    checked_version(package_ecosystem(body), body["version"])
 
 
 def advisory(body):
-    fields(body, ("day", "advisory_id", "package", "severity", "likelihood", "ranges"))
+    fields(
+        body,
+        ("day", "advisory_id", "package", "severity", "likelihood", "ranges"),
+        ("ecosystem",),
+    )
+    ecosystem = package_ecosystem(body)
     identifier(body["advisory_id"], "advisory_id")
     matching_string(body["package"], "package", PACKAGE)
     integer(body["severity"], "severity", 0, 100)
@@ -154,15 +158,13 @@ def advisory(body):
     array(body["ranges"], "ranges", 1, 10)
     for bounds in body["ranges"]:
         fields(bounds, ("introduced", "fixed"))
-        introduced, fixed = bounds["introduced"], bounds["fixed"]
-        for version in (introduced, fixed):
-            if version is not None:
-                matching_string(version, "version", VERSION)
-        if (
-            introduced is not None
-            and fixed is not None
-            and version_key(introduced) >= version_key(fixed)
-        ):
+        introduced, fixed = (
+            checked_version(ecosystem, bounds[name])
+            if bounds[name] is not None
+            else None
+            for name in ("introduced", "fixed")
+        )
+        if introduced is not None and fixed is not None and introduced >= fixed:
             invalid("An introduced version must precede its fixed version.")
 
 
@@ -175,10 +177,11 @@ def scan(body):
     array(body["packages"], "packages")
     packages = []
     for entry in body["packages"]:
-        fields(entry, ("package", "version"))
+        fields(entry, ("package", "version"), ("ecosystem",))
+        ecosystem = package_ecosystem(entry)
         matching_string(entry["package"], "package", PACKAGE)
-        matching_string(entry["version"], "version", VERSION)
-        packages.append(entry["package"])
+        checked_version(ecosystem, entry["version"])
+        packages.append((ecosystem, entry["package"]))
     distinct(packages, "packages")
 
 
@@ -208,26 +211,62 @@ def plan(body):
     integer(body["slots"], "slots", 0, 1_000)
 
 
+def freeze(body):
+    fields(body, ("deployment_id", "from", "until", "day"))
+    identifier(body["deployment_id"], "deployment_id")
+    integer(body["day"], "day", 0)
+    integer(body["from"], "from", body["day"])
+    integer(body["until"], "until", body["from"])
+
+
+def ecosystem_name(value):
+    if type(value) is not str or value not in ECOSYSTEMS:
+        invalid("ecosystem must be plain, wren, heron or crane.")
+    return value
+
+
+def package_ecosystem(row):
+    return ecosystem_name(row.get("ecosystem", "plain"))
+
+
+def checked_version(ecosystem, version):
+    if type(version) is not str or len(version) > 64:
+        invalid("version must be valid for its ecosystem and at most 64 characters.")
+    try:
+        return parsed_version(ecosystem, version)
+    except ValueError:
+        invalid("version must be valid for its ecosystem and at most 64 characters.")
+
+
 @lru_cache(maxsize=16_384)
-def version_key(version):
-    return tuple(int(part) for part in version.split("."))
+def parsed_version(ecosystem, version):
+    from versioning import version_key
+
+    return version_key(ecosystem, version)
+
+
+@lru_cache(maxsize=16_384)
+def canonical_version(ecosystem, version):
+    return json_text(parsed_version(ecosystem, version))
 
 
 @lru_cache(maxsize=8_192)
-def range_keys(encoded):
+def range_keys(ecosystem, encoded):
     return tuple(
         tuple(
-            version_key(bounds[name]) if bounds[name] is not None else None
+            parsed_version(ecosystem, bounds[name])
+            if bounds[name] is not None
+            else None
             for name in ("introduced", "fixed")
         )
         for bounds in json.loads(encoded)
     )
 
 
-def affected(version, encoded_ranges):
-    current = version_key(version)
+def affected(ecosystem, version, encoded_ranges):
+    current = parsed_version(ecosystem, version)
     return any(
         (introduced is None or introduced <= current)
         and (fixed is None or current < fixed)
-        for introduced, fixed in range_keys(encoded_ranges)
+        for introduced, fixed in range_keys(ecosystem, encoded_ranges)
     )

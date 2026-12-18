@@ -8,13 +8,21 @@ from unittest.mock import patch
 import planner
 
 
-def release(version, package="libz"):
-    return {"package": package, "version": version, "day": 0}
+def release(version, package="libz", ecosystem="plain"):
+    return {"ecosystem": ecosystem, "package": package, "version": version, "day": 0}
 
 
-def advisory(advisory_id, ranges, severity=70, exploited_day=None, package="libz"):
+def advisory(
+    advisory_id,
+    ranges,
+    severity=70,
+    exploited_day=None,
+    package="libz",
+    ecosystem="plain",
+):
     return {
         "advisory_id": advisory_id,
+        "ecosystem": ecosystem,
         "package": package,
         "severity": severity,
         "likelihood": 120,
@@ -24,21 +32,36 @@ def advisory(advisory_id, ranges, severity=70, exploited_day=None, package="libz
     }
 
 
-def deployment(deployment_id, version, windows=(0,), criticality=1, package="libz"):
+def deployment(
+    deployment_id,
+    version,
+    windows=(0,),
+    criticality=1,
+    package="libz",
+    ecosystem="plain",
+):
     return {
         "deployment_id": deployment_id,
         "team_id": "t1",
         "criticality": criticality,
         "windows": list(windows),
-        "packages": [{"package": package, "version": version}],
+        "packages": [{"ecosystem": ecosystem, "package": package, "version": version}],
         "last_scan_day": 0,
     }
 
 
-def exposure(deployment_id, advisory_id, version="1.0.0", fix_by=30, package="libz"):
+def exposure(
+    deployment_id,
+    advisory_id,
+    version="1.0.0",
+    fix_by=30,
+    package="libz",
+    ecosystem="plain",
+):
     return {
         "deployment_id": deployment_id,
         "advisory_id": advisory_id,
+        "ecosystem": ecosystem,
         "package": package,
         "version": version,
         "opened_day": 0,
@@ -48,8 +71,13 @@ def exposure(deployment_id, advisory_id, version="1.0.0", fix_by=30, package="li
     }
 
 
-def upgrade(deployment_id, version, package="libz"):
-    return {"deployment_id": deployment_id, "package": package, "version": version}
+def upgrade(deployment_id, version, package="libz", ecosystem="plain"):
+    return {
+        "deployment_id": deployment_id,
+        "ecosystem": ecosystem,
+        "package": package,
+        "version": version,
+    }
 
 
 def affected(version, ranges):
@@ -173,62 +201,242 @@ class PlannerTest(unittest.TestCase):
                 [upgrade("d", "2.0.0")],
             )
 
-    def test_optimized_schedule_accounts_for_a_less_frequent_window(self):
+    def test_grouped_gain_outweighs_one_higher_priority_plain_upgrade(self):
         scenario = {
             "day": 0,
             "slots": 1,
             "deployments": [
-                deployment("frequent", "1.0.0", windows=(0, 1), criticality=5),
-                deployment("infrequent", "1.0.0", windows=(0, 6), criticality=4),
-                deployment("bridge", "1.0.0", windows=(1, 6)),
+                deployment("plain", "1.0.0", criticality=5),
+                deployment("a", "1.0.0+one", criticality=3, ecosystem="wren"),
+                deployment("b", "1.0.0+two", criticality=3, ecosystem="wren"),
             ],
-            "releases": [release("1.0.0"), release("2.0.0")],
-            "advisories": [advisory("A", [(None, "2.0.0")], 90)],
+            "releases": [
+                release("1.0.0"),
+                release("2.0.0"),
+                release("1.0.0", ecosystem="wren"),
+                release("2.0.0+stable", ecosystem="wren"),
+            ],
+            "advisories": [
+                advisory("A", [(None, "2.0.0")], 90),
+                advisory("W", [(None, "2.0.0")], 90, ecosystem="wren"),
+            ],
             "exposures": [
-                exposure(name, "A") for name in ("frequent", "infrequent", "bridge")
+                exposure("plain", "A"),
+                exposure("a", "W", ecosystem="wren"),
+                exposure("b", "W", ecosystem="wren"),
             ],
         }
         self.assertEqual(
             planner.choose_upgrades(**scenario, policy="baseline"),
-            [upgrade("frequent", "2.0.0")],
+            [upgrade("plain", "2.0.0")],
         )
         self.assertEqual(
-            planner.choose_upgrades(**scenario, policy="optimized"),
-            [upgrade("infrequent", "2.0.0")],
+            planner.choose_upgrades(**scenario),
+            [
+                upgrade("a", "2.0.0+stable", ecosystem="wren"),
+                upgrade("b", "2.0.0+stable", ecosystem="wren"),
+            ],
         )
 
-    def test_spare_slots_use_safe_targets_after_all_repairs(self):
+    def test_safe_members_and_spare_groups_follow_repairs(self):
         scenario = {
             "day": 0,
             "slots": 1,
             "deployments": [
-                deployment("repair", "1.0.0"),
-                deployment("prevent", "1.0.0", criticality=5, package="libc"),
-                deployment("closed-window", "1.0.0", windows=(1,), package="libc"),
+                deployment("repair", "1", ecosystem="heron"),
+                deployment("share", "2.0.0", ecosystem="heron"),
+                deployment("spare", "1.0.0"),
+            ],
+            "releases": [
+                release("1.0.0"),
+                release("2.0.0"),
+                release("2.0", ecosystem="heron"),
+                release("3.0", ecosystem="heron"),
+            ],
+            "advisories": [advisory("fix", [(None, "2")], ecosystem="heron")],
+            "exposures": [exposure("repair", "fix", "1", ecosystem="heron")],
+        }
+        repaired = [
+            upgrade("repair", "3.0", ecosystem="heron"),
+            upgrade("share", "3.0", ecosystem="heron"),
+        ]
+        self.assertEqual(planner.choose_upgrades(**scenario), repaired)
+        scenario["slots"] = 2
+        self.assertEqual(
+            planner.choose_upgrades(**scenario), repaired + [upgrade("spare", "2.0.0")]
+        )
+        self.assertEqual(
+            planner.choose_upgrades(**scenario, policy="baseline"),
+            [upgrade("repair", "2.0", ecosystem="heron")],
+        )
+
+    def test_spare_capacity_favors_the_longer_maintenance_gap(self):
+        scenario = {
+            "day": 0,
+            "slots": 1,
+            "deployments": [
+                deployment("a", "1.0.0", windows=(0, 1), criticality=2),
+                deployment("b", "1.0.0", windows=(0,)),
+            ],
+            "releases": [release("1.0.0"), release("2.0.0")],
+            "advisories": [],
+            "exposures": [],
+        }
+        self.assertEqual(planner.choose_upgrades(**scenario), [upgrade("b", "2.0.0")])
+        self.assertEqual(planner.choose_upgrades(**scenario, policy="baseline"), [])
+
+    def test_paid_group_can_preserve_an_existing_exposure(self):
+        advisories = [
+            advisory("fix", [(None, "2")], 90, ecosystem="heron"),
+            advisory("keep", [("2", None)], 10, ecosystem="heron"),
+            advisory("avoid-2", [("2", "2.5")], 40, ecosystem="heron"),
+        ]
+        scenario = {
+            "day": 0,
+            "slots": 1,
+            "deployments": [
+                deployment("repair", "1", ecosystem="heron"),
+                deployment("share", "2.5", ecosystem="heron"),
+            ],
+            "releases": [
+                release(version, ecosystem="heron") for version in ("1", "2", "3")
+            ],
+            "advisories": advisories,
+            "exposures": [
+                exposure("repair", "fix", "1", ecosystem="heron"),
+                exposure("share", "keep", "2.5", ecosystem="heron"),
+            ],
+        }
+        repaired = upgrade("repair", "3", ecosystem="heron")
+        self.assertEqual(
+            planner.choose_upgrades(**scenario),
+            [repaired, upgrade("share", "3", ecosystem="heron")],
+        )
+        advisories.append(advisory("avoid-3", [("3", None)], 5, ecosystem="heron"))
+        self.assertEqual(planner.choose_upgrades(**scenario), [repaired])
+
+    def test_baseline_at_capacity_skips_exposures_without_paid_targets(self):
+        deployments = [
+            deployment("a", "1.0.0", ecosystem="heron"),
+            deployment("b", "1.0", ecosystem="heron"),
+            deployment("frozen", "1", ecosystem="heron", criticality=5),
+        ]
+        scenario = {
+            "day": 35,
+            "slots": 1,
+            "deployments": deployments,
+            "releases": [
+                release(version, ecosystem="heron") for version in ("2.0", "3.0.0")
+            ],
+            "advisories": [
+                advisory("A", [(None, "3")], 80, ecosystem="heron"),
+                advisory("B", [(None, "2"), ("3", None)], 90, ecosystem="heron"),
+            ],
+            "exposures": [
+                exposure("a", "A", fix_by=34, ecosystem="heron"),
+                exposure("a", "B", fix_by=35, ecosystem="heron"),
+                exposure("b", "A", fix_by=35, ecosystem="heron"),
+                exposure("b", "B", fix_by=35, ecosystem="heron"),
+                exposure("frozen", "A", fix_by=34, ecosystem="heron"),
+                exposure("frozen", "B", fix_by=35, ecosystem="heron"),
+            ],
+            "freezes": [
+                {"deployment_id": "frozen", "from": 34, "until": 35, "day": 30}
+            ],
+        }
+        self.assertEqual(
+            planner.choose_upgrades(**scenario, policy="baseline"),
+            [
+                upgrade("a", "3.0.0", ecosystem="heron"),
+                upgrade("b", "3.0.0", ecosystem="heron"),
+            ],
+        )
+
+    def test_repair_priority_accounts_for_future_freezes(self):
+        scenario = {
+            "day": 0,
+            "slots": 1,
+            "deployments": [
+                deployment("a", "1.0.0", windows=(0, 1)),
+                deployment("b", "1.0.0", windows=(0,)),
+            ],
+            "releases": [release("1.0.0"), release("2.0.0")],
+            "advisories": [advisory("fix", [(None, "2.0.0")])],
+            "exposures": [exposure(name, "fix") for name in ("a", "b")],
+        }
+        self.assertEqual(planner.choose_upgrades(**scenario), [upgrade("b", "2.0.0")])
+        scenario["freezes"] = [
+            {"deployment_id": "a", "from": 1, "until": 6, "day": 0},
+        ]
+        self.assertEqual(planner.choose_upgrades(**scenario), [upgrade("a", "2.0.0")])
+
+    def test_observed_exploitation_informs_the_waiting_cost(self):
+        scenario = {
+            "day": 7,
+            "slots": 1,
+            "deployments": [
+                deployment("a", "1.0.0", package="unflagged"),
+                deployment("b", "1.0.0", package="flagged"),
             ],
             "releases": [
                 release(version, package)
-                for package, count in (("libz", 2), ("libc", 3))
-                for version in (f"{part}.0.0" for part in range(1, count + 1))
+                for package in ("unflagged", "flagged")
+                for version in ("1.0.0", "2.0.0")
             ],
             "advisories": [
-                advisory("A", [(None, "2.0.0")]),
-                advisory("B", [("3.0.0", None)], package="libc"),
+                advisory("A", [(None, "2.0.0")], 100, package="unflagged"),
+                advisory("B", [(None, "2.0.0")], 11, 6, package="flagged"),
             ],
-            "exposures": [exposure("repair", "A")],
+            "exposures": [
+                exposure("a", "A", package="unflagged"),
+                exposure("b", "B", package="flagged"),
+            ],
         }
         self.assertEqual(
-            planner.choose_upgrades(**scenario), [upgrade("repair", "2.0.0")]
-        )
-        scenario["slots"] = 3
-        self.assertEqual(
-            planner.choose_upgrades(**scenario),
-            [upgrade("repair", "2.0.0"), upgrade("prevent", "2.0.0", "libc")],
-        )
-        self.assertEqual(
             planner.choose_upgrades(**scenario, policy="baseline"),
-            [upgrade("repair", "2.0.0")],
+            [upgrade("b", "2.0.0", package="flagged")],
         )
+        # With no swap budget the earlier estimate still uses the observed flag.
+        with patch.object(planner, "_ROLLOUT_BUDGET", 0):
+            self.assertEqual(
+                planner.choose_upgrades(**scenario),
+                [upgrade("a", "2.0.0", package="unflagged")],
+            )
+
+    def test_waiting_cost_counts_fix_by_crossings_on_a_common_scale(self):
+        self.assertEqual(planner._projected_loss(10, 100, 10, 1, 1), 100)
+        self.assertEqual(planner._projected_loss(10, 100, 10, 1, 2), 300)
+        self.assertEqual(planner._projected_loss(10, 100, 10, 2, 2), 800)
+        self.assertEqual(planner._projected_loss(10, 100, 10, 2, 4), 1000)
+
+    def test_exploit_incidence_uses_time_at_risk_in_each_age_band(self):
+        observations = [
+            {"published_day": 0, "exploited_day": 2},
+            {"published_day": 0, "exploited_day": 4},
+            {"published_day": 0, "exploited_day": None},
+            {"published_day": 8, "exploited_day": None},
+        ]
+        incidence = planner._observed_exploits(10, observations)
+        self.assertEqual(incidence.risk_scale(0, 3), 304)
+        self.assertEqual(incidence.risk_scale(5, 3), 340)
+
+    def test_weekly_swap_prices_the_day_a_second_repair_can_move_to(self):
+        scenario = {
+            "day": 0,
+            "slots": 1,
+            "deployments": [
+                deployment("a", "1.0.0", windows=(0, 1), criticality=2),
+                deployment("b", "1.0.0", windows=(0, 1)),
+            ],
+            "releases": [release("1.0.0"), release("2.0.0")],
+            "advisories": [advisory("fix", [(None, "2.0.0")])],
+            "exposures": [exposure(name, "fix") for name in ("a", "b")],
+        }
+        self.assertEqual(planner.choose_upgrades(**scenario), [upgrade("a", "2.0.0")])
+        with patch.object(planner, "_ROLLOUT_BUDGET", 0):
+            self.assertEqual(
+                planner.choose_upgrades(**scenario), [upgrade("b", "2.0.0")]
+            )
 
     def test_randomized_baseline_and_optimized_fill(self):
         randomizer = random.Random(9476)
