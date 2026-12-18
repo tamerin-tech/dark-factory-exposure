@@ -420,6 +420,19 @@ class PlannerTest(unittest.TestCase):
         self.assertEqual(incidence.risk_scale(0, 3), 304)
         self.assertEqual(incidence.risk_scale(5, 3), 340)
 
+    def test_recent_incidence_counts_only_days_at_risk_in_the_last_week(self):
+        observations = [
+            {"published_day": 7, "exploited_day": 9},
+            {"published_day": 0, "exploited_day": 2},
+            {"published_day": 5, "exploited_day": None},
+            {"published_day": 0, "exploited_day": None},
+        ]
+        incidence = planner._recent_exploits(10, observations)
+        assert incidence is not None
+        self.assertEqual(incidence.scale, 28)
+        self.assertEqual(incidence.risk_scale(3, 4), 55)
+        self.assertIsNone(planner._recent_exploits(10, observations[1:]))
+
     def test_weekly_swap_prices_the_day_a_second_repair_can_move_to(self):
         scenario = {
             "day": 0,

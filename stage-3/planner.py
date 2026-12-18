@@ -567,6 +567,17 @@ def _rollout_swap(slots, future, future_groups, groups, choices):
     return list(best.values())
 
 
+def _recent_exploits(day, advisories):
+    start = day - _WEEK
+    risk_days = flags = 0
+    for row in advisories:
+        flagged = row["exploited_day"]
+        end = min(day, flagged) if flagged is not None else day
+        risk_days += max(0, end - max(start, row["published_day"]))
+        flags += flagged is not None and start < flagged <= day
+    return _Incidence(2 * risk_days, 0, flags) if risk_days and flags else None
+
+
 def _observed_exploits(day, advisories):
     observed = []
     flagged_ages = []
@@ -611,7 +622,7 @@ def _optimized_choices(day, slots, pairs, future, advisories, relation=None):
         key: offset
         for key, (offset, _) in _schedule_future(slots, future, future_groups).items()
     }
-    incidence = _observed_exploits(day, advisories)
+    incidence = _recent_exploits(day, advisories) or _observed_exploits(day, advisories)
     groups = _candidate_groups(day, pairs, duration, forecasts, incidence, relation)
     choices = _select_groups(slots, groups)
     if future_groups and forecast_work <= _ROLLOUT_BUDGET:
