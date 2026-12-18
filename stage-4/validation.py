@@ -187,13 +187,42 @@ def advisory(body):
     matching_string(body["package"], "package", PACKAGE)
     integer(body["severity"], "severity", 0, 100)
     integer(body["likelihood"], "likelihood", 0, 1_000)
-    array(body["ranges"], "ranges", 1, 10)
-    for bounds in body["ranges"]:
+    advisory_ranges(ecosystem, body["ranges"])
+
+
+def advisory_ranges(ecosystem, ranges):
+    array(ranges, "ranges", 1, 10)
+    for bounds in ranges:
         version_range(ecosystem, bounds)
 
 
-def exploited(body):
+def amendment(body, ecosystem):
+    fields(body, ("day",), ("ranges", "severity"))
+    if len(body) == 1:
+        invalid("An amendment must include ranges or severity.")
+    if "ranges" in body:
+        advisory_ranges(ecosystem, body["ranges"])
+    if "severity" in body:
+        integer(body["severity"], "severity", 0, 100)
+
+
+def withdrawal(body):
     fields(body, ("day",))
+
+
+def exploited(body):
+    fields(body, ("day",), ("since",))
+    if "since" in body:
+        integer(body["day"], "day", 0)
+        integer(body["since"], "since", 0, body["day"])
+
+
+def acceptance(body):
+    fields(body, ("deployment_id", "advisory_id", "until", "day"))
+    identifier(body["deployment_id"], "deployment_id")
+    identifier(body["advisory_id"], "advisory_id")
+    integer(body["day"], "day", 0)
+    integer(body["until"], "until", body["day"])
 
 
 def scan(body):

@@ -1,4 +1,4 @@
-"""HTTP entry point for the Stage 3 exposure API and dashboard."""
+"""HTTP entry point for the Stage 4 exposure API and dashboard."""
 
 import os
 import re
@@ -9,6 +9,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
 import store
+import timeline
 from historical import archive_risk, check_day, deployment_at_day
 import validation
 from validation import ApiError, conflict, invalid, json_text, not_found
@@ -38,7 +39,8 @@ def get_deployment(db, query, deployment, _caller):
 
 
 def get_summary(db, query, _resource, _caller):
-    return store.summary(db, as_of_day(db, query))
+    day, knowledge = exposure_days(db, query)
+    return store.summary(db, day, knowledge)
 
 
 def get_exposures(db, query, _resource, caller):
@@ -63,9 +65,20 @@ def get_exposures(db, query, _resource, caller):
     ecosystem = query_value(query, "ecosystem")
     if ecosystem is not None:
         validation.ecosystem_name(ecosystem)
+    day, knowledge = exposure_days(db, query)
     return store.exposure_page(
-        db, deployment_id, team_id, limit, after, ecosystem, as_of_day(db, query)
+        db, deployment_id, team_id, limit, after, ecosystem, day, knowledge
     )
+
+
+def exposure_days(db, query):
+    day = as_of_day(db, query)
+    known = query_value(query, "known")
+    if known is None:
+        return day, None
+    if not re.fullmatch(r"[0-9]+", known):
+        invalid("known must be a nonnegative integer day.")
+    return day, timeline.cutoff(db, int(known), day, store.current_day(db))
 
 
 def as_of_day(db, query):
@@ -93,7 +106,26 @@ ROUTES = (
     Route("POST", r"/yanks", ("feed",), store.yank, validation.yank),
     Route("POST", r"/freezes", ("ops", "team"), store.freeze, validation.freeze),
     Route(
+        "POST", r"/acceptances", ("ops", "team"), store.accept, validation.acceptance
+    ),
+    Route(
         "POST", r"/advisories", ("feed",), store.publish_advisory, validation.advisory
+    ),
+    Route(
+        "POST",
+        r"/advisories/([^/]+)/amendments",
+        ("feed",),
+        store.amend_advisory,
+        validation.amendment,
+        lookup=store.advisory_by_id,
+    ),
+    Route(
+        "POST",
+        r"/advisories/([^/]+)/withdrawal",
+        ("feed",),
+        store.withdraw_advisory,
+        validation.withdrawal,
+        lookup=store.advisory_by_id,
     ),
     Route(
         "POST",
@@ -328,7 +360,10 @@ class ExposureHandler(BaseHTTPRequestHandler):
     def mutate(self, db, caller, route, path, resource, body, responses):
         if isinstance(body, ApiError):
             raise body
-        route.validator(body)
+        if route.validator is validation.amendment:
+            route.validator(body, resource["ecosystem"])
+        else:
+            route.validator(body)
         validation.integer(body["day"], "day", 0)
         keys = self.headers.get_all("Idempotency-Key") or []
         if len(keys) != 1 or not 1 <= len(keys[0]) <= 200:
@@ -365,21 +400,28 @@ class ExposureHandler(BaseHTTPRequestHandler):
         db.execute("SAVEPOINT operation")
         try:
             current = store.current_day(db)
-            if body["day"] < current:
+            earliest = (
+                max(current - 14, timeline.scan_floor(db))
+                if route.action is store.scan
+                else current
+            )
+            if body["day"] < earliest:
                 conflict(
                     "stale_time", "The request day precedes the highest accepted day."
                 )
             if body["day"] > current:
                 archive_risk(db, current)
+            timeline.record_accepted_order(db, body["day"], current)
             if route.action is store.plan:
                 status, response = route.action(db, body, resource, self.server.policy)
-            elif route.action is store.freeze:
+            elif route.action in (store.freeze, store.accept):
                 status, response = route.action(db, body, caller)
             else:
                 status, response = route.action(db, body, resource)
-            db.execute(
-                "UPDATE clock SET day = ? WHERE singleton = 1", (str(body["day"]),)
-            )
+            if body["day"] > current:
+                db.execute(
+                    "UPDATE clock SET day = ? WHERE singleton = 1", (str(body["day"]),)
+                )
         except ApiError as error:
             db.execute("ROLLBACK TO operation")
             status, response = error.status, error.body

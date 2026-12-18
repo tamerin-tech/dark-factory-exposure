@@ -4,18 +4,13 @@ import json
 from collections import defaultdict
 from dataclasses import dataclass, field
 
+import timeline
 from validation import invalid, json_text, package_ecosystem
 
 SCHEMA = """
 CREATE INDEX IF NOT EXISTS history_by_deployment_day ON history (
     deployment_id, operation, length(request -> '$.day'), (request -> '$.day'), sequence
 );
-CREATE INDEX IF NOT EXISTS closed_by_deployment_advisory
-    ON closed_exposures (deployment_id, advisory_id);
-CREATE TABLE IF NOT EXISTS open_exposures_by_day (
-    opened_day TEXT PRIMARY KEY,
-    open_count INTEGER NOT NULL CHECK (open_count >= 0)
-) STRICT, WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS history_bounds (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     floor TEXT NOT NULL
@@ -32,14 +27,20 @@ LATEST_REQUEST = """
     FROM history AS h
     WHERE h.deployment_id = :deployment AND h.operation = :operation
       AND (length(h.request -> '$.day'), (h.request -> '$.day')) <= (length(:day), :day)
+      AND h.accepted_sequence <= :knowledge
       AND (:field IS NULL OR (h.request -> :field) IS NOT NULL)
     ORDER BY length(h.request -> '$.day') DESC, (h.request -> '$.day') DESC, h.sequence DESC
     LIMIT 1
 """
-OPEN_AT_DAY = "(length(e.opened_day), e.opened_day) <= (length(:day), :day)"
-CLOSED_AFTER_DAY = "(length(e.closed_day), e.closed_day) > (length(:day), :day)"
-EXPLOITED_AT_DAY = """a.exploited_day IS NOT NULL
+EXPLOITED_AT_DAY = """a.exploited_sequence <= :knowledge
     AND (length(a.exploited_day), a.exploited_day) <= (length(:day), :day)"""
+SEVERITY_AT_DAY = """SELECT severity FROM advisory_revisions
+    WHERE advisory_id = a.advisory_id AND sequence <= :knowledge
+      AND (length(day), day) <= (length(:day), :day)
+    ORDER BY sequence DESC LIMIT 1"""
+COVERING_ACCEPTANCES = """WHERE sequence <= :knowledge
+    AND (length(from_day), from_day) <= (length(:day), :day)
+    AND (length(until_day), until_day) >= (length(:day), :day)"""
 
 
 def check_day(db, requested, current):
@@ -50,10 +51,16 @@ def check_day(db, requested, current):
         invalid("as_of is outside the available history.")
 
 
-def latest_scan(db, deployment_id, day):
+def latest_scan(db, deployment_id, day, knowledge):
     row = db.execute(
         f"SELECT h.request {LATEST_REQUEST}",
-        {"deployment": deployment_id, "operation": "scan", "field": None, "day": day},
+        {
+            "deployment": deployment_id,
+            "operation": "scan",
+            "field": None,
+            "day": day,
+            "knowledge": knowledge,
+        },
     ).fetchone()
     if row is None:
         return None, []
@@ -68,7 +75,8 @@ def latest_scan(db, deployment_id, day):
 
 def deployment_at_day(db, deployment, day):
     deployment_id = deployment["deployment_id"]
-    last_scan_day, packages = latest_scan(db, deployment_id, day)
+    knowledge = timeline.sequence(db)
+    last_scan_day, packages = latest_scan(db, deployment_id, day, knowledge)
     result = {**dict(deployment), "last_scan_day": last_scan_day}
     for attribute in ("criticality", "windows"):
         value = db.execute(
@@ -78,6 +86,7 @@ def deployment_at_day(db, deployment, day):
                 "operation": "change",
                 "field": f"$.{attribute}",
                 "day": day,
+                "knowledge": knowledge,
             },
         ).fetchone()
         result[attribute] = (
@@ -91,56 +100,100 @@ def deployment_at_day(db, deployment, day):
 
 
 def exposure_rows(db, conditions, parameters):
-    if saved_risk_buckets(db, parameters["day"]) is None:
-        return []
-    if (
-        "ecosystem" in parameters
-        and db.execute(
-            "SELECT 1 FROM advisories WHERE ecosystem = :ecosystem LIMIT 1", parameters
-        ).fetchone()
-        is None
-    ):
-        return []
-    select = f"""SELECT e.deployment_id, e.advisory_id, a.ecosystem, a.package,
-                         e.opened_day, e.fix_by, ({EXPLOITED_AT_DAY}) AS exploited"""
-    queries = []
-    requested = int(parameters["day"])
-    earliest_open = db.execute(
-        "SELECT opened_day FROM open_exposures_by_day ORDER BY length(opened_day), opened_day LIMIT 1"
-    ).fetchone()
-    latest_close = db.execute(
-        "SELECT closed_day FROM closed_exposures ORDER BY sequence DESC LIMIT 1"
-    ).fetchone()
-    tables = []
-    if earliest_open is not None and int(earliest_open[0]) <= requested:
-        tables.append(
-            (
-                "open_exposures",
-                "open_by_ecosystem"
-                if "ecosystem" in parameters
-                else "sqlite_autoindex_open_exposures_1",
-            )
-        )
-    if latest_close is not None and int(latest_close[0]) > requested:
-        tables.append(("closed_exposures", "closed_by_deployment_advisory"))
-    for table, index in tables:
-        filters = [OPEN_AT_DAY, *conditions]
-        if "ecosystem" in parameters:
-            alias = "a" if table == "closed_exposures" else "e"
-            filters.append(f"{alias}.ecosystem = :ecosystem")
-        if table == "closed_exposures":
-            filters.append(CLOSED_AFTER_DAY)
-        queries.append(
-            f"{select} FROM {table} AS e INDEXED BY {index} CROSS JOIN advisories AS a USING (advisory_id) "
-            f"WHERE {' AND '.join(filters)}"
-        )
-    if not queries:
-        return []
+    filters = [timeline.period_conditions("e"), *conditions]
+    if "ecosystem" in parameters:
+        filters.append("e.ecosystem = :ecosystem")
     return db.execute(
-        " UNION ALL ".join(queries)
-        + " ORDER BY deployment_id, advisory_id LIMIT :count",
+        f"""WITH page AS MATERIALIZED (
+            SELECT e.deployment_id, e.advisory_id, e.ecosystem, e.opened_day
+            FROM exposure_periods AS e WHERE {" AND ".join(filters)}
+            ORDER BY e.deployment_id, e.advisory_id LIMIT :count
+        )
+        SELECT e.deployment_id, e.advisory_id, e.ecosystem, a.package, e.opened_day,
+               ({SEVERITY_AT_DAY}), COALESCE(({EXPLOITED_AT_DAY}), 0),
+               (SELECT until_day FROM acceptances {COVERING_ACCEPTANCES}
+                AND deployment_id = e.deployment_id AND advisory_id = e.advisory_id
+                ORDER BY length(until_day) DESC, until_day DESC LIMIT 1) AS accepted_until
+        FROM page AS e JOIN advisories AS a USING (advisory_id)
+        ORDER BY e.deployment_id, e.advisory_id""",
         parameters,
     ).fetchall()
+
+
+def archive_is_valid(db, day, knowledge):
+    cutoff = timeline.end_of_day_cutoff(db, day)
+    if knowledge == cutoff:
+        return True
+    return db.execute(
+        """SELECT NOT EXISTS (
+               SELECT 1 FROM late_scans WHERE sequence > :original AND sequence <= :knowledge
+                 AND (length(day), day) <= (length(:day), :day)
+           ) AND NOT EXISTS (
+               SELECT 1 FROM advisories WHERE exploited_sequence > :original
+                 AND exploited_sequence <= :knowledge
+                 AND (length(exploited_day), exploited_day) <= (length(:day), :day)
+           )""",
+        {"day": str(day), "original": cutoff, "knowledge": knowledge},
+    ).fetchone()[0]
+
+
+def exposure_totals(db, day, knowledge, *, accepted_only=False):
+    """Aggregate historical risk from effective intervals."""
+    criticality = LATEST_REQUEST.replace(":deployment", "d.deployment_id")
+    if accepted_only:
+        from_clause = """covering AS c CROSS JOIN exposure_periods AS e
+            ON e.deployment_id = c.deployment_id AND e.advisory_id = c.advisory_id"""
+        contributes = "1"
+    else:
+        from_clause = """exposure_periods AS e LEFT JOIN covering AS c
+            USING (deployment_id, advisory_id)"""
+        contributes = "c.advisory_id IS NULL"
+    # Compare decimal day text to retain exact arithmetic beyond SQLite's integer range.
+    sql = f"""
+        WITH advisory_facts AS MATERIALIZED (
+            SELECT advisory_id, ({SEVERITY_AT_DAY}) AS severity,
+                   COALESCE(({EXPLOITED_AT_DAY}), 0) AS exploited
+            FROM advisories AS a
+        ), deployment_facts AS MATERIALIZED (
+            SELECT d.deployment_id,
+                   COALESCE((SELECT h.request ->> '$.criticality' {criticality}),
+                            d.initial_criticality) AS criticality
+            FROM deployments AS d
+        ), covering AS MATERIALIZED (
+            SELECT DISTINCT deployment_id, advisory_id FROM acceptances {COVERING_ACCEPTANCES}
+        ), exposures AS (
+            SELECT severity, exploited, criticality, ({contributes}) AS contributes,
+                   CASE WHEN severity >= 90 THEN :threshold_7
+                        WHEN severity >= 70 THEN :threshold_30
+                        WHEN severity >= 40 THEN :threshold_90 ELSE :threshold_180 END AS threshold,
+                   e.opened_day
+            FROM {from_clause}
+            JOIN advisory_facts AS a ON a.advisory_id = e.advisory_id
+            JOIN deployment_facts AS d ON d.deployment_id = e.deployment_id
+            WHERE {timeline.period_conditions("e")}
+        ), weights AS (
+            SELECT exploited, contributes, criticality * severity * (1 + 9 * exploited) AS weight,
+                   (length(opened_day), opened_day) < (length(threshold), threshold) AS overdue
+            FROM exposures
+        )
+        SELECT COUNT(*) AS open_exposures, COALESCE(SUM(overdue * contributes), 0) AS overdue,
+               COALESCE(SUM(exploited), 0) AS exploited_open,
+               COALESCE(SUM(weight * (1 + 4 * overdue) * contributes), 0) AS risk
+        FROM weights
+    """
+    return db.execute(
+        sql,
+        {
+            "day": str(day),
+            "knowledge": knowledge,
+            "operation": "change",
+            "field": "$.criticality",
+            **{
+                f"threshold_{days}": str(max(day - days, 0))
+                for days in (7, 30, 90, 180)
+            },
+        },
+    ).fetchone()
 
 
 def archive_risk(db, day):
@@ -150,24 +203,6 @@ def archive_risk(db, day):
            FROM risk_by_due_date""",
         (str(day),),
     )
-
-
-def rebuild_open_days(db):
-    db.execute(
-        """INSERT INTO open_exposures_by_day
-           SELECT opened_day, COUNT(*) FROM open_exposures GROUP BY opened_day"""
-    )
-
-
-def adjust_open_days(db, changes):
-    if changes:
-        db.executemany(
-            """INSERT INTO open_exposures_by_day VALUES (
-                   :day, COALESCE((SELECT open_count FROM open_exposures_by_day WHERE opened_day = :day), 0) + :delta
-               ) ON CONFLICT (opened_day) DO UPDATE SET open_count = excluded.open_count""",
-            ({"day": day, "delta": delta} for day, delta in changes.items()),
-        )
-        db.execute("DELETE FROM open_exposures_by_day WHERE open_count = 0")
 
 
 def saved_risk_buckets(db, day):

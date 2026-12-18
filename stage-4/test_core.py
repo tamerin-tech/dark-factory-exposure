@@ -1,4 +1,4 @@
-"""Tests for Stage 3 HTTP behavior and durable state transfer."""
+"""Tests for Stage 4 HTTP behavior and durable state transfer."""
 
 import base64
 import http.client
@@ -20,6 +20,8 @@ from store import (
     LEGACY_TABLES,
     STAGE_2_FORMAT,
     STAGE_2_TABLES,
+    STAGE_3_FORMAT,
+    STAGE_3_TABLES,
     Store,
     fingerprint,
 )
@@ -246,6 +248,7 @@ class CoreTest(unittest.TestCase):
                         "fix_by": 9,
                         "exploited": True,
                         "overdue": True,
+                        "accepted_until": None,
                         "via": ["library"],
                     }
                 ],
@@ -614,7 +617,7 @@ class CoreTest(unittest.TestCase):
     def test_stage_one_import_preserves_completed_response_bytes(self):
         fresh = self.expect(200, None, "/_test/export")
         fresh_state = json.loads(zlib.decompress(base64.b64decode(fresh["state"])))
-        previous = {name: fresh_state[name] for name in LEGACY_TABLES}
+        previous = {name: fresh_state.get(name, []) for name in LEGACY_TABLES}
         next(row for row in previous["deployments"] if row[0] == "d:a")[4] = "2"
         release = {"package": "library", "version": "1.0.0", "day": 1}
         release_key, plan_key = "legacy-release", "legacy-plan"
@@ -895,6 +898,219 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(self.expect(200, "north", path), answer)
         self.assertEqual(self.expect(200, "ops", "/summary?as_of=10")["risk"], 14250)
 
+    def test_late_scan_changes_history_after_the_knowledge_cutoff(self):
+        self.release("1.0.0")
+        self.release("1.10.0")
+        self.scan("d:a", "1.0.0", 2)
+        self.publish("A", 95, 3)
+        self.scan("d:a", "1.0.0", 10)
+        path = "/deployments/d:a/scans"
+        self.error(
+            409,
+            "unknown_release",
+            "scanner",
+            path,
+            {"day": 30, "packages": [{"package": "library", "version": "9.0.0"}]},
+        )
+        self.expect(
+            200, "ops", "/deployments/d:a/changes", {"day": 20, "criticality": 4}
+        )
+        self.error(409, "stale_time", "scanner", path, {"day": 5, "packages": []})
+        deployment = self.scan("d:a", "1.10.0", 6)["deployment"]
+        self.assertEqual(deployment["last_scan_day"], 10)
+        self.assertEqual(deployment["packages"][0]["version"], "1.0.0")
+        self.assertEqual(
+            self.expect(200, "ops", "/exposures?as_of=7"),
+            {"exposures": [], "has_more": False},
+        )
+        original = self.expect(200, "ops", "/exposures?as_of=10&known=10")["exposures"][
+            0
+        ]
+        revised = self.expect(200, "ops", "/exposures?as_of=10")["exposures"][0]
+        self.assertEqual((original["opened_day"], revised["opened_day"]), (3, 10))
+        self.assertEqual(
+            self.expect(200, "ops", "/summary?as_of=7&known=19")["risk"], 190
+        )
+        self.assertEqual(
+            self.expect(200, "ops", "/summary?as_of=7&known=20")["risk"], 0
+        )
+        self.assertEqual(self.expect(200, "ops", "/summary")["day"], 20)
+        self.assertEqual(
+            self.expect(200, "ops", "/deployments/d:a?as_of=7")["deployment"][
+                "packages"
+            ][0]["version"],
+            "1.10.0",
+        )
+        for query in (
+            "known=20",
+            "as_of=6&known=5",
+            "as_of=6&known=21",
+            "as_of=6&known=20&known=20",
+        ):
+            self.error(422, "validation_failed", "ops", f"/summary?{query}")
+        snapshot = self.expect(200, None, "/_test/export")
+        self.service.close()
+        self.service = RunningService(self.path)
+        for _ in range(2):
+            self.assertEqual(
+                self.expect(200, "ops", "/exposures?as_of=10&known=10")["exposures"][0],
+                original,
+            )
+            self.assertEqual(
+                self.expect(200, "ops", "/exposures?as_of=10")["exposures"][0], revised
+            )
+            self.assertEqual(self.service.ask("/_test/import", snapshot), (204, None))
+
+    def test_advisory_revisions_and_same_day_close_reopen(self):
+        self.release("1.0.0")
+        self.release("1.10.0")
+        self.scan("d:a", "1.0.0", 2)
+        advisory = self.publish("A", 95, 3)["advisory"]
+        self.assertEqual(
+            (advisory["amended_day"], advisory["withdrawn_day"]), (None, None)
+        )
+        amended = self.expect(
+            200, "feed", "/advisories/A/amendments", {"day": 4, "severity": 75}
+        )
+        self.assertEqual(amended["advisory"]["amended_day"], 4)
+        original = self.expect(200, "ops", "/exposures?as_of=3")["exposures"][0]
+        updated = self.expect(200, "ops", "/exposures")["exposures"][0]
+        self.assertEqual(
+            (original["fix_by"], updated["fix_by"], updated["opened_day"]), (10, 33, 3)
+        )
+        self.expect(
+            200,
+            "feed",
+            "/advisories/A/amendments",
+            {"day": 5, "ranges": [{"introduced": "1.10.0", "fixed": None}]},
+        )
+        self.scan("d:a", "1.10.0", 5)
+        reopened = self.expect(200, "ops", "/exposures")["exposures"][0]
+        self.assertEqual((reopened["opened_day"], reopened["fix_by"]), (5, 35))
+        self.expect(
+            200, "ops", "/deployments/d:a/changes", {"day": 7, "criticality": 4}
+        )
+        self.scan("d:a", "1.10.0", 5)
+        self.assertEqual(
+            self.expect(200, "ops", "/exposures?as_of=5")["exposures"], [reopened]
+        )
+        path, request = "/advisories/A/withdrawal", {"day": 8}
+        first = self.expect(200, "feed", path, request, key="withdraw")
+        self.assertEqual(first["advisory"]["withdrawn_day"], 8)
+        self.assertEqual(self.expect(200, "feed", path, request, key="withdraw"), first)
+        self.assertEqual(self.expect(200, "ops", "/exposures")["exposures"], [])
+        self.assertEqual(
+            self.expect(200, "ops", "/exposures?as_of=7")["exposures"], [reopened]
+        )
+        self.error(409, "withdrawn", "feed", path, request)
+        self.error(409, "withdrawn", "feed", "/advisories/A/exploited", {"day": 8})
+        self.error(
+            409,
+            "withdrawn",
+            "feed",
+            "/advisories/A/amendments",
+            {"day": 8, "severity": 80},
+        )
+
+    def test_late_flag_and_risk_acceptance_cover_the_read_day(self):
+        self.release("1.0.0")
+        self.scan("d:a", "1.0.0", 1)
+        self.publish("A", 95, 2)
+        flag = "/advisories/A/exploited"
+        self.error(422, "validation_failed", "feed", flag, {"day": 9, "since": True})
+        self.error(409, "before_publication", "feed", flag, {"day": 9, "since": 1})
+        request = {"deployment_id": "d:a", "advisory_id": "A", "day": 12, "until": 16}
+        self.error(404, "not_found", "south", "/acceptances", request)
+        self.error(
+            409,
+            "not_exposed",
+            "north",
+            "/acceptances",
+            {**request, "advisory_id": "absent"},
+        )
+        self.assertEqual(
+            self.expect(201, "north", "/acceptances", request, key="accept"),
+            {
+                "acceptance": {
+                    "deployment_id": "d:a",
+                    "advisory_id": "A",
+                    "from": 12,
+                    "until": 16,
+                }
+            },
+        )
+        self.expect(201, "ops", "/acceptances", {**request, "day": 13, "until": 14})
+        advisory = self.expect(200, "feed", flag, {"day": 15, "since": 8})["advisory"]
+        self.assertEqual(advisory["exploited_day"], 8)
+        former = self.expect(200, "ops", "/summary?as_of=10&known=14")
+        newer = self.expect(200, "ops", "/summary?as_of=10&known=15")
+        self.assertEqual((former["risk"], former["exploited_open"]), (950, 0))
+        self.assertEqual((newer["risk"], newer["exploited_open"]), (9500, 1))
+        current = self.expect(200, "ops", "/summary")
+        self.assertEqual(
+            current,
+            {
+                "day": 15,
+                "open_exposures": 1,
+                "overdue": 0,
+                "exploited_open": 1,
+                "risk": 0,
+            },
+        )
+        view = self.expect(200, "ops", "/exposures?as_of=12")["exposures"][0]
+        self.assertEqual((view["accepted_until"], view["overdue"]), (16, False))
+        self.expect(
+            200, "ops", "/deployments/d:a/changes", {"day": 17, "criticality": 3}
+        )
+        self.assertEqual(self.expect(200, "ops", "/summary?as_of=16")["risk"], 0)
+        self.assertEqual(self.expect(200, "ops", "/summary")["risk"], 14250)
+        self.expect(201, "north", "/acceptances", request, key="accept")
+        expired = self.expect(200, "ops", "/exposures")["exposures"][0]
+        self.assertEqual((expired["accepted_until"], expired["overdue"]), (None, True))
+
+    def test_stage_three_import_preserves_as_of_and_adds_two_import_floors(self):
+        self.release("1.0.0")
+        self.scan("d:a", "1.0.0", 2)
+        self.publish("A", 95, 3)
+        self.expect(
+            200, "ops", "/deployments/d:a/changes", {"day": 9, "criticality": 3}
+        )
+        native = self.expect(200, None, "/_test/export")
+        state = json.loads(zlib.decompress(base64.b64decode(native["state"])))
+        previous = {name: state.get(name, []) for name in STAGE_3_TABLES}
+        previous["advisories"] = [row[:8] for row in previous["advisories"]]
+        previous["history"] = [row[:-1] for row in previous["history"]]
+        legacy = {
+            "format": STAGE_3_FORMAT,
+            "sha256": fingerprint(json_text(previous)),
+            "state": previous,
+        }
+        self.assertEqual(self.service.ask("/_test/import", legacy), (204, None))
+        self.assertEqual(self.expect(200, "ops", "/summary?as_of=3")["risk"], 190)
+        self.error(422, "validation_failed", "ops", "/summary?as_of=3&known=8")
+        self.assertEqual(
+            self.expect(200, "ops", "/summary?as_of=3&known=9")["risk"], 190
+        )
+        self.error(
+            409,
+            "stale_time",
+            "scanner",
+            "/deployments/d:a/scans",
+            {"day": 8, "packages": []},
+        )
+        self.scan("d:a", None, 9)
+        self.assertEqual(self.expect(200, "ops", "/summary")["open_exposures"], 0)
+        roundtrip = self.expect(200, None, "/_test/export")
+        self.assertEqual(self.service.ask("/_test/import", roundtrip), (204, None))
+        self.error(422, "validation_failed", "ops", "/summary?as_of=3&known=8")
+        self.error(
+            409,
+            "stale_time",
+            "scanner",
+            "/deployments/d:a/scans",
+            {"day": 8, "packages": []},
+        )
+
     def test_stage_two_import_preserves_history_floor_and_completed_response_bytes(
         self,
     ):
@@ -917,8 +1133,9 @@ class CoreTest(unittest.TestCase):
         )
         native = self.expect(200, None, "/_test/export")
         state = json.loads(zlib.decompress(base64.b64decode(native["state"])))
-        previous = {name: state[name] for name in STAGE_2_TABLES}
+        previous = {name: state.get(name, []) for name in STAGE_2_TABLES}
         previous["releases"] = [row[:-1] for row in previous["releases"]]
+        previous["history"] = [row[:-1] for row in previous["history"]]
         response = json_text({"release": body})
         for row in previous["responses"]:
             if row[3] == "/releases":
