@@ -125,6 +125,23 @@ button:disabled { color: var(--muted); cursor: default; opacity: 0.66; }
   margin: 0.2rem 0;
 }
 .metrics p { font-size: 0.8rem; color: var(--muted); }
+.history-form {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  margin-top: 0.8rem;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.65rem;
+  background: var(--surface);
+}
+.history-input { flex: 0 1 9rem; min-width: 0; }
+.history-input input { padding-inline: 0.65rem; font-variant-numeric: tabular-nums; }
+#history-hint { flex-basis: 100%; color: var(--muted); font-size: 0.8rem; }
+#history-error { flex-basis: 100%; margin: 0; }
+#view-day { margin-top: 0.25rem; }
+.via { margin-top: 0.22rem; }
 .list-toolbar { align-items: end; }
 #list-caption { margin-top: 0.32rem; }
 .table-surface {

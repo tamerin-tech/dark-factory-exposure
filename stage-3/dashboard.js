@@ -4,6 +4,7 @@ const byId = (id) => document.getElementById(id);
 const dashboard = byId("dashboard");
 const tokenInput = byId("ops-token");
 const ecosystemFilter = byId("ecosystem-filter");
+const historyInput = byId("as-of");
 const refresh = document.querySelector('[data-testid="dashboard-refresh"]');
 const exposureList = byId("exposures");
 const scopeNames = {
@@ -29,6 +30,8 @@ let activeToken = "";
 let requestId = 0;
 let controller;
 let lastRequest;
+let requestedDay = "";
+let shownDay = "";
 
 class RequestError extends Error {
   constructor(status) {
@@ -59,10 +62,11 @@ async function get(path, token, signal) {
   return exactJson(await response.text());
 }
 
-function exposurePath(ecosystem, limit, after = "") {
+function exposurePath(ecosystem, limit, asOf, after = "") {
   const query = new URLSearchParams({ limit: String(limit) });
   if (ecosystem) query.set("ecosystem", ecosystem);
   if (after) query.set("after", after);
+  if (asOf !== "") query.set("as_of", asOf);
   return `/exposures?${query}`;
 }
 
@@ -101,9 +105,17 @@ function renderExposure(row, day) {
   const state = row.exploited ? "exploited" : row.overdue ? "overdue" : "open";
   const due = field("Fix-by day", `${prefix}-due`, row.fix_by, "due-day");
   due.append(element("span", dueContext(row.fix_by, day), "row-note"));
+  const packageCell = field("Package", `${prefix}-package`, `${row.ecosystem} ${row.package}`);
+  if (Array.isArray(row.via)) {
+    const via = element("span", row.via.join(", ") || "No top-level package");
+    via.dataset.testid = `${prefix}-via`;
+    const note = element("span", "Via ", "row-note via");
+    note.append(via);
+    packageCell.append(note);
+  }
   item.append(
     identity,
-    field("Package", `${prefix}-package`, `${row.ecosystem} ${row.package}`),
+    packageCell,
     field("Version", `${prefix}-version`, row.version, "version"),
     due,
     field("State", `${prefix}-state`, state, `state ${state}`),
@@ -118,7 +130,7 @@ function rowCount(shown, total, ecosystem) {
   byId("list-caption").textContent = `${count} · ${scopeNames[ecosystem]}`;
 }
 
-async function countMatches(firstPage, ecosystem, token, signal) {
+async function countMatches(firstPage, ecosystem, asOf, token, signal) {
   let page = firstPage;
   let count = page.exposures.length;
   let previous = "";
@@ -128,7 +140,7 @@ async function countMatches(firstPage, ecosystem, token, signal) {
     const cursor = `${last.deployment_id}/${last.advisory_id}`;
     if (cursor === previous) throw new Error("The exposure list did not advance.");
     previous = cursor;
-    page = await get(exposurePath(ecosystem, 500, cursor), token, signal);
+    page = await get(exposurePath(ecosystem, 500, asOf, cursor), token, signal);
     count += page.exposures.length;
   }
   return count;
@@ -142,6 +154,9 @@ function setSnapshotStatus(text, stale = false) {
 
 function showAuthError() {
   activeToken = "";
+  requestedDay = "";
+  shownDay = "";
+  historyInput.value = "";
   dashboard.hidden = true;
   refresh.disabled = true;
   const error = byId("auth-error");
@@ -150,9 +165,27 @@ function showAuthError() {
   tokenInput.focus();
 }
 
-function showRequestError(error) {
+function setHistoryError(message = "") {
+  const target = byId("history-error");
+  target.textContent = message;
+  target.hidden = !message;
+  if (message) {
+    historyInput.setAttribute("aria-invalid", "true");
+    historyInput.focus();
+  } else {
+    historyInput.removeAttribute("aria-invalid");
+  }
+}
+
+function showRequestError(error, asOf) {
   if (error instanceof RequestError && (error.status === 401 || error.status === 403)) {
     showAuthError();
+    return;
+  }
+  if (error instanceof RequestError && error.status === 422 && asOf !== "") {
+    requestedDay = shownDay;
+    if (asOf === shownDay) setSnapshotStatus("Out of date · Last read", true);
+    setHistoryError("That day is outside the available history. Enter a recorded day or choose Current day.");
     return;
   }
   byId("request-message").textContent = dashboard.hidden
@@ -162,14 +195,16 @@ function showRequestError(error) {
   byId("request-error").hidden = false;
 }
 
-async function load({ token, ecosystem }) {
+async function load({ token, ecosystem, asOf }) {
   const id = ++requestId;
   controller?.abort();
   controller = new AbortController();
   const { signal } = controller;
-  lastRequest = { token, ecosystem };
+  lastRequest = { token, ecosystem, asOf };
+  requestedDay = asOf;
   byId("auth-error").hidden = true;
   byId("request-error").hidden = true;
+  setHistoryError();
   if (activeToken !== token) {
     dashboard.hidden = true;
     refresh.disabled = true;
@@ -187,9 +222,10 @@ async function load({ token, ecosystem }) {
     : "Refreshing fleet data…";
   byId("loading-status").hidden = false;
   try {
+    const summaryPath = asOf === "" ? "/summary" : `/summary?${new URLSearchParams({ as_of: asOf })}`;
     const [summary, page] = await Promise.all([
-      get("/summary", token, signal),
-      get(exposurePath(ecosystem, 50), token, signal),
+      get(summaryPath, token, signal),
+      get(exposurePath(ecosystem, 50, asOf), token, signal),
     ]);
     if (id !== requestId) return;
 
@@ -208,6 +244,11 @@ async function load({ token, ecosystem }) {
     lastRead.dateTime = read.toISOString();
     lastRead.textContent = readFormat.format(read);
     setSnapshotStatus("Read");
+    shownDay = asOf;
+    byId("view-day").textContent = asOf === "" ? "Current fleet" : `End of day ${summary.day}`;
+    byId("reporting-context").textContent = asOf === ""
+      ? "Latest accepted day covered by the data."
+      : "The day selected for this historical view.";
     activeToken = token;
     ecosystemFilter.value = ecosystem;
     refresh.disabled = false;
@@ -219,12 +260,12 @@ async function load({ token, ecosystem }) {
     const total = !ecosystem ? summary.open_exposures : rows.length;
     rowCount(rows.length, hasCount ? total : null, ecosystem);
     if (!hasCount) {
-      const count = await countMatches(page, ecosystem, token, signal);
+      const count = await countMatches(page, ecosystem, asOf, token, signal);
       if (id === requestId) rowCount(rows.length, count, ecosystem);
     }
   } catch (error) {
     if (id === requestId) {
-      showRequestError(error);
+      showRequestError(error, asOf);
       if (!dashboard.hidden && byId("list-caption").textContent.includes("Counting")) {
         byId("list-caption").textContent = `Showing ${exposureList.childElementCount} · Total unavailable · ${scopeNames[ecosystem]}`;
       }
@@ -237,15 +278,38 @@ async function load({ token, ecosystem }) {
   }
 }
 
+function readFleet(token = activeToken, asOf = requestedDay) {
+  void load({ token, ecosystem: ecosystemFilter.value, asOf });
+}
+
 byId("access-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  void load({ token: tokenInput.value, ecosystem: ecosystemFilter.value });
+  const token = tokenInput.value;
+  if (token !== activeToken) historyInput.value = "";
+  readFleet(token, token === activeToken ? requestedDay : "");
 });
-refresh.addEventListener("click", () => {
-  void load({ token: activeToken, ecosystem: ecosystemFilter.value });
+refresh.addEventListener("click", () => readFleet());
+ecosystemFilter.addEventListener("change", () => readFleet());
+byId("history-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const day = historyInput.value.trim();
+  if (!/^[0-9]+$/.test(day)) {
+    requestId++;
+    controller?.abort();
+    requestedDay = shownDay;
+    dashboard.setAttribute("aria-busy", "false");
+    byId("loading-status").hidden = true;
+    byId("request-error").hidden = true;
+    setHistoryError("Enter a day as a nonnegative whole number.");
+    return;
+  }
+  const asOf = day.replace(/^0+(?=\d)/, "");
+  historyInput.value = asOf;
+  readFleet(activeToken, asOf);
 });
-ecosystemFilter.addEventListener("change", () => {
-  void load({ token: activeToken, ecosystem: ecosystemFilter.value });
+byId("current-day").addEventListener("click", () => {
+  historyInput.value = "";
+  readFleet(activeToken, "");
 });
 byId("retry").addEventListener("click", () => {
   if (lastRequest) void load(lastRequest);

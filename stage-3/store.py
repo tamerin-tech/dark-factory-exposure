@@ -14,10 +14,12 @@ from functools import cache
 from itertools import chain
 from pathlib import Path
 from queue import Empty, Queue
-from threading import Lock, Semaphore, Thread
+from threading import Event, Lock, Semaphore, Thread
 from time import monotonic
 from typing import Any
 
+import historical
+import provenance
 from validation import (
     affected,
     canonical_version,
@@ -28,7 +30,8 @@ from validation import (
     package_ecosystem,
 )
 
-SCHEMA = """
+SCHEMA = (
+    """
 CREATE TABLE IF NOT EXISTS clock (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     day TEXT NOT NULL
@@ -63,8 +66,11 @@ CREATE TABLE IF NOT EXISTS releases (
     version TEXT NOT NULL,
     day TEXT NOT NULL,
     yanked_day TEXT,
+    requires TEXT NOT NULL CHECK (json_valid(requires) AND json_type(requires) = 'array'),
     PRIMARY KEY (ecosystem, package, version_identity)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS releases_with_requirements
+    ON releases (ecosystem, package, version_identity) WHERE requires <> '[]';
 CREATE TABLE IF NOT EXISTS running (
     deployment_id TEXT NOT NULL REFERENCES deployments,
     ecosystem TEXT NOT NULL,
@@ -163,9 +169,11 @@ CREATE TABLE IF NOT EXISTS responses (
     PRIMARY KEY (role, subject, request_key)
 ) STRICT, WITHOUT ROWID;
 """
+    + historical.SCHEMA
+)
 
 
-TABLES = {
+STAGE_2_TABLES = {
     "clock": 2,
     "teams": 1,
     "callers": 5,
@@ -180,13 +188,15 @@ TABLES = {
     "plans": 3,
     "responses": 7,
 }
-STATE_FORMAT = "exposure-stage-2-v1"
+TABLES = {**STAGE_2_TABLES, "releases": 7, "history_bounds": 2, "risk_history": 2}
+STATE_FORMAT = "exposure-stage-3-v1"
+STAGE_2_FORMAT = "exposure-stage-2-v1"
 LEGACY_FORMAT = "exposure-stage-1-v1"
 LEGACY_TABLES = {
     name: {"releases": 3, "running": 3, "advisories": 7, "open_exposures": 4}.get(
         name, width
     )
-    for name, width in TABLES.items()
+    for name, width in STAGE_2_TABLES.items()
     if name != "freezes"
 }
 
@@ -213,23 +223,32 @@ class Store:
         self.pending: Queue[tuple[Callable, Future] | None] = Queue()
         self.export_lock = Lock()
         self.export_cache: tuple[int, bytes] | None = None
+        self.checkpoint_needed = Event()
+        self.checkpoint_stop = Event()
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.anchor = self.connect()
         try:
             self.anchor.execute("PRAGMA journal_mode = WAL")
             self.anchor.executescript(SCHEMA)
             self.anchor.execute("INSERT OR IGNORE INTO clock VALUES (1, '0')")
+            self.anchor.execute("INSERT OR IGNORE INTO history_bounds VALUES (1, '0')")
             self.anchor.execute("INSERT OR IGNORE INTO state_generation VALUES (1, 0)")
             self.export_queries = {name: self.export_query(name) for name in TABLES}
             if not self.anchor.execute(
                 "SELECT 1 FROM risk_by_due_date LIMIT 1"
             ).fetchone():
                 rebuild_risk(self.anchor)
+            if not self.anchor.execute(
+                "SELECT 1 FROM open_exposures_by_day LIMIT 1"
+            ).fetchone():
+                historical.rebuild_open_days(self.anchor)
         except BaseException:
             self.anchor.close()
             raise
         self.writer = Thread(target=self.run_writer, daemon=True)
+        self.checkpointer = Thread(target=self.run_checkpointer, daemon=True)
         self.writer.start()
+        self.checkpointer.start()
 
     def close(self):
         with self.submit_lock:
@@ -238,6 +257,8 @@ class Store:
             self.closed = True
             self.pending.put(None)
         self.writer.join()
+        self.checkpoint_stop.set()
+        self.checkpointer.join()
         self.anchor.close()
 
     def export_query(self, table):
@@ -257,9 +278,36 @@ class Store:
     def run_writer(self):
         db = self.connect()
         db.execute("PRAGMA cache_size = -32768")
-        db.execute("PRAGMA wal_autocheckpoint = 8000")
+        db.execute("PRAGMA wal_autocheckpoint = 0")
         try:
             self.drain_writes(db)
+        finally:
+            db.close()
+
+    def run_checkpointer(self):
+        # Full synchronous commits make replies durable. Move WAL copying off the writer.
+        db = self.connect()
+        try:
+            wal_limit = 8_000 * db.execute("PRAGMA page_size").fetchone()[0]
+            wal_path = Path(self.path + "-wal")
+            while not self.checkpoint_stop.wait(0.35):
+                if not self.checkpoint_needed.is_set():
+                    continue
+                try:
+                    if wal_path.stat().st_size < wal_limit:
+                        continue
+                except FileNotFoundError:
+                    continue
+                self.checkpoint_needed.clear()
+                try:
+                    _, frames, copied = db.execute(
+                        "PRAGMA wal_checkpoint(PASSIVE)"
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    self.checkpoint_needed.set()
+                else:
+                    if copied < frames:
+                        self.checkpoint_needed.set()
         finally:
             db.close()
 
@@ -322,14 +370,19 @@ class Store:
         with self.write_lock if write else self.read_slots:
             db = self.connect() if connection is None else connection
             try:
+                if write and connection is None:
+                    db.execute("PRAGMA wal_autocheckpoint = 0")
                 changes_before = db.total_changes
                 db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 yield db
-                if write and db.total_changes != changes_before:
+                changed = write and db.total_changes != changes_before
+                if changed:
                     db.execute(
                         "UPDATE state_generation SET generation = generation + 1 WHERE singleton = 1"
                     )
                 db.commit()
+                if changed:
+                    self.checkpoint_needed.set()
             except BaseException:
                 db.rollback()
                 raise
@@ -341,6 +394,7 @@ class Store:
         with self.transaction(write=True) as db:
             clear(db)
             db.execute("INSERT INTO clock VALUES (1, '0')")
+            db.execute("INSERT INTO history_bounds VALUES (1, '0')")
             db.executemany(
                 "INSERT INTO teams VALUES (?)",
                 [(team["team_id"],) for team in body["teams"]],
@@ -400,6 +454,7 @@ class Store:
                         f"INSERT INTO {name} VALUES ({placeholders})", state[name]
                     )
                 rebuild_risk(db)
+                historical.rebuild_open_days(db)
         except (
             sqlite3.IntegrityError,
             sqlite3.ProgrammingError,
@@ -407,6 +462,7 @@ class Store:
             UnicodeError,
             ValueError,
             TypeError,
+            KeyError,
             RecursionError,
             zlib.error,
         ):
@@ -417,12 +473,16 @@ def validated_snapshot(body):
     if (
         type(body) is not dict
         or body.keys() != {"format", "sha256", "state"}
-        or body["format"] not in (STATE_FORMAT, LEGACY_FORMAT)
+        or body["format"] not in (STATE_FORMAT, STAGE_2_FORMAT, LEGACY_FORMAT)
     ):
         invalid("The import document has an unsupported format.")
     state, checksum = body["state"], body["sha256"]
-    legacy = body["format"] == LEGACY_FORMAT
-    tables = LEGACY_TABLES if legacy else TABLES
+    source = body["format"]
+    tables = {
+        STATE_FORMAT: TABLES,
+        STAGE_2_FORMAT: STAGE_2_TABLES,
+        LEGACY_FORMAT: LEGACY_TABLES,
+    }[source]
     if type(state) is str:
         unpacked = zlib.decompress(base64.b64decode(state, validate=True))
         digest = hashlib.sha256(unpacked).hexdigest()
@@ -452,7 +512,23 @@ def validated_snapshot(body):
         or not decimal_day(state["clock"][0][1])
     ):
         invalid("The import document contains an invalid day.")
-    return migrate_legacy_state(state) if legacy else state
+    if source == LEGACY_FORMAT:
+        state = migrate_legacy_state(state)
+    if source != STATE_FORMAT:
+        state["releases"] = [(*row, "[]") for row in state["releases"]]
+        floor = state["clock"][0][1] if source == STAGE_2_FORMAT else "0"
+        state["history_bounds"] = [(1, floor)]
+        state["risk_history"] = (
+            historical.legacy_risk_history(state) if source == LEGACY_FORMAT else []
+        )
+    if (
+        len(state["history_bounds"]) != 1
+        or state["history_bounds"][0][0] != 1
+        or not decimal_day(state["history_bounds"][0][1])
+        or int(state["history_bounds"][0][1]) > int(state["clock"][0][1])
+    ):
+        invalid("The import document contains an invalid history floor.")
+    return state
 
 
 def migrate_legacy_state(state):
@@ -500,6 +576,7 @@ def decimal_day(value):
 
 def clear(db):
     db.execute("DELETE FROM risk_by_due_date")
+    db.execute("DELETE FROM open_exposures_by_day")
     for name in reversed(TABLES):
         db.execute(f"DELETE FROM {name}")
 
@@ -591,11 +668,19 @@ def publish_release(db, body, _resource):
         (ecosystem, package, identity),
     ).fetchone():
         conflict("already_released", "That package version has already been released.")
+    requires = body.get("requires", [])
     db.execute(
-        "INSERT INTO releases VALUES (?, ?, ?, ?, ?, NULL)",
-        (ecosystem, package, identity, body["version"], str(body["day"])),
+        "INSERT INTO releases VALUES (?, ?, ?, ?, ?, NULL, ?)",
+        (
+            ecosystem,
+            package,
+            identity,
+            body["version"],
+            str(body["day"]),
+            json_text(requires),
+        ),
     )
-    return 201, {"release": {**body, "ecosystem": ecosystem}}
+    return 201, {"release": {**body, "ecosystem": ecosystem, "requires": requires}}
 
 
 def release_identity(body):
@@ -685,6 +770,7 @@ def publish_advisory(db, body, _resource):
             criticality_sum += criticality
     if exposures:
         insert_exposures(db, exposures)
+        historical.adjust_open_days(db, {opened_day: len(exposures)})
         adjust_risk(db, {fix_by: (len(exposures), 0, severity * criticality_sum)})
     advisory = {
         name: body[name]
@@ -827,7 +913,7 @@ def reconcile_exposures(db, deployment, changed, removed, day):
     placeholders = ",".join("(?, ?)" for _ in packages)
     candidates = db.execute(
         f"""WITH changed_packages (ecosystem, package) AS (VALUES {placeholders})
-        SELECT a.advisory_id, a.ecosystem, a.package, a.ranges, a.severity, a.exploited_day IS NOT NULL, e.fix_by
+        SELECT a.advisory_id, a.ecosystem, a.package, a.ranges, a.severity, a.exploited_day IS NOT NULL, e.fix_by, e.opened_day
         FROM changed_packages JOIN advisories AS a USING (ecosystem, package)
         LEFT JOIN open_exposures AS e ON e.advisory_id = a.advisory_id AND e.deployment_id = ?
     """,
@@ -836,6 +922,7 @@ def reconcile_exposures(db, deployment, changed, removed, day):
     opened, closed = [], []
     next_fix_by = {delay: str(day + delay) for delay in (7, 30, 90, 180)}
     deltas: defaultdict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
+    open_day_deltas: defaultdict[str, int] = defaultdict(int)
     day_text = str(day)
     for (
         advisory_id,
@@ -845,6 +932,7 @@ def reconcile_exposures(db, deployment, changed, removed, day):
         severity,
         exploited,
         fix_by,
+        opened_day,
     ) in candidates:
         version = changed.get((ecosystem, package))
         exposed = version is not None and affected(ecosystem, version, ranges)
@@ -853,26 +941,36 @@ def reconcile_exposures(db, deployment, changed, removed, day):
         if exposed:
             fix_by = next_fix_by[delivery_buffer(severity)]
             opened.append((deployment_id, advisory_id, day_text, fix_by, ecosystem))
+            open_day_deltas[day_text] += 1
         else:
             closed.append(advisory_id)
+            open_day_deltas[opened_day] -= 1
         sign = 1 if exposed else -1
         delta = deltas[fix_by]
         delta[0] += sign
         delta[1] += sign * exploited
         delta[2] += sign * criticality * severity * (1 + 9 * exploited)
-    insert_exposures(db, opened)
     if closed:
-        placeholders = ",".join("?" for _ in closed)
-        selector = f"WHERE deployment_id = ? AND advisory_id IN ({placeholders})"
+        selector = "WHERE deployment_id = ?"
+        close_parameters = [deployment_id]
+        total = db.execute(
+            f"SELECT COUNT(*) FROM open_exposures {selector}", close_parameters
+        ).fetchone()[0]
+        if total != len(closed):
+            placeholders = ",".join("?" for _ in closed)
+            selector += f" AND advisory_id IN ({placeholders})"
+            close_parameters.extend(closed)
         db.execute(
             f"""
             INSERT INTO closed_exposures (deployment_id, advisory_id, opened_day, fix_by, closed_day)
             SELECT deployment_id, advisory_id, opened_day, fix_by, ? FROM open_exposures {selector}
         """,
-            (day_text, deployment_id, *closed),
+            (day_text, *close_parameters),
         )
-        db.execute(f"DELETE FROM open_exposures {selector}", (deployment_id, *closed))
+        db.execute(f"DELETE FROM open_exposures {selector}", close_parameters)
+    insert_exposures(db, opened)
     adjust_risk(db, deltas)
+    historical.adjust_open_days(db, open_day_deltas)
 
 
 def change(db, body, deployment):
@@ -895,7 +993,7 @@ def change(db, body, deployment):
     }
 
 
-def exposure_response(row, day):
+def exposure_response(row, day, via):
     (
         deployment_id,
         advisory_id,
@@ -917,40 +1015,84 @@ def exposure_response(row, day):
         "fix_by": fix_by,
         "exploited": bool(exploited),
         "overdue": day > fix_by,
+        "via": via,
     }
 
 
-def exposure_page(db, deployment_id, team_id, limit, after, ecosystem):
-    conditions, params = [], []
+def exposure_page(db, deployment_id, team_id, limit, after, ecosystem, as_of=None):
+    current = current_day(db)
+    historical_view = as_of is not None and as_of < current
+    day = current if as_of is None else as_of
+    conditions, params = [], {"day": str(day), "count": limit + 1}
     if deployment_id is not None:
-        conditions.append("e.deployment_id = ?")
-        params.append(deployment_id)
+        conditions.append("e.deployment_id = :deployment")
+        params["deployment"] = deployment_id
     if team_id is not None:
         conditions.append(
-            "e.deployment_id IN (SELECT deployment_id FROM deployments WHERE team_id = ?)"
+            "e.deployment_id IN (SELECT deployment_id FROM deployments WHERE team_id = :team)"
         )
-        params.append(team_id)
+        params["team"] = team_id
     if after is not None:
-        conditions.append("(e.deployment_id, e.advisory_id) > (?, ?)")
-        params.extend(after)
+        conditions.append(
+            "(e.deployment_id, e.advisory_id) > (:after_deployment, :after_advisory)"
+        )
+        params["after_deployment"], params["after_advisory"] = after
     if ecosystem is not None:
-        conditions.append("e.ecosystem = ?")
-        params.append(ecosystem)
-    where = "WHERE " + " AND ".join(conditions) if conditions else ""
-    params.append(limit + 1)
-    rows = db.execute(
-        f"{EXPOSURE_QUERY} {where} ORDER BY e.deployment_id, e.advisory_id LIMIT ?",
-        params,
-    ).fetchall()
-    day = current_day(db)
+        params["ecosystem"] = ecosystem
+    if historical_view:
+        entries = historical.exposure_rows(db, conditions, params)
+        deployment_ids = {row[0] for row in entries[:limit]}
+        packages = {
+            deployment: {
+                (row["ecosystem"], row["package"]): row["version"]
+                for row in historical.latest_scan(db, deployment, str(day))[1]
+            }
+            for deployment in deployment_ids
+        }
+        sources = provenance.historical_sources(db, packages)
+        rows = [
+            (*entry[:4], packages[entry[0]][(entry[2], entry[3])], *entry[4:])
+            for entry in entries[:limit]
+        ]
+    else:
+        if ecosystem is not None:
+            conditions.append("e.ecosystem = :ecosystem")
+        where = "WHERE " + " AND ".join(conditions) if conditions else ""
+        entries = db.execute(
+            f"{EXPOSURE_QUERY} {where} ORDER BY e.deployment_id, e.advisory_id LIMIT :count",
+            params,
+        ).fetchall()
+        rows = entries[:limit]
+        sources = provenance.current_sources(db, {row[0] for row in rows})
     return {
-        "exposures": [exposure_response(row, day) for row in rows[:limit]],
-        "has_more": len(rows) > limit,
+        "exposures": [
+            exposure_response(
+                row, day, sources.get(row[0], {}).get((row[2], row[3]), [row[3]])
+            )
+            for row in rows
+        ],
+        "has_more": len(entries) > limit,
     }
 
 
-def summary(db):
-    day = str(current_day(db))
+def summary(db, as_of=None):
+    current = current_day(db)
+    if as_of is not None and as_of < current:
+        totals = {
+            "day": as_of,
+            "open_exposures": 0,
+            "overdue": 0,
+            "exploited_open": 0,
+            "risk": 0,
+        }
+        for fix_by, count, exploited, risk in historical.risk_buckets(db, str(as_of)):
+            overdue = as_of > int(fix_by)
+            totals["open_exposures"] += count
+            totals["overdue"] += count if overdue else 0
+            totals["exploited_open"] += exploited
+            totals["risk"] += risk * (5 if overdue else 1)
+        return totals
+    day = str(current)
     row = db.execute(
         """
         SELECT COALESCE(SUM(open_count), 0) AS open_exposures, COALESCE(SUM(overdue * open_count), 0) AS overdue,
@@ -986,15 +1128,18 @@ def plan(db, body, _resource, policy):
         deployment_response(row, package_lists[row["deployment_id"]])
         for row in db.execute("SELECT * FROM deployments ORDER BY deployment_id")
     ]
+    decode_requirements = cache(json.loads)
     releases = [
         {
             "ecosystem": ecosystem,
             "package": package,
             "version": version,
             "day": int(released),
+            "yanked_day": day_or_none(yanked),
+            "requires": decode_requirements(requires),
         }
-        for ecosystem, package, version, released in db.execute(
-            "SELECT ecosystem, package, version, day FROM releases WHERE yanked_day IS NULL ORDER BY ecosystem, package, version"
+        for ecosystem, package, version, released, yanked, requires in db.execute(
+            "SELECT ecosystem, package, version, day, yanked_day, requires FROM releases ORDER BY ecosystem, package, version"
         )
     ]
     advisories = [
@@ -1049,11 +1194,20 @@ def planner_exposures(db, day, package_lists, advisories):
             (row["ecosystem"], row["package"]): row["version"] for row in packages
         }
         cursor.execute(
-            """SELECT json_group_array(json_array(advisory_id, opened_day, fix_by))
+            """SELECT group_concat(advisory_id), group_concat(opened_day), group_concat(fix_by)
                FROM open_exposures WHERE deployment_id = ?""",
             (deployment_id,),
         )
-        for advisory_id, opened_day, fix_by in json.loads(cursor.fetchone()[0]):
+        advisory_ids, opened_days, due_days = cursor.fetchone()
+        if advisory_ids is None:
+            continue
+        # IDs and decimal days contain no commas and the three columns are non-null.
+        for advisory_id, opened_day, fix_by in zip(
+            advisory_ids.split(","),
+            opened_days.split(","),
+            due_days.split(","),
+            strict=True,
+        ):
             package_key, exploited = advisory_facts[advisory_id]
             due = parse_day(fix_by)
             rows.append(

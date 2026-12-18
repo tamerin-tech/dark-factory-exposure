@@ -420,6 +420,19 @@ class PlannerTest(unittest.TestCase):
         self.assertEqual(incidence.risk_scale(0, 3), 304)
         self.assertEqual(incidence.risk_scale(5, 3), 340)
 
+    def test_recent_incidence_counts_only_days_at_risk_in_two_weeks(self):
+        observations = [
+            {"published_day": 14, "exploited_day": 18},
+            {"published_day": 0, "exploited_day": 2},
+            {"published_day": 10, "exploited_day": None},
+            {"published_day": 0, "exploited_day": None},
+        ]
+        incidence = planner._recent_exploits(21, observations)
+        assert incidence is not None
+        self.assertEqual(incidence.scale, 56)
+        self.assertEqual(incidence.risk_scale(3, 4), 83)
+        self.assertIsNone(planner._recent_exploits(21, observations[1:]))
+
     def test_weekly_swap_prices_the_day_a_second_repair_can_move_to(self):
         scenario = {
             "day": 0,
@@ -524,6 +537,215 @@ class PlannerTest(unittest.TestCase):
                                 for row in rows
                             )
                         )
+
+
+def requirement(package, start=None, fixed=None):
+    return {"package": package, "range": {"introduced": start, "fixed": fixed}}
+
+
+def inventory_row(name, packages, ecosystem="plain"):
+    return {
+        **deployment(name, "1.0.0"),
+        "packages": [
+            {"package": package, "version": version, "ecosystem": ecosystem}
+            for package, version in packages.items()
+        ],
+    }
+
+
+class DependencyPlannerTest(unittest.TestCase):
+    def test_group_estimate_prices_an_extra_slot_for_a_support_upgrade(self):
+        deployments = [inventory_row("d", {"libz": "1.0.0", "helper": "1.0.0"})]
+        releases = [
+            release("1.0.0"),
+            release("2.0.0"),
+            {**release("3.0.0"), "requires": [requirement("helper", "2.0.0")]},
+            release("1.0.0", "helper"),
+            release("2.0.0", "helper"),
+        ]
+        advisories = [advisory("fix", [(None, "2.0.0")])]
+        pairs, _, _ = planner._pairs(
+            0, deployments, releases, advisories, [exposure("d", "fix")], (), True
+        )
+        relation = planner._DeploymentPlans(
+            1, deployments, planner.ReleaseCatalog(0, releases)
+        )
+        preferred = planner._candidate_groups(0, pairs, 1, relation=relation)
+        key = "d", "plain", "libz"
+        pick = next(iter(preferred.values()))[0]
+        self.assertEqual(pairs[key].catalog.versions[pick.target], "2.0.0")
+
+    def test_clients_and_library_have_to_move_together(self):
+        scenario = {
+            "day": 0,
+            "deployments": [
+                inventory_row("d", dict.fromkeys(("libz", "client", "worker"), "1.0.0"))
+            ],
+            "advisories": [advisory("fix", [(None, "1.1.0")])],
+            "exposures": [exposure("d", "fix")],
+            "releases": [
+                release("1.0.0"),
+                release("1.1.0"),
+                release("2.0.0"),
+                {
+                    **release("1.0.0", "client"),
+                    "requires": [
+                        requirement("libz", fixed="1.1.0"),
+                    ],
+                },
+                {
+                    **release("1.0.0", "worker"),
+                    "requires": [
+                        requirement("libz", fixed="1.1.0"),
+                    ],
+                },
+                {
+                    **release("2.0.0", "client"),
+                    "requires": [
+                        requirement("libz", "1.1.0"),
+                    ],
+                },
+                {
+                    **release("2.0.0", "worker"),
+                    "requires": [
+                        requirement("libz", "1.1.0", "2.0.0"),
+                    ],
+                },
+            ],
+        }
+        for policy in ("baseline", "optimized"):
+            self.assertEqual(
+                planner.choose_upgrades(**scenario, slots=2, policy=policy), []
+            )
+            self.assertCountEqual(
+                planner.choose_upgrades(**scenario, slots=3, policy=policy),
+                [
+                    upgrade("d", "1.1.0"),
+                    upgrade("d", "2.0.0", "client"),
+                    upgrade("d", "2.0.0", "worker"),
+                ],
+            )
+            self.assertEqual(
+                planner.choose_upgrades(
+                    **scenario,
+                    slots=3,
+                    policy=policy,
+                    freezes=[{"deployment_id": "d", "from": 0, "until": 0, "day": 0}],
+                ),
+                [],
+            )
+
+    def test_baseline_chooses_minimum_bundle_across_eligible_root_versions(self):
+        scenario = {
+            "day": 0,
+            "slots": 3,
+            "deployments": [
+                inventory_row("d", dict.fromkeys(("libz", "b", "c"), "1.0.0"))
+            ],
+            "advisories": [advisory("fix", [(None, "2.0.0")])],
+            "exposures": [exposure("d", "fix")],
+            "releases": [
+                release("1.0.0"),
+                release("1.0.0", "b"),
+                release("1.0.0", "c"),
+                {
+                    **release("2.0.0"),
+                    "requires": [
+                        requirement("b", "2.0.0"),
+                        requirement("c", "2.0.0"),
+                    ],
+                },
+                {**release("3.0.0"), "requires": [requirement("b", "2.0.0")]},
+                release("2.0.0", "b"),
+                release("2.0.0", "c"),
+            ],
+        }
+        self.assertEqual(
+            planner.choose_upgrades(**scenario, policy="baseline"),
+            [upgrade("d", "3.0.0"), upgrade("d", "2.0.0", "b")],
+        )
+
+    def test_grouped_cycles_use_yanked_installations_and_paid_capacity(self):
+        ecosystem = "heron"
+        scenario = {
+            "day": 0,
+            "slots": 2,
+            "deployments": [
+                inventory_row(
+                    name, {"libz": "1.0.0", "client": "1.0", "broken": "1"}, ecosystem
+                )
+                for name in ("a", "b")
+            ],
+            "advisories": [advisory("fix", [(None, "2")], ecosystem=ecosystem)],
+            "exposures": [
+                exposure(name, "fix", "1.0.0", ecosystem=ecosystem)
+                for name in ("a", "b")
+            ],
+            "releases": [
+                release("1", ecosystem=ecosystem),
+                {
+                    **release("1", "client", ecosystem),
+                    "yanked_day": 0,
+                    "requires": [
+                        requirement("libz", fixed="2"),
+                    ],
+                },
+                {
+                    **release("2.0", ecosystem=ecosystem),
+                    "requires": [
+                        requirement("client", "2.0.0"),
+                    ],
+                },
+                {
+                    **release("2.0.0", "client", ecosystem),
+                    "requires": [
+                        requirement("libz", "2"),
+                    ],
+                },
+                {
+                    **release("1", "broken", ecosystem),
+                    "requires": [
+                        requirement("absent"),
+                    ],
+                },
+            ],
+        }
+        self.assertCountEqual(
+            planner.choose_upgrades(**scenario, policy="baseline"),
+            [
+                pick
+                for name in ("a", "b")
+                for pick in (
+                    upgrade(name, "2.0", ecosystem=ecosystem),
+                    upgrade(name, "2.0.0", "client", ecosystem),
+                )
+            ],
+        )
+
+    def test_baseline_retries_an_earlier_exposure_after_a_legal_single(self):
+        scenario = {
+            "day": 0,
+            "slots": 2,
+            "deployments": [inventory_row("d", {"libz": "1.0.0", "helper": "1.0.0"})],
+            "advisories": [
+                advisory("urgent", [(None, "2.0.0")], 100),
+                advisory("less", [(None, "2.0.0")], 40, package="helper"),
+            ],
+            "exposures": [
+                exposure("d", "urgent"),
+                exposure("d", "less", package="helper"),
+            ],
+            "releases": [
+                release("1.0.0"),
+                release("1.0.0", "helper"),
+                release("2.0.0", "helper"),
+                {**release("2.0.0"), "requires": [requirement("helper", "2.0.0")]},
+            ],
+        }
+        self.assertEqual(
+            planner.choose_upgrades(**scenario, policy="baseline"),
+            [upgrade("d", "2.0.0", "helper"), upgrade("d", "2.0.0")],
+        )
 
 
 if __name__ == "__main__":
