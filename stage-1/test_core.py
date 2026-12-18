@@ -390,10 +390,12 @@ class CoreTest(unittest.TestCase):
         self.release("1.10.0")
         self.publish("A", 90, 1)
         running = self.scan("d:a", "1.0.0", 1)["deployment"]
+        self.expect(200, "feed", "/advisories/A/exploited", {"day": 9})
         exposure = self.expect(200, "ops", "/exposures")["exposures"][0]
+        self.assertTrue(exposure["exploited"] and exposure["overdue"])
         upgrade = {"deployment_id": "d:a", "package": "library", "version": "1.10.0"}
         chooser = Mock(return_value=[upgrade])
-        body = {"day": 1, "slots": 1}
+        body = {"day": 9, "slots": 1}
         with patch.dict(
             sys.modules, {"planner": SimpleNamespace(choose_upgrades=chooser)}
         ):
@@ -414,7 +416,7 @@ class CoreTest(unittest.TestCase):
             self.expect(200, "ops", "/deployments/d:a")["deployment"], running
         )
         self.assertEqual(self.expect(200, "ops", "/exposures")["exposures"], [exposure])
-        self.scan("d:a", "1.10.0", 1)
+        self.scan("d:a", "1.10.0", 9)
         self.assertEqual(self.expect(200, "ops", "/exposures")["exposures"], [])
 
 
