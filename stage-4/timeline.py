@@ -284,7 +284,8 @@ def replace_periods(db, deployment, day, transitions, accepted):
     ):
         if advisory in ids:
             existing[advisory][opened, closed] = recorded
-    new_rows, superseded_rows = [], []
+    new_rows: list[tuple[str, str, str, str, str | None, int]] = []
+    superseded_rows: list[tuple[int, str, str, int, str]] = []
     for advisory, ecosystem, package, severity, exploited in candidates:
         previous = existing[advisory]
         opened = next(

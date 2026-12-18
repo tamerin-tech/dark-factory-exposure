@@ -1042,6 +1042,28 @@ class CoreTest(unittest.TestCase):
         self.expect(201, "ops", "/acceptances", {**request, "day": 13, "until": 14})
         advisory = self.expect(200, "feed", flag, {"day": 15, "since": 8})["advisory"]
         self.assertEqual(advisory["exploited_day"], 8)
+        chooser = Mock(
+            return_value=[
+                {
+                    "deployment_id": "d:a",
+                    "ecosystem": "plain",
+                    "package": "library",
+                    "version": "1.1.0",
+                }
+            ]
+        )
+        before = self.expect(200, "ops", "/deployments/d:a")
+        with patch.dict(
+            sys.modules, {"planner": SimpleNamespace(choose_upgrades=chooser)}
+        ):
+            self.expect(201, "ops", "/plans", {"day": 15, "slots": 1})
+        snapshot = chooser.call_args.kwargs
+        facts = snapshot["advisories"][0]
+        self.assertEqual(
+            (facts["exploited_day"], facts["exploited_observed_day"]), (8, 15)
+        )
+        self.assertEqual(snapshot["exposures"][0]["accepted_until"], 16)
+        self.assertEqual(self.expect(200, "ops", "/deployments/d:a"), before)
         former = self.expect(200, "ops", "/summary?as_of=10&known=14")
         newer = self.expect(200, "ops", "/summary?as_of=10&known=15")
         self.assertEqual((former["risk"], former["exploited_open"]), (950, 0))
