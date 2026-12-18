@@ -1,4 +1,4 @@
-"""Load a disposable fleet with dependency ancestry and historical changes."""
+"""Load a disposable fleet with late observations and accepted risk."""
 
 import argparse
 import json
@@ -125,17 +125,28 @@ def load(port: int) -> str:
             200,
             "scanner",
         )
-    post("/advisories/EX-wren/exploited", {"day": 3}, 200, "feed")
-    post(
-        "/deployments/central-01/scans",
-        {"packages": [*installed, worker], "day": 8},
-        200,
-        "scanner",
-    )
+    post("/advisories/EX-wren/exploited", {"day": 3, "since": 1}, 200, "feed")
     post(
         f"/deployments/{deployments[0]['deployment_id']}/changes",
         {"criticality": 5, "day": 14},
         200,
+        "ops",
+    )
+    post(
+        "/deployments/central-01/scans",
+        {"packages": [*installed, worker], "day": 2},
+        200,
+        "scanner",
+    )
+    post(
+        "/acceptances",
+        {
+            "deployment_id": "central-01",
+            "advisory_id": "EX-wren",
+            "day": 14,
+            "until": 20,
+        },
+        201,
         "ops",
     )
     return roles["ops"]
@@ -151,8 +162,10 @@ def main():
     credential = load(port)
     print(f"Dashboard  http://127.0.0.1:{args.dashboard_port or port}/dashboard")
     print(f"Ops token  {credential}")
+    print("Current    Select Wren. Central-01 has risk accepted through day 20.")
+    print("History    View day 2 with Known on day set to 2, then leave it blank.")
     print(
-        "History    Select Wren and view day 2 to compare central-01 with the current fleet."
+        "           Compare central-01 before and after the late scan and exploitation flag."
     )
 
 
