@@ -220,6 +220,7 @@ class Store:
             self.anchor.executescript(SCHEMA)
             self.anchor.execute("INSERT OR IGNORE INTO clock VALUES (1, '0')")
             self.anchor.execute("INSERT OR IGNORE INTO state_generation VALUES (1, 0)")
+            self.export_queries = {name: self.export_query(name) for name in TABLES}
             if not self.anchor.execute(
                 "SELECT 1 FROM risk_by_due_date LIMIT 1"
             ).fetchone():
@@ -238,6 +239,12 @@ class Store:
             self.pending.put(None)
         self.writer.join()
         self.anchor.close()
+
+    def export_query(self, table):
+        columns = ", ".join(
+            row["name"] for row in self.anchor.execute(f"PRAGMA table_info({table})")
+        )
+        return f"SELECT json_group_array(json_array({columns})) FROM {table}"
 
     def write_request(self, action):
         completed: Future = Future()
@@ -367,12 +374,11 @@ class Store:
                 ).fetchone()[0]
                 if self.export_cache is not None and self.export_cache[0] == generation:
                     return self.export_cache[1]
-                db.row_factory = None
-                state = {
-                    name: db.execute(f"SELECT * FROM {name}").fetchall()
-                    for name in TABLES
-                }
-            encoded = json_text(state).encode("utf-8")
+                tables = [
+                    f"{json_text(name)}:{db.execute(query).fetchone()[0]}"
+                    for name, query in self.export_queries.items()
+                ]
+            encoded = ("{" + ",".join(tables) + "}").encode("utf-8")
             checksum = hashlib.sha256(encoded).hexdigest()
             packed = base64.b64encode(zlib.compress(encoded, level=1)).decode("ascii")
             snapshot = json_text(
