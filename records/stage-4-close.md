@@ -56,3 +56,7 @@ The eight default scores averaged 68.10 and the largest scores averaged 75.65. E
 - The independent runner now waits for readiness before the sample, uses separate disposable containers for capacity and recovery, and uses distinct mutation keys after transfer. These verification changes preserved the accepted service tree.
 - The pin followed 11 preregistered rounds. Its newer support tie-break cut the final screen's total loss by 45,353,725 versus the previous incumbent. The final independent scores above used fresh post-pin seeds. [Objective record](stage-4-objective.md)
 - There are no open Stage 4 product findings at close. The four Stage 4 post-acceptance fault comparisons are a separate disposable-copy run. Stages 1–3 detected 4/4 independently and 0/4, 1/4 and 1/4 in the supplied suites. The final report records the Stage 4 comparison and the fresh-main Offline check.
+
+## Post-acceptance fault comparison
+
+Examiner ran four disposable-copy comparisons from 14:47:28 to 14:49:54 UTC. The independent checks caught 4/4. The supplied suites caught 2/4, with one Stage 4 test detecting each of the shortened late-scan allowance and the shifted knowledge cutoff. The accepted service tree stayed frozen. Results and the fresh-main Offline check are recorded at `07b1ad2a19b2a54d8e93c2f81192ad0d9175a42a`. [Fault comparison](../verification/s4/gate-73f2de2.md#post-acceptance-fault-comparison)
