@@ -1,6 +1,6 @@
 """Solve simultaneous release requirements for one installed deployment."""
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -116,6 +116,10 @@ class Deployment:
         self.targets = targets
         self.keys = keys
         self.requiring = requiring
+        self.newer = {
+            package: bisect_right(keys.get(package, ()), release.version)
+            for package, release in installed.items()
+        }
         self.singles: dict[
             tuple[Package, int, tuple[tuple[Package, int], ...]],
             range | tuple[int, ...],
@@ -208,19 +212,24 @@ class Deployment:
         if source in existing:
             if needed in existing or needed not in self.installed:
                 return
-            running = self.installed[needed].version
-            for target, release in enumerate(self.targets.get(needed, ())):
-                if running < release.version and wanted.holds(release.version):
-                    yield needed, target
+            keys = self.keys.get(needed, ())
+            first, end = self.newer[needed], len(keys)
+            if wanted.introduced is not None:
+                first = max(first, bisect_left(keys, wanted.introduced))
+            if wanted.fixed is not None:
+                end = bisect_left(keys, wanted.fixed)
+            for target in range(first, end):
+                yield needed, target
             return
 
         # The upgraded requirement target is fixed. A newer client can change
         # the range or remove the requirement entirely.
         version = self._release(needed, existing).version
-        running = self.installed[source].version
-        for target, release in enumerate(self.targets.get(source, ())):
-            if running < release.version and all(
-                row.package != needed or row.holds(version) for row in release.requires
+        releases = self.targets.get(source, ())
+        for target in range(self.newer[source], len(releases)):
+            if all(
+                row.package != needed or row.holds(version)
+                for row in releases[target].requires
             ):
                 yield source, target
 
@@ -233,24 +242,37 @@ class Deployment:
         slots: int,
         *,
         fewest: bool = True,
+        cheapest: bool = False,
         minimum_cost: Callable[[Package], int] | None = None,
+        visit: Callable[[], bool] | None = None,
+        target_loss: Callable[[Package, int], int] | None = None,
     ) -> Plan | None:
         """Return a legal addition that upgrades the specified root package.
 
         Every violated requirement has a fixed upgraded endpoint. Any legal
         extension must modify the other endpoint, so only those targets need
         to be searched. Previously chosen upgrades are fixed across the search.
+        Proposal checks can stop through ``visit`` and keep the best legal
+        candidate found so far. ``target_loss`` orders otherwise viable repairs.
         """
         if package in existing:
             return None
         best: Plan | None = None
+        best_rank: tuple[int, int] | None = None
         seen: set[tuple[tuple[Package, int], ...]] = set()
         plan = existing.copy()
         added: Plan = {}
 
+        def rank(cost: int, size: int) -> tuple[int, int]:
+            return cost if cheapest else 0, size
+
         def search(cost: int) -> bool:
-            nonlocal best
-            if cost > slots or (best is not None and len(added) >= len(best)):
+            nonlocal best, best_rank
+            if visit is not None and not visit():
+                return True
+            if cost > slots or (
+                best_rank is not None and rank(cost, len(added)) >= best_rank
+            ):
                 return False
             state = tuple(sorted(added.items()))
             if state in seen:
@@ -261,29 +283,39 @@ class Deployment:
             for violation in self._violations(plan):
                 source, wanted = violation
                 free = wanted.package if source in plan else source
-                if free in plan or free not in self.installed:
+                if (
+                    free in plan
+                    or free not in self.newer
+                    or self.newer[free] == len(self.keys.get(free, ()))
+                ):
                     return False
                 mandatory.add(free)
                 if first is None:
                     first = violation
             if first is None:
                 best = added.copy()
-                return not fewest or len(best) == 1
+                best_rank = rank(cost, len(best))
+                return not fewest or best_rank == (0, 1)
             # Distinct unassigned endpoints are all mandatory. An incumbent
             # with no more changes already settles this branch's minimum.
-            lower_bound = len(added) + len(mandatory)
-            if best is not None and lower_bound >= len(best):
-                return False
+            cost_bound = cost
             if minimum_cost is not None:
-                if cost + sum(minimum_cost(name) for name in mandatory) > slots:
-                    return False
-            for repaired, target in self._repairs(plan, *first):
+                cost_bound += sum(minimum_cost(name) for name in mandatory)
+            lower_bound = rank(cost_bound, len(added) + len(mandatory))
+            if cost_bound > slots or (
+                best_rank is not None and lower_bound >= best_rank
+            ):
+                return False
+            repairs = self._repairs(plan, *first)
+            if target_loss is not None:
+                repairs = sorted(repairs, key=lambda row: target_loss(*row))
+            for repaired, target in repairs:
                 plan[repaired] = added[repaired] = target
                 stop = search(cost + price(repaired, target))
                 del plan[repaired], added[repaired]
                 if stop:
                     return True
-                if best is not None and lower_bound >= len(best):
+                if best_rank is not None and lower_bound >= best_rank:
                     break
             return False
 

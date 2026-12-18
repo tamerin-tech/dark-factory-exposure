@@ -2,8 +2,10 @@
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
+from itertools import accumulate
 
 from dependency_solver import Deployment, ReleaseCatalog, available_on
 from versioning import version_key
@@ -13,6 +15,8 @@ _WORK_BUDGET = 400_000
 _GREEDY_BUDGET = 240_000
 _LOOKAHEAD_BUDGET = 160_000
 _ROLLOUT_BUDGET = 150_000
+_DEPENDENCY_PROPOSAL_BUDGET = 160_000
+_ALTERNATE_TARGETS = 4
 _WEEK = 7
 _PairKey = tuple[str, str, str]
 _Package = tuple[str, str]
@@ -433,7 +437,9 @@ def _work_for(pairs):
     )
 
 
-def _candidate_groups(day, pairs, duration, forecasts=None, incidence=None):
+def _candidate_groups(
+    day, pairs, duration, forecasts=None, incidence=None, relation=None
+):
     groups: dict[_Group, list[_Choice]] = defaultdict(list)
     for key, pair in pairs.items():
         multiplier = 1
@@ -445,6 +451,18 @@ def _candidate_groups(day, pairs, duration, forecasts=None, incidence=None):
             for pick in _options(day, key, pair, duration, multiplier, incidence)
             if pick.benefit > 0
         )
+        if relation is not None and key[1:] in relation.catalog.related:
+            installation = relation.installation(key[0])
+            alone = installation.single_targets({}, key[1:], pair.first)
+            legal_targets = alone if isinstance(alone, range) else set(alone)
+            # A target that is incompatible on its own needs at least one
+            # more group on this deployment before its benefit can be realized.
+            options = (
+                _Choice(option.pair, option.target, (option.benefit + 1) // 2)
+                if option.target not in legal_targets
+                else option
+                for option in options
+            )
         if key[1] == "plain":
             pick = max(
                 options,
@@ -549,6 +567,18 @@ def _rollout_swap(slots, future, future_groups, groups, choices):
     return list(best.values())
 
 
+def _recent_exploits(day, advisories):
+    observed_day = day - 1
+    start = observed_day - 2 * _WEEK
+    risk_days = flags = 0
+    for row in advisories:
+        flagged = row["exploited_day"]
+        end = min(observed_day, flagged) if flagged is not None else observed_day
+        risk_days += max(0, end - max(start, row["published_day"]))
+        flags += flagged is not None and start < flagged <= observed_day
+    return _Incidence(2 * risk_days, 0, flags) if risk_days and flags else None
+
+
 def _observed_exploits(day, advisories):
     observed = []
     flagged_ages = []
@@ -579,7 +609,7 @@ def _observed_exploits(day, advisories):
     )
 
 
-def _optimized_choices(day, slots, pairs, future, advisories):
+def _optimized_choices(day, slots, pairs, future, advisories, relation=None):
     if _work_for(pairs) > _WORK_BUDGET:
         return None
     package_stock = {key[1:] for key in pairs if key[1] != "plain"}
@@ -588,13 +618,13 @@ def _optimized_choices(day, slots, pairs, future, advisories):
     forecast_work = _work_for(future) * _WEEK
     future_groups = {}
     if forecast_work <= _LOOKAHEAD_BUDGET:
-        future_groups = _candidate_groups(day, future, duration)
+        future_groups = _candidate_groups(day, future, duration, relation=relation)
     forecasts = {
         key: offset
         for key, (offset, _) in _schedule_future(slots, future, future_groups).items()
     }
-    incidence = _observed_exploits(day, advisories)
-    groups = _candidate_groups(day, pairs, duration, forecasts, incidence)
+    incidence = _recent_exploits(day, advisories) or _observed_exploits(day, advisories)
+    groups = _candidate_groups(day, pairs, duration, forecasts, incidence, relation)
     choices = _select_groups(slots, groups)
     if future_groups and forecast_work <= _ROLLOUT_BUDGET:
         choices = _rollout_swap(slots, future, future_groups, groups, choices)
@@ -679,6 +709,7 @@ class _DeploymentPlans:
         self.shared_targets: dict[_Package, tuple[int, ...]] | None = None
         self.completions: dict[tuple, dict[_Package, int] | None] = {}
         self.choices: list[_Choice] = []
+        self.proposal_work = _DEPENDENCY_PROPOSAL_BUDGET
 
     def installation(self, deployment: str) -> Deployment:
         if deployment not in self.installations:
@@ -729,7 +760,14 @@ class _DeploymentPlans:
             and eligible[index] == target
         )
 
-    def complete(self, key: _PairKey, targets) -> dict[_Package, int] | None:
+    def complete(
+        self,
+        key: _PairKey,
+        targets,
+        *,
+        cheapest=False,
+        target_loss: Callable[[_Package, int], int] | None = None,
+    ) -> dict[_Package, int] | None:
         if self.choice(key) is not None:
             return None
         deployment = key[0]
@@ -752,6 +790,11 @@ class _DeploymentPlans:
         eligible = tuple(targets)
         if not eligible:
             return None
+
+        def visit() -> bool:
+            self.proposal_work -= max(1, len(installation.installed))
+            return self.proposal_work >= 0
+
         # Paid groups only grow. A given remaining budget has one pricing
         # state throughout a walk, shared by equivalent deployments.
         identity = (
@@ -759,6 +802,8 @@ class _DeploymentPlans:
             package,
             eligible,
             remaining,
+            cheapest,
+            deployment if target_loss is not None else None,
             tuple(
                 sorted(
                     (name, target)
@@ -774,7 +819,10 @@ class _DeploymentPlans:
                 eligible,
                 price,
                 remaining,
+                cheapest=cheapest,
                 minimum_cost=lambda name: int(name not in self.paid_packages),
+                visit=visit if cheapest else None,
+                target_loss=target_loss,
             )
         return self.completions[identity]
 
@@ -953,6 +1001,68 @@ def _walk_dependencies(day, pairs, plan):
     return plan.choices
 
 
+def _support_losses(day, pair):
+    events = [0] * (len(pair.catalog.versions) + 1)
+    for advisory in pair.catalog.advisories.values():
+        if pair.open_mask & advisory.bit:
+            continue
+        weight = _projected_loss(
+            day,
+            advisory.daily_weight,
+            _fix_by(day, advisory.severity),
+            1,
+            pair.next_window,
+        )
+        for start, end in zip(advisory.starts, advisory.ends):
+            events[start] += weight
+            events[end] -= weight
+    return tuple(accumulate(events))
+
+
+def _propose_bundle(day, pick, plan, pairs, inventory, support_losses):
+    def target_loss(package, target):
+        key = pick.pair[0], *package
+        if key not in support_losses:
+            pair = inventory[key]
+            projection_work = (
+                len(pair.catalog.versions)
+                + len(pair.catalog.advisories)
+                + pair.catalog.events
+            )
+            if projection_work > plan.proposal_work:
+                return 0
+            plan.proposal_work -= projection_work
+            support_losses[key] = _support_losses(day, pair)
+        return support_losses[key][target]
+
+    bundle = plan.complete(
+        pick.pair, (pick.target,), cheapest=True, target_loss=target_loss
+    )
+    if (
+        bundle is not None
+        or pick.pair not in pairs
+        or pick.pair[1:] not in plan.catalog.related
+        or plan.proposal_work <= 0
+    ):
+        return bundle
+    pair = pairs[pick.pair]
+    options = sorted(
+        (
+            option
+            for option in _options(day, pick.pair, pair, 1, 1, None)
+            if option.benefit > 0 and option.target != pick.target
+        ),
+        key=lambda option: (-option.benefit, -option.target),
+    )
+    for option in options[:_ALTERNATE_TARGETS]:
+        bundle = plan.complete(
+            pick.pair, (option.target,), cheapest=True, target_loss=target_loss
+        )
+        if bundle is not None:
+            return bundle
+    return None
+
+
 def _complete_dependencies(day, slots, deployments, catalog, pairs, inventory, picks):
     plan = _DeploymentPlans(slots, deployments, catalog)
     if picks is not None and _valid(picks, pairs, slots, inventory, check_fill=False):
@@ -960,10 +1070,13 @@ def _complete_dependencies(day, slots, deployments, catalog, pairs, inventory, p
             plan.add(pick)
         if not plan.legal():
             plan = _DeploymentPlans(slots, deployments, catalog)
+            support_losses = {}
             for pick in sorted(picks, key=lambda row: (-row.benefit, row.pair)):
                 if plan.choice(pick.pair) is not None:
                     continue
-                bundle = plan.complete(pick.pair, (pick.target,))
+                bundle = _propose_bundle(
+                    day, pick, plan, pairs, inventory, support_losses
+                )
                 if bundle is not None:
                     for package, target in bundle.items():
                         plan.add(_Choice((pick.pair[0], *package), target))
@@ -1003,8 +1116,15 @@ def choose_upgrades(
         optimized,
         include_support=catalog is not None,
     )
+    relation = (
+        _DeploymentPlans(slots, deployments, catalog)
+        if optimized and catalog is not None
+        else None
+    )
     choices = (
-        _optimized_choices(day, slots, pairs, future, advisories) if optimized else None
+        _optimized_choices(day, slots, pairs, future, advisories, relation)
+        if optimized
+        else None
     )
     if choices is not None:
         _add_safe_members(choices, inventory)
