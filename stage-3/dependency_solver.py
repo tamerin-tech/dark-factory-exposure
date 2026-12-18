@@ -1,6 +1,6 @@
 """Solve simultaneous release requirements for one installed deployment."""
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -116,6 +116,10 @@ class Deployment:
         self.targets = targets
         self.keys = keys
         self.requiring = requiring
+        self.newer = {
+            package: bisect_right(keys.get(package, ()), release.version)
+            for package, release in installed.items()
+        }
         self.singles: dict[
             tuple[Package, int, tuple[tuple[Package, int], ...]],
             range | tuple[int, ...],
@@ -208,19 +212,24 @@ class Deployment:
         if source in existing:
             if needed in existing or needed not in self.installed:
                 return
-            running = self.installed[needed].version
-            for target, release in enumerate(self.targets.get(needed, ())):
-                if running < release.version and wanted.holds(release.version):
-                    yield needed, target
+            keys = self.keys.get(needed, ())
+            first, end = self.newer[needed], len(keys)
+            if wanted.introduced is not None:
+                first = max(first, bisect_left(keys, wanted.introduced))
+            if wanted.fixed is not None:
+                end = bisect_left(keys, wanted.fixed)
+            for target in range(first, end):
+                yield needed, target
             return
 
         # The upgraded requirement target is fixed. A newer client can change
         # the range or remove the requirement entirely.
         version = self._release(needed, existing).version
-        running = self.installed[source].version
-        for target, release in enumerate(self.targets.get(source, ())):
-            if running < release.version and all(
-                row.package != needed or row.holds(version) for row in release.requires
+        releases = self.targets.get(source, ())
+        for target in range(self.newer[source], len(releases)):
+            if all(
+                row.package != needed or row.holds(version)
+                for row in releases[target].requires
             ):
                 yield source, target
 
@@ -261,7 +270,11 @@ class Deployment:
             for violation in self._violations(plan):
                 source, wanted = violation
                 free = wanted.package if source in plan else source
-                if free in plan or free not in self.installed:
+                if (
+                    free in plan
+                    or free not in self.newer
+                    or self.newer[free] == len(self.keys.get(free, ()))
+                ):
                     return False
                 mandatory.add(free)
                 if first is None:

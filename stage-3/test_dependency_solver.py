@@ -114,13 +114,11 @@ class DependencySolverTest(unittest.TestCase):
                         "requires": [{"package": "lib", "range": bounds}],
                     }
                 )
-        catalog = ReleaseCatalog(0, releases)
-        installation = catalog.deployment(
-            [
-                {"ecosystem": "heron", "package": name, "version": "1.0"}
-                for name in ("lib", *clients)
-            ]
-        )
+        installed = [
+            {"ecosystem": "heron", "package": name, "version": "1.0"}
+            for name in ("lib", *clients)
+        ]
+        installation = ReleaseCatalog(0, releases).deployment(installed)
         calls = 0
 
         def price(_package, _index):
@@ -145,6 +143,18 @@ class DependencySolverTest(unittest.TestCase):
                 minimum_cost=lambda _: 1,
             )
         )
+        unavailable_client = max(clients)
+        stranded = ReleaseCatalog(
+            0,
+            [
+                row
+                for row in releases
+                if row["package"] != unavailable_client or row["version"] == "1"
+            ],
+        ).deployment(installed)
+        calls = 0
+        self.assertIsNone(stranded.complete({}, library, (1, 2), price, 13))
+        self.assertEqual(calls, 2)
 
     def test_fixed_targets_cannot_be_changed_to_resolve_a_conflict(self):
         packages = [("plain", package) for package in ("a", "b")]
