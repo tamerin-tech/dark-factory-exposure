@@ -1,12 +1,19 @@
 """Durable exposure state, transaction boundaries and planner snapshots."""
 
+import base64
 import hashlib
 import hmac
 import json
 import sqlite3
-from contextlib import contextmanager, nullcontext
+import zlib
+from collections.abc import Callable
+from concurrent.futures import Future
+from contextlib import contextmanager
 from pathlib import Path
-from threading import Lock
+from queue import Empty, Queue
+from threading import Lock, Semaphore, Thread
+from time import monotonic
+from typing import Any
 
 from validation import affected, conflict, invalid, json_text, not_found
 
@@ -185,6 +192,10 @@ class Store:
     def __init__(self, path):
         self.path = str(path)
         self.write_lock = Lock()
+        self.read_slots = Semaphore(2)
+        self.submit_lock = Lock()
+        self.closed = False
+        self.pending: Queue[tuple[Callable, Future] | None] = Queue()
         self.export_lock = Lock()
         self.export_cache: tuple[int, bytes] | None = None
         Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -207,9 +218,69 @@ class Store:
         except BaseException:
             self.anchor.close()
             raise
+        self.writer = Thread(target=self.run_writer, daemon=True)
+        self.writer.start()
 
     def close(self):
+        with self.submit_lock:
+            if self.closed:
+                return
+            self.closed = True
+            self.pending.put(None)
+        self.writer.join()
         self.anchor.close()
+
+    def write_request(self, action):
+        completed: Future = Future()
+        with self.submit_lock:
+            if self.closed:
+                raise RuntimeError("The state store is closing.")
+            self.pending.put((action, completed))
+        return completed.result()
+
+    def run_writer(self):
+        stopping = False
+        while not stopping:
+            first = self.pending.get()
+            if first is None:
+                break
+            batch = [first]
+            deadline = monotonic() + 0.003
+            for _ in range(49):
+                try:
+                    entry = self.pending.get(timeout=max(0.0, deadline - monotonic()))
+                except Empty:
+                    break
+                if entry is None:
+                    stopping = True
+                    break
+                batch.append(entry)
+            self.write_batch(batch)
+
+    def write_batch(self, batch):
+        outcomes: list[tuple[Any, Exception | None]] = []
+        try:
+            # Savepoints isolate each request. No reply can leave before the shared commit.
+            with self.transaction(write=True) as db:
+                for action, _ in batch:
+                    db.execute("SAVEPOINT request")
+                    try:
+                        result = action(db)
+                    except Exception as error:
+                        db.execute("ROLLBACK TO request")
+                        outcomes.append((None, error))
+                    else:
+                        outcomes.append((result, None))
+                    db.execute("RELEASE request")
+        except Exception as error:
+            for _, completed in batch:
+                completed.set_exception(error)
+        else:
+            for (_, completed), (result, failure) in zip(batch, outcomes, strict=True):
+                if failure is None:
+                    completed.set_result(result)
+                else:
+                    completed.set_exception(failure)
 
     def connect(self):
         db = sqlite3.connect(self.path, isolation_level=None, timeout=5)
@@ -221,7 +292,7 @@ class Store:
     @contextmanager
     def transaction(self, write=False):
         # Queue local writers instead of sending them through SQLite's busy backoff.
-        with self.write_lock if write else nullcontext():
+        with self.write_lock if write else self.read_slots:
             db = self.connect()
             try:
                 db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
@@ -283,10 +354,10 @@ class Store:
                 }
             encoded = json_text(state).encode("utf-8")
             checksum = hashlib.sha256(encoded).hexdigest()
-            metadata = json_text({"format": STATE_FORMAT, "sha256": checksum}).encode(
-                "utf-8"
-            )
-            snapshot = b"".join((metadata[:-1], b',"state":', encoded, b"}"))
+            packed = base64.b64encode(zlib.compress(encoded, level=1)).decode("ascii")
+            snapshot = json_text(
+                {"format": STATE_FORMAT, "sha256": checksum, "state": packed}
+            ).encode("utf-8")
             self.export_cache = (generation, snapshot)
             return snapshot
 
@@ -307,6 +378,7 @@ class Store:
             UnicodeError,
             ValueError,
             RecursionError,
+            zlib.error,
         ):
             invalid("The import document is invalid.")
 
@@ -319,6 +391,9 @@ def validated_snapshot(body):
     ):
         invalid("The import document has an unsupported format.")
     state, checksum = body["state"], body["sha256"]
+    if type(state) is str:
+        unpacked = zlib.decompress(base64.b64decode(state, validate=True))
+        state = json.loads(unpacked)
     if type(state) is not dict or state.keys() != TABLES.keys():
         invalid("The import document is missing state.")
     if (

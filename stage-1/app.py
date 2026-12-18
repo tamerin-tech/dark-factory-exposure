@@ -224,23 +224,32 @@ class ExposureHandler(BaseHTTPRequestHandler):
         not_found()
 
     def authorized_dispatch(self, route, path, query, identifiers):
-        write = route.validator is not None
-        with self.server.state.transaction(write=write) as db:
-            caller = self.authenticate(db)
-            if caller["role"] not in route.roles:
-                raise ApiError(
-                    403,
-                    "forbidden",
-                    "This caller cannot perform the requested operation.",
-                )
-            resource = None
-            if route.lookup is not None:
-                resource = route.lookup(db, unquote(identifiers[0]), caller)
-            if write:
-                return self.mutate(db, caller, route, path, resource)
-            return 200, route.action(
-                db, parse_qs(query, keep_blank_values=True), resource, caller
+        state = self.server.state
+        if route.validator is not None:
+            try:
+                body = self.read_json()
+            except ApiError as error:
+                body = error
+            return state.write_request(
+                lambda db: self.invoke(db, route, path, query, identifiers, body)
             )
+        with state.transaction() as db:
+            return self.invoke(db, route, path, query, identifiers)
+
+    def invoke(self, db, route, path, query, identifiers, body=None):
+        caller = self.authenticate(db)
+        if caller["role"] not in route.roles:
+            raise ApiError(
+                403, "forbidden", "This caller cannot perform the requested operation."
+            )
+        resource = None
+        if route.lookup is not None:
+            resource = route.lookup(db, unquote(identifiers[0]), caller)
+        if route.validator is not None:
+            return self.mutate(db, caller, route, path, resource, body)
+        return 200, route.action(
+            db, parse_qs(query, keep_blank_values=True), resource, caller
+        )
 
     def authenticate(self, db):
         headers = self.headers.get_all("Authorization") or []
@@ -265,8 +274,9 @@ class ExposureHandler(BaseHTTPRequestHandler):
             invalid("The request body ended before its declared length.")
         return validation.parse_json(payload)
 
-    def mutate(self, db, caller, route, path, resource):
-        body = self.read_json()
+    def mutate(self, db, caller, route, path, resource, body):
+        if isinstance(body, ApiError):
+            raise body
         route.validator(body)
         validation.integer(body["day"], "day", 0)
         keys = self.headers.get_all("Idempotency-Key") or []
