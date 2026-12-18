@@ -77,3 +77,16 @@ The default means were 60.60 standard, 75.60 shared and 78.95 staggered. The 90-
 | H3.05–H3.09 | Profile score table, conditional fault seeding, exact joint cap, timing, matched quality, image digest, and credential-safe logs. |
 | H3.10–H3.12 | Separate isolated and offline reports, exact tree and ownership boundaries. |
 | H3.13–H3.15 | The pinned objective record, exact gate and dashboard interaction and visual evidence. |
+
+## Post-acceptance faults
+
+The scheduled comparison launched at 12:07:47 UTC after the verdict and finished during the follow-up at 12:09 UTC with exit 0. Each fault was applied in its own disposable copy. Both prescribed isolated runs were repeated on each copy.
+
+| Seeded fault | Independent assertion | Supplied suites 1, 2, 3 |
+|---|---|---:|
+| Accept eleven requirements | The release returned 201 where the list limit required 422. | 8/8, 12/12, 6/6 |
+| Stop following ancestry edges beyond the top-level package | The diamond exposure had zero ancestors where two were expected. | 8/8, 12/12, 4/6 |
+| Exclude the highest accepted day from history | `as_of=9` returned 422 where the current historical boundary required 200. | 8/8, 12/12, 6/6 |
+| Omit the historical date from dashboard exposure requests | The day 1 row showed the version from the current scan. | 8/8, 12/12, 6/6 |
+
+The independent suite caught 4/4 faults. The supplied suites caught 1/4, with two suite 3 tests detecting the ancestry mutation. The accepted Stage 3 tree stayed unchanged. [Fault log](/srv/df/c/band-work/scratch/examiner/s3-fault-4a9025a.log)
