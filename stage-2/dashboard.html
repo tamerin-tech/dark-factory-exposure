@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Fleet exposure | Exposure</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <script defer src="/dashboard.js"></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="frame wordmark">Exposure</div>
+  </header>
+  <main class="frame">
+    <section class="access" aria-labelledby="page-title">
+      <div>
+        <h1 id="page-title">Fleet exposure</h1>
+        <p>Open the dashboard with your ops token to review fleet risk and exposures.</p>
+      </div>
+      <form id="access-form" class="access-form">
+        <div class="credential">
+          <label for="ops-token">Ops token</label>
+          <div class="credential-field">
+            <input id="ops-token" data-testid="dashboard-token" type="password"
+                   autocomplete="off" autocapitalize="off" spellcheck="false">
+            <button id="toggle-token" class="visibility" type="button"
+                    aria-label="Show ops token" aria-controls="ops-token">Show</button>
+          </div>
+        </div>
+        <button data-testid="dashboard-open" class="primary" type="submit">Open dashboard</button>
+        <button data-testid="dashboard-refresh" type="button" disabled>Refresh</button>
+      </form>
+      <p id="auth-error" data-testid="dashboard-error" class="notice error" role="alert" hidden></p>
+      <div id="request-error" class="notice error" hidden>
+        <p id="request-message" role="alert"></p>
+        <button id="retry" type="button">Retry</button>
+      </div>
+      <p id="loading-status" class="notice loading" role="status" hidden>
+        <span class="loading-indicator" aria-hidden="true"></span>
+        <span id="loading-text">Reading fleet data…</span>
+      </p>
+    </section>
+
+    <div id="dashboard" aria-busy="false" hidden>
+      <section class="summary" aria-labelledby="summary-title">
+        <header class="section-header">
+          <h2 id="summary-title">Fleet summary</h2>
+          <p><span id="snapshot-status">Read</span> <time id="last-read"></time></p>
+        </header>
+        <dl class="metrics">
+          <div>
+            <dt>Risk</dt>
+            <dd><span class="metric-number" data-testid="summary-risk"></span>
+                <p>Weighted risk across open exposures.</p></dd>
+          </div>
+          <div>
+            <dt>Exploited</dt>
+            <dd><span class="metric-number" data-testid="summary-exploited-open"></span>
+                <p>Open exposures with an exploitation flag.</p></dd>
+          </div>
+          <div>
+            <dt>Overdue</dt>
+            <dd><span class="metric-number" data-testid="summary-overdue"></span>
+                <p>Open exposures past their fix-by day.</p></dd>
+          </div>
+          <div>
+            <dt>Open exposures</dt>
+            <dd><span class="metric-number" data-testid="summary-open-exposures"></span>
+                <p>Deployment and advisory pairs still exposed.</p></dd>
+          </div>
+          <div>
+            <dt>Reporting day</dt>
+            <dd><span class="metric-number" data-testid="summary-day"></span>
+                <p>Latest accepted day covered by the data.</p></dd>
+          </div>
+        </dl>
+      </section>
+      <section class="exposure-section" aria-labelledby="exposures-title">
+        <header class="section-header list-toolbar">
+          <div>
+            <h2 id="exposures-title">Open exposures</h2>
+            <p id="list-caption" role="status"></p>
+          </div>
+          <div class="filter">
+            <label for="ecosystem-filter">Ecosystem</label>
+            <select id="ecosystem-filter" data-testid="exposures-ecosystem">
+              <option value="">All ecosystems</option>
+              <option value="plain">Plain</option>
+              <option value="wren">Wren</option>
+              <option value="heron">Heron</option>
+              <option value="crane">Crane</option>
+            </select>
+          </div>
+        </header>
+        <div class="table-surface">
+          <div class="exposure-columns" aria-hidden="true">
+            <span>Deployment / advisory</span>
+            <span>Package</span>
+            <span>Version</span>
+            <span>Fix-by day</span>
+            <span>State</span>
+          </div>
+          <ol id="exposures" data-testid="exposures" aria-label="Exposure results"></ol>
+          <p id="empty-list" class="empty" hidden>No open exposures match this ecosystem.</p>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
