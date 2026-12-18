@@ -871,10 +871,10 @@ def _closing_targets(pair, advisory_id, eligible=None):
 def _ranked_exposures(day, pairs):
     ranked = {}
     shared: dict[
-        tuple[int, int, int], tuple[dict[str, int], list[tuple[int, str]]]
+        tuple[int, int, int, int], tuple[dict[str, int], list[tuple[int, str]]]
     ] = {}
     for key, pair in pairs.items():
-        identity = id(pair.catalog), pair.first, pair.criticality
+        identity = id(pair.catalog), pair.first, pair.criticality, pair.open_mask
         saved = shared.get(identity)
         if saved is not None and saved[0] == pair.exposures:
             ranked[key] = saved[1]
