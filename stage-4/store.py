@@ -313,15 +313,23 @@ class Store:
         # Full synchronous commits make replies durable. Move WAL copying off the writer.
         db = self.connect()
         try:
-            wal_limit = 8_000 * db.execute("PRAGMA page_size").fetchone()[0]
+            page_size = db.execute("PRAGMA page_size").fetchone()[0]
+            wal_limit = 8_000 * page_size
+            wal_pressure = 24_000 * page_size
             wal_path = Path(self.path + "-wal")
             while not self.checkpoint_stop.wait(0.35):
                 if not self.checkpoint_needed.is_set():
                     continue
                 try:
-                    if wal_path.stat().st_size < wal_limit:
+                    size = wal_path.stat().st_size
+                    if size < wal_limit:
                         continue
                 except FileNotFoundError:
+                    continue
+                # Write bursts can finish from the durable WAL before copying it to the main file.
+                if size < wal_pressure and (
+                    self.write_lock.locked() or not self.pending.empty()
+                ):
                     continue
                 self.checkpoint_needed.clear()
                 try:

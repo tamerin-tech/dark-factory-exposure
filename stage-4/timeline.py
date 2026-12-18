@@ -291,6 +291,9 @@ def replace_periods(db, deployment, day, transitions, accepted):
         revisions_by_advisory[advisory].append(((int(revised), sequence, 0), ranges))
 
     existing: defaultdict[str, dict[Interval, int]] = defaultdict(dict)
+    open_at_start: dict[str, str] = {}
+    open_now: dict[str, str] = {}
+    start_key = len(day_text), day_text
     for advisory, opened, closed, recorded in cursor.execute(
         """SELECT advisory_id, opened_day, closed_day, seen_from FROM exposure_periods
            WHERE deployment_id = :deployment AND seen_until IS NULL
@@ -300,6 +303,10 @@ def replace_periods(db, deployment, day, transitions, accepted):
     ):
         if advisory in ids:
             existing[advisory][opened, closed] = recorded
+            if (len(opened), opened) <= start_key:
+                open_at_start[advisory] = opened
+            if closed is None:
+                open_now[advisory] = opened
 
     new_periods: defaultdict[Interval, list[str]] = defaultdict(list)
     superseded: defaultdict[tuple[int, str], list[str]] = defaultdict(list)
@@ -307,14 +314,7 @@ def replace_periods(db, deployment, day, transitions, accepted):
     shared_intervals: dict[tuple[Package, str | None, str | None], list[Interval]] = {}
     for advisory, ecosystem, package, severity, exploited, ranges in candidates:
         previous = existing[advisory]
-        opened = next(
-            (
-                start
-                for start, _ in previous
-                if (len(start), start) <= (len(day_text), day_text)
-            ),
-            None,
-        )
+        opened = open_at_start.get(advisory)
         key = ecosystem, package
         revisions = revisions_by_advisory.get(advisory, [])
         cache_key = key, opened, ranges
@@ -325,7 +325,7 @@ def replace_periods(db, deployment, day, transitions, accepted):
             )
             if not revisions:
                 shared_intervals[cache_key] = intervals
-        before = next((start for start, end in previous if end is None), None)
+        before = open_now.get(advisory)
         after = intervals[-1][0] if intervals and intervals[-1][1] is None else None
         if before != after:
             current[advisory] = ecosystem, before, after, severity, exploited
