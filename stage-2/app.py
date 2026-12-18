@@ -1,10 +1,11 @@
-"""HTTP entry point for the Stage 1 exposure API."""
+"""HTTP entry point for the Stage 2 exposure API and dashboard."""
 
 import os
 import re
 import sys
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, unquote
 
 import store
@@ -57,7 +58,10 @@ def get_exposures(db, query, _resource, caller):
         for part in after:
             validation.identifier(part, "after")
     team_id = caller["subject"] if caller["role"] == "team" else None
-    return store.exposure_page(db, deployment_id, team_id, limit, after)
+    ecosystem = query_value(query, "ecosystem")
+    if ecosystem is not None:
+        validation.ecosystem_name(ecosystem)
+    return store.exposure_page(db, deployment_id, team_id, limit, after, ecosystem)
 
 
 def query_value(query, parameter, default=None):
@@ -71,6 +75,8 @@ def query_value(query, parameter, default=None):
 
 ROUTES = (
     Route("POST", r"/releases", ("feed",), store.publish_release, validation.release),
+    Route("POST", r"/yanks", ("feed",), store.yank, validation.release),
+    Route("POST", r"/freezes", ("ops", "team"), store.freeze, validation.freeze),
     Route(
         "POST", r"/advisories", ("feed",), store.publish_advisory, validation.advisory
     ),
@@ -118,6 +124,13 @@ ROUTES = (
     Route("POST", r"/plans", ("ops",), store.plan, validation.plan),
 )
 
+STATIC_ASSETS = {
+    "/dashboard": ("dashboard.html", "text/html; charset=utf-8"),
+    "/dashboard.css": ("dashboard.css", "text/css; charset=utf-8"),
+    "/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8"),
+}
+ASSET_DIRECTORY = Path(__file__).resolve().parent
+
 
 class ExposureServer(ThreadingHTTPServer):
     request_queue_size = 128
@@ -139,7 +152,25 @@ class ExposureHandler(BaseHTTPRequestHandler):
     server: ExposureServer
 
     def do_GET(self):
-        self.serve_request()
+        asset = STATIC_ASSETS.get(self.path.partition("?")[0])
+        if asset is None:
+            self.serve_request()
+            return
+        filename, content_type = asset
+        try:
+            payload = (ASSET_DIRECTORY / filename).read_bytes()
+        except FileNotFoundError:
+            self.send_json(
+                404,
+                {
+                    "error": {
+                        "code": "not_found",
+                        "message": "The requested asset was not found.",
+                    }
+                },
+            )
+            return
+        self.send_payload(200, payload, content_type)
 
     def do_POST(self):
         self.serve_request()
@@ -193,10 +224,14 @@ class ExposureHandler(BaseHTTPRequestHandler):
             payload = body
         else:
             payload = b"" if body is None else json_text(body).encode("utf-8")
+        content_type = "application/json; charset=utf-8" if body is not None else None
+        self.send_payload(status, payload, content_type)
+
+    def send_payload(self, status, payload, content_type):
         self.send_response(status)
         self.send_header("Content-Length", str(len(payload)))
-        if body is not None:
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+        if content_type is not None:
+            self.send_header("Content-Type", content_type)
         self.end_headers()
         if payload and self.command != "HEAD":
             self.wfile.write(payload)
@@ -310,6 +345,8 @@ class ExposureHandler(BaseHTTPRequestHandler):
                 )
             if route.action is store.plan:
                 status, response = route.action(db, body, resource, self.server.policy)
+            elif route.action is store.freeze:
+                status, response = route.action(db, body, caller)
             else:
                 status, response = route.action(db, body, resource)
             db.execute(

@@ -18,7 +18,15 @@ from threading import Lock, Semaphore, Thread
 from time import monotonic
 from typing import Any
 
-from validation import affected, conflict, invalid, json_text, not_found
+from validation import (
+    affected,
+    canonical_version,
+    conflict,
+    invalid,
+    json_text,
+    not_found,
+    package_ecosystem,
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS clock (
@@ -49,21 +57,27 @@ CREATE TABLE IF NOT EXISTS deployments (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS deployments_by_team ON deployments (team_id, deployment_id);
 CREATE TABLE IF NOT EXISTS releases (
+    ecosystem TEXT NOT NULL CHECK (ecosystem IN ('plain', 'wren', 'heron', 'crane')),
     package TEXT NOT NULL,
+    version_identity TEXT NOT NULL,
     version TEXT NOT NULL,
     day TEXT NOT NULL,
-    PRIMARY KEY (package, version)
+    yanked_day TEXT,
+    PRIMARY KEY (ecosystem, package, version_identity)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS running (
     deployment_id TEXT NOT NULL REFERENCES deployments,
+    ecosystem TEXT NOT NULL,
     package TEXT NOT NULL,
+    version_identity TEXT NOT NULL,
     version TEXT NOT NULL,
-    PRIMARY KEY (deployment_id, package),
-    FOREIGN KEY (package, version) REFERENCES releases
+    PRIMARY KEY (deployment_id, ecosystem, package),
+    FOREIGN KEY (ecosystem, package, version_identity) REFERENCES releases
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS running_by_package ON running (package, deployment_id);
+CREATE INDEX IF NOT EXISTS running_by_package ON running (ecosystem, package, deployment_id);
 CREATE TABLE IF NOT EXISTS advisories (
     advisory_id TEXT PRIMARY KEY,
+    ecosystem TEXT NOT NULL CHECK (ecosystem IN ('plain', 'wren', 'heron', 'crane')),
     package TEXT NOT NULL,
     ranges TEXT NOT NULL CHECK (json_valid(ranges)),
     severity INTEGER NOT NULL CHECK (severity BETWEEN 0 AND 100),
@@ -71,15 +85,17 @@ CREATE TABLE IF NOT EXISTS advisories (
     published_day TEXT NOT NULL,
     exploited_day TEXT
 ) STRICT;
-CREATE INDEX IF NOT EXISTS advisories_by_package ON advisories (package);
+CREATE INDEX IF NOT EXISTS advisories_by_package ON advisories (ecosystem, package);
 CREATE TABLE IF NOT EXISTS open_exposures (
     deployment_id TEXT NOT NULL REFERENCES deployments,
     advisory_id TEXT NOT NULL REFERENCES advisories,
     opened_day TEXT NOT NULL,
     fix_by TEXT NOT NULL,
+    ecosystem TEXT NOT NULL CHECK (ecosystem IN ('plain', 'wren', 'heron', 'crane')),
     PRIMARY KEY (deployment_id, advisory_id)
 ) STRICT, WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS open_by_advisory ON open_exposures (advisory_id, deployment_id);
+CREATE INDEX IF NOT EXISTS open_by_ecosystem ON open_exposures (ecosystem, deployment_id, advisory_id);
 CREATE TABLE IF NOT EXISTS risk_by_due_date (
     fix_by TEXT PRIMARY KEY,
     open_count INTEGER NOT NULL,
@@ -124,6 +140,13 @@ CREATE TABLE IF NOT EXISTS history (
     operation TEXT NOT NULL CHECK (operation IN ('scan', 'change')),
     request TEXT NOT NULL CHECK (json_valid(request))
 ) STRICT;
+CREATE TABLE IF NOT EXISTS freezes (
+    sequence INTEGER PRIMARY KEY,
+    deployment_id TEXT NOT NULL REFERENCES deployments,
+    from_day TEXT NOT NULL,
+    until_day TEXT NOT NULL,
+    day TEXT NOT NULL
+) STRICT;
 CREATE TABLE IF NOT EXISTS plans (
     day TEXT PRIMARY KEY,
     slots INTEGER NOT NULL CHECK (slots BETWEEN 0 AND 1000),
@@ -147,23 +170,32 @@ TABLES = {
     "teams": 1,
     "callers": 5,
     "deployments": 7,
-    "releases": 3,
-    "running": 3,
-    "advisories": 7,
-    "open_exposures": 4,
+    "releases": 6,
+    "running": 5,
+    "advisories": 8,
+    "open_exposures": 5,
     "closed_exposures": 6,
     "history": 4,
+    "freezes": 5,
     "plans": 3,
     "responses": 7,
 }
-STATE_FORMAT = "exposure-stage-1-v1"
+STATE_FORMAT = "exposure-stage-2-v1"
+LEGACY_FORMAT = "exposure-stage-1-v1"
+LEGACY_TABLES = {
+    name: {"releases": 3, "running": 3, "advisories": 7, "open_exposures": 4}.get(
+        name, width
+    )
+    for name, width in TABLES.items()
+    if name != "freezes"
+}
 
 EXPOSURE_QUERY = """
-SELECT e.deployment_id, e.advisory_id, a.package, r.version, e.opened_day, e.fix_by,
+SELECT e.deployment_id, e.advisory_id, a.ecosystem, a.package, r.version, e.opened_day, e.fix_by,
        a.exploited_day IS NOT NULL AS exploited
 FROM open_exposures AS e
 JOIN advisories AS a ON a.advisory_id = e.advisory_id
-JOIN running AS r ON r.deployment_id = e.deployment_id AND r.package = a.package
+JOIN running AS r ON r.deployment_id = e.deployment_id AND r.ecosystem = a.ecosystem AND r.package = a.package
 """
 
 
@@ -366,6 +398,7 @@ class Store:
             OverflowError,
             UnicodeError,
             ValueError,
+            TypeError,
             RecursionError,
             zlib.error,
         ):
@@ -376,22 +409,27 @@ def validated_snapshot(body):
     if (
         type(body) is not dict
         or body.keys() != {"format", "sha256", "state"}
-        or body["format"] != STATE_FORMAT
+        or body["format"] not in (STATE_FORMAT, LEGACY_FORMAT)
     ):
         invalid("The import document has an unsupported format.")
     state, checksum = body["state"], body["sha256"]
+    legacy = body["format"] == LEGACY_FORMAT
+    tables = LEGACY_TABLES if legacy else TABLES
     if type(state) is str:
         unpacked = zlib.decompress(base64.b64decode(state, validate=True))
+        digest = hashlib.sha256(unpacked).hexdigest()
         state = json.loads(unpacked)
-    if type(state) is not dict or state.keys() != TABLES.keys():
+    else:
+        digest = fingerprint(json_text(state))
+    if type(state) is not dict or state.keys() != tables.keys():
         invalid("The import document is missing state.")
     if (
         type(checksum) is not str
         or not checksum.isascii()
-        or not hmac.compare_digest(checksum, fingerprint(json_text(state)))
+        or not hmac.compare_digest(checksum, digest)
     ):
         invalid("The import document checksum is invalid.")
-    for name, columns in TABLES.items():
+    for name, columns in tables.items():
         rows = state[name]
         if type(rows) is not list or any(
             type(row) is not list
@@ -406,7 +444,41 @@ def validated_snapshot(body):
         or not decimal_day(state["clock"][0][1])
     ):
         invalid("The import document contains an invalid day.")
-    return state
+    return migrate_legacy_state(state) if legacy else state
+
+
+def migrate_legacy_state(state):
+    # Completed HTTP bodies retain their original bytes in the responses table.
+    return {
+        **state,
+        "releases": [
+            ("plain", package, canonical_version("plain", version), version, day, None)
+            for package, version, day in state["releases"]
+        ],
+        "running": [
+            (deployment, "plain", package, canonical_version("plain", version), version)
+            for deployment, package, version in state["running"]
+        ],
+        "advisories": [
+            (advisory_id, "plain", *values)
+            for advisory_id, *values in state["advisories"]
+        ],
+        "open_exposures": [(*row, "plain") for row in state["open_exposures"]],
+        "freezes": [],
+        "plans": [
+            (
+                day,
+                slots,
+                json_text(
+                    [
+                        {**upgrade, "ecosystem": "plain"}
+                        for upgrade in json.loads(upgrades)
+                    ]
+                ),
+            )
+            for day, slots, upgrades in state["plans"]
+        ],
+    }
 
 
 def decimal_day(value):
@@ -456,7 +528,7 @@ def adjust_risk(db, deltas):
 
 def insert_exposures(db, rows):
     if rows:
-        placeholders = ",".join(["(?, ?, ?, ?)"] * len(rows))
+        placeholders = ",".join(["(?, ?, ?, ?, ?)"] * len(rows))
         db.execute(
             f"INSERT INTO open_exposures VALUES {placeholders}",
             tuple(chain.from_iterable(rows)),
@@ -505,18 +577,44 @@ def rotate(db, body, _resource):
 
 
 def publish_release(db, body, _resource):
-    key = (body["package"], body["version"])
+    ecosystem, package, identity = release_identity(body)
     if db.execute(
-        "SELECT 1 FROM releases WHERE package = ? AND version = ?", key
+        "SELECT 1 FROM releases WHERE ecosystem = ? AND package = ? AND version_identity = ?",
+        (ecosystem, package, identity),
     ).fetchone():
         conflict("already_released", "That package version has already been released.")
-    db.execute("INSERT INTO releases VALUES (?, ?, ?)", (*key, str(body["day"])))
-    return 201, {"release": body}
+    db.execute(
+        "INSERT INTO releases VALUES (?, ?, ?, ?, ?, NULL)",
+        (ecosystem, package, identity, body["version"], str(body["day"])),
+    )
+    return 201, {"release": {**body, "ecosystem": ecosystem}}
+
+
+def release_identity(body):
+    ecosystem = package_ecosystem(body)
+    return ecosystem, body["package"], canonical_version(ecosystem, body["version"])
+
+
+def yank(db, body, _resource):
+    key = release_identity(body)
+    selector = "WHERE ecosystem = ? AND package = ? AND version_identity = ?"
+    row = db.execute(
+        f"SELECT version, yanked_day FROM releases {selector}", key
+    ).fetchone()
+    if row is None:
+        conflict("unknown_release", "That package version has not been released.")
+    if row["yanked_day"] is not None:
+        conflict("already_yanked", "That release has already been yanked.")
+    db.execute(
+        f"UPDATE releases SET yanked_day = ? {selector}", (str(body["day"]), *key)
+    )
+    return 200, {"yank": {**body, "ecosystem": key[0], "version": row["version"]}}
 
 
 def advisory_response(row):
     return {
         "advisory_id": row["advisory_id"],
+        "ecosystem": row["ecosystem"],
         "package": row["package"],
         "ranges": json.loads(row["ranges"]),
         "severity": row["severity"],
@@ -551,6 +649,7 @@ def delivery_buffer(severity):
 
 def publish_advisory(db, body, _resource):
     advisory_id, package, day = body["advisory_id"], body["package"], body["day"]
+    ecosystem = package_ecosystem(body)
     if db.execute(
         "SELECT 1 FROM advisories WHERE advisory_id = ?", (advisory_id,)
     ).fetchone():
@@ -558,21 +657,23 @@ def publish_advisory(db, body, _resource):
     ranges = json_text(body["ranges"])
     severity, likelihood = body["severity"], body["likelihood"]
     db.execute(
-        "INSERT INTO advisories VALUES (?, ?, ?, ?, ?, ?, NULL)",
-        (advisory_id, package, ranges, severity, likelihood, str(day)),
+        "INSERT INTO advisories VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+        (advisory_id, ecosystem, package, ranges, severity, likelihood, str(day)),
     )
     versions = db.execute(
         """
         SELECT deployment_id, version, criticality
-        FROM running JOIN deployments USING (deployment_id) WHERE package = ?
+        FROM running JOIN deployments USING (deployment_id) WHERE ecosystem = ? AND package = ?
     """,
-        (package,),
+        (ecosystem, package),
     )
     fix_by, opened_day = str(day + delivery_buffer(severity)), str(day)
     exposures, criticality_sum = [], 0
     for deployment_id, version, criticality in versions:
-        if affected(version, ranges):
-            exposures.append((deployment_id, advisory_id, opened_day, fix_by))
+        if affected(ecosystem, version, ranges):
+            exposures.append(
+                (deployment_id, advisory_id, opened_day, fix_by, ecosystem)
+            )
             criticality_sum += criticality
     if exposures:
         insert_exposures(db, exposures)
@@ -581,7 +682,14 @@ def publish_advisory(db, body, _resource):
         name: body[name]
         for name in ("advisory_id", "package", "ranges", "severity", "likelihood")
     }
-    return 201, {"advisory": {**advisory, "published_day": day, "exploited_day": None}}
+    return 201, {
+        "advisory": {
+            **advisory,
+            "ecosystem": ecosystem,
+            "published_day": day,
+            "exploited_day": None,
+        }
+    }
 
 
 def mark_exploited(db, body, advisory):
@@ -607,6 +715,16 @@ def deployment_by_id(db, deployment_id, caller):
     return row
 
 
+def freeze(db, body, caller):
+    deployment_id = body["deployment_id"]
+    deployment_by_id(db, deployment_id, caller)
+    db.execute(
+        "INSERT INTO freezes (deployment_id, from_day, until_day, day) VALUES (?, ?, ?, ?)",
+        (deployment_id, str(body["from"]), str(body["until"]), str(body["day"])),
+    )
+    return 201, {"freeze": body}
+
+
 def deployment_response(row, packages):
     return {
         "deployment_id": row["deployment_id"],
@@ -622,7 +740,7 @@ def deployment_packages(db, deployment_id):
     return [
         dict(row)
         for row in db.execute(
-            "SELECT package, version FROM running WHERE deployment_id = ? ORDER BY package",
+            "SELECT ecosystem, package, version FROM running WHERE deployment_id = ? ORDER BY ecosystem, package",
             (deployment_id,),
         )
     ]
@@ -631,25 +749,33 @@ def deployment_packages(db, deployment_id):
 def scan(db, body, deployment):
     deployment_id = deployment["deployment_id"]
     day = body["day"]
-    packages = sorted(body["packages"], key=lambda package: package["package"])
-    new_versions = {entry["package"]: entry["version"] for entry in packages}
-    old_versions = dict(
-        db.execute(
-            "SELECT package, version FROM running WHERE deployment_id = ?",
+    packages = [
+        {**entry, "ecosystem": package_ecosystem(entry)} for entry in body["packages"]
+    ]
+    packages.sort(key=lambda row: (row["ecosystem"], row["package"]))
+    new_versions = {
+        (entry["ecosystem"], entry["package"]): entry["version"] for entry in packages
+    }
+    old_versions = {
+        (ecosystem, package): version
+        for ecosystem, package, version in db.execute(
+            "SELECT ecosystem, package, version FROM running WHERE deployment_id = ?",
             (deployment_id,),
         )
-    )
+    }
     changed = {
         name: version
         for name, version in new_versions.items()
         if old_versions.get(name) != version
     }
     removed = old_versions.keys() - new_versions.keys()
-    for package, version in changed.items():
+    installations = []
+    for (ecosystem, package), version in changed.items():
+        identity = canonical_version(ecosystem, version)
         if (
             db.execute(
-                "SELECT 1 FROM releases WHERE package = ? AND version = ?",
-                (package, version),
+                "SELECT 1 FROM releases WHERE ecosystem = ? AND package = ? AND version_identity = ?",
+                (ecosystem, package, identity),
             ).fetchone()
             is None
         ):
@@ -657,14 +783,16 @@ def scan(db, body, deployment):
                 "unknown_release",
                 "The scan refers to a package version that has not been released.",
             )
+        installations.append((deployment_id, ecosystem, package, identity, version))
     db.executemany(
-        "DELETE FROM running WHERE deployment_id = ? AND package = ?",
-        [(deployment_id, name) for name in removed],
+        "DELETE FROM running WHERE deployment_id = ? AND ecosystem = ? AND package = ?",
+        [(deployment_id, *key) for key in removed],
     )
     db.executemany(
-        """INSERT INTO running VALUES (?, ?, ?)
-                      ON CONFLICT (deployment_id, package) DO UPDATE SET version = excluded.version""",
-        [(deployment_id, name, version) for name, version in changed.items()],
+        """INSERT INTO running VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (deployment_id, ecosystem, package) DO UPDATE SET
+                version_identity = excluded.version_identity, version = excluded.version""",
+        installations,
     )
     reconcile_exposures(db, deployment, changed, removed, day)
     db.execute(
@@ -688,27 +816,35 @@ def reconcile_exposures(db, deployment, changed, removed, day):
     if not packages:
         return
     deployment_id, criticality = deployment["deployment_id"], deployment["criticality"]
-    placeholders = ",".join("?" for _ in packages)
+    placeholders = ",".join("(?, ?)" for _ in packages)
     candidates = db.execute(
-        f"""
-        SELECT a.advisory_id, a.package, a.ranges, a.severity, a.exploited_day IS NOT NULL, e.fix_by
-        FROM advisories AS a
+        f"""WITH changed_packages (ecosystem, package) AS (VALUES {placeholders})
+        SELECT a.advisory_id, a.ecosystem, a.package, a.ranges, a.severity, a.exploited_day IS NOT NULL, e.fix_by
+        FROM changed_packages JOIN advisories AS a USING (ecosystem, package)
         LEFT JOIN open_exposures AS e ON e.advisory_id = a.advisory_id AND e.deployment_id = ?
-        WHERE a.package IN ({placeholders})
     """,
-        (deployment_id, *packages),
+        (*chain.from_iterable(packages), deployment_id),
     )
     opened, closed = [], []
     next_fix_by = {delay: str(day + delay) for delay in (7, 30, 90, 180)}
     deltas: defaultdict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
     day_text = str(day)
-    for advisory_id, package, ranges, severity, exploited, fix_by in candidates:
-        exposed = package in changed and affected(changed[package], ranges)
+    for (
+        advisory_id,
+        ecosystem,
+        package,
+        ranges,
+        severity,
+        exploited,
+        fix_by,
+    ) in candidates:
+        version = changed.get((ecosystem, package))
+        exposed = version is not None and affected(ecosystem, version, ranges)
         if exposed == (fix_by is not None):
             continue
         if exposed:
             fix_by = next_fix_by[delivery_buffer(severity)]
-            opened.append((deployment_id, advisory_id, day_text, fix_by))
+            opened.append((deployment_id, advisory_id, day_text, fix_by, ecosystem))
         else:
             closed.append(advisory_id)
         sign = 1 if exposed else -1
@@ -752,11 +888,21 @@ def change(db, body, deployment):
 
 
 def exposure_response(row, day):
-    deployment_id, advisory_id, package, version, opened_day, fix_by, exploited = row
+    (
+        deployment_id,
+        advisory_id,
+        ecosystem,
+        package,
+        version,
+        opened_day,
+        fix_by,
+        exploited,
+    ) = row
     fix_by = int(fix_by)
     return {
         "deployment_id": deployment_id,
         "advisory_id": advisory_id,
+        "ecosystem": ecosystem,
         "package": package,
         "version": version,
         "opened_day": int(opened_day),
@@ -766,7 +912,7 @@ def exposure_response(row, day):
     }
 
 
-def exposure_page(db, deployment_id, team_id, limit, after):
+def exposure_page(db, deployment_id, team_id, limit, after, ecosystem):
     conditions, params = [], []
     if deployment_id is not None:
         conditions.append("e.deployment_id = ?")
@@ -779,6 +925,9 @@ def exposure_page(db, deployment_id, team_id, limit, after):
     if after is not None:
         conditions.append("(e.deployment_id, e.advisory_id) > (?, ?)")
         params.extend(after)
+    if ecosystem is not None:
+        conditions.append("e.ecosystem = ?")
+        params.append(ecosystem)
     where = "WHERE " + " AND ".join(conditions) if conditions else ""
     params.append(limit + 1)
     rows = db.execute(
@@ -819,18 +968,25 @@ def plan(db, body, _resource, policy):
     package_lists: dict[str, list[dict[str, str]]] = {
         row[0]: [] for row in db.execute("SELECT deployment_id FROM deployments")
     }
-    for deployment_id, package, version in db.execute(
-        "SELECT * FROM running ORDER BY deployment_id, package"
+    for deployment_id, ecosystem, package, version in db.execute(
+        "SELECT deployment_id, ecosystem, package, version FROM running ORDER BY deployment_id, ecosystem, package"
     ):
-        package_lists[deployment_id].append({"package": package, "version": version})
+        package_lists[deployment_id].append(
+            {"ecosystem": ecosystem, "package": package, "version": version}
+        )
     deployments = [
         deployment_response(row, package_lists[row["deployment_id"]])
         for row in db.execute("SELECT * FROM deployments ORDER BY deployment_id")
     ]
     releases = [
-        {"package": package, "version": version, "day": int(released)}
-        for package, version, released in db.execute(
-            "SELECT * FROM releases ORDER BY package, version"
+        {
+            "ecosystem": ecosystem,
+            "package": package,
+            "version": version,
+            "day": int(released),
+        }
+        for ecosystem, package, version, released in db.execute(
+            "SELECT ecosystem, package, version, day FROM releases WHERE yanked_day IS NULL ORDER BY ecosystem, package, version"
         )
     ]
     advisories = [
@@ -838,6 +994,17 @@ def plan(db, body, _resource, policy):
         for row in db.execute("SELECT * FROM advisories ORDER BY advisory_id")
     ]
     exposures = planner_exposures(db, day, package_lists, advisories)
+    freezes = [
+        {
+            "deployment_id": deployment,
+            "from": int(first),
+            "until": int(last),
+            "day": int(placed),
+        }
+        for deployment, first, last, placed in db.execute(
+            "SELECT deployment_id, from_day, until_day, day FROM freezes ORDER BY sequence"
+        )
+    ]
     upgrades = choose_upgrades(
         day=day,
         slots=slots,
@@ -845,6 +1012,7 @@ def plan(db, body, _resource, policy):
         releases=releases,
         advisories=advisories,
         exposures=exposures,
+        freezes=freezes,
         policy=policy,
     )
     db.execute(
@@ -855,7 +1023,11 @@ def plan(db, body, _resource, policy):
 
 def planner_exposures(db, day, package_lists, advisories):
     advisory_facts = {
-        row["advisory_id"]: (row["package"], row["exploited_day"] is not None)
+        row["advisory_id"]: (
+            row["ecosystem"],
+            row["package"],
+            row["exploited_day"] is not None,
+        )
         for row in advisories
     }
     parse_day = cache(int)
@@ -863,20 +1035,23 @@ def planner_exposures(db, day, package_lists, advisories):
     cursor.row_factory = None
     rows = []
     for deployment_id, packages in package_lists.items():
-        versions = {row["package"]: row["version"] for row in packages}
+        versions = {
+            (row["ecosystem"], row["package"]): row["version"] for row in packages
+        }
         cursor.execute(
             "SELECT advisory_id, opened_day, fix_by FROM open_exposures WHERE deployment_id = ?",
             (deployment_id,),
         )
         for advisory_id, opened_day, fix_by in cursor:
-            package, exploited = advisory_facts[advisory_id]
+            ecosystem, package, exploited = advisory_facts[advisory_id]
             due = parse_day(fix_by)
             rows.append(
                 {
                     "deployment_id": deployment_id,
                     "advisory_id": advisory_id,
+                    "ecosystem": ecosystem,
                     "package": package,
-                    "version": versions[package],
+                    "version": versions[(ecosystem, package)],
                     "opened_day": parse_day(opened_day),
                     "fix_by": due,
                     "exploited": exploited,
