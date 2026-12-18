@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 _WORK_BUDGET = 400_000
 _WEEK = 7
-_EXCHANGES = 7
+_EXCHANGES = 14
 _PairKey = tuple[str, str]
 _Version = tuple[int, int, int]
 
@@ -41,6 +41,7 @@ class _Catalog:
     always_affected: list[int]
     changes: list[int]
     event_count: int
+    newest_clear: int | None
 
 
 @dataclass(slots=True)
@@ -107,13 +108,15 @@ def _catalog(day, releases, advisories):
     always_affected = affected.copy()
     for index in range(len(affected) - 2, -1, -1):
         always_affected[index] &= always_affected[index + 1]
+    newest_clear = next((index for index in range(len(affected) - 1, -1, -1)
+                         if affected[index] == 0), None)
     return _Catalog(versions, {text: index for index, text in enumerate(versions)},
-                    entries, affected, always_affected, changes, event_count)
+                    entries, affected, always_affected, changes, event_count, newest_clear)
 
 
-def _eligible_pairs(day, deployments, releases, advisories, exposures, include_future):
+def _eligible_pairs(day, deployments, releases, advisories, exposures, optimize):
     weekday = day % _WEEK
-    scoped = deployments if include_future else [
+    scoped = deployments if optimize else [
         row for row in deployments if weekday in row["windows"]
     ]
     packages = {item["package"] for row in scoped for item in row["packages"]}
@@ -128,9 +131,9 @@ def _eligible_pairs(day, deployments, releases, advisories, exposures, include_f
     catalogs = {
         package: _catalog(day, versions, advisory_groups[package])
         for package, versions in release_groups.items()
-        if len(versions) > 1 and package in advisory_groups
+        if len(versions) > 1 and (optimize or package in advisory_groups)
     }
-    current, future = {}, {}
+    current, future, preventive = {}, {}, {}
     for deployment in scoped:
         windows = tuple(deployment["windows"])
         batch = current if weekday in windows else future
@@ -141,17 +144,20 @@ def _eligible_pairs(day, deployments, releases, advisories, exposures, include_f
                 continue
             running = catalog.indices[item["version"]]
             first = running + 1
+            key = deployment["deployment_id"], package
             if (first < len(catalog.versions)
                     and catalog.affected[running] & ~catalog.always_affected[first]):
-                key = deployment["deployment_id"], package
                 batch[key] = _Pair(deployment["criticality"], windows, catalog, first, {})
+            elif (optimize and batch is current and catalog.affected[running] == 0
+                  and catalog.newest_clear is not None and catalog.newest_clear >= first):
+                preventive[key] = _Pair(deployment["criticality"], windows, catalog, first, {})
 
     for row in exposures:
         key = row["deployment_id"], row["package"]
         pair = current.get(key) or future.get(key)
         if pair is not None:
             pair.open_exposures[row["advisory_id"]] = row["fix_by"]
-    return current, future
+    return current, future, preventive
 
 
 def _baseline_choices(day, pairs):
@@ -366,21 +372,52 @@ def _valid(choices, pairs, required):
     return True
 
 
+def _preventive_choices(pairs, slots):
+    """Use spare capacity only for packages that stay outside all known ranges."""
+    ordered = sorted(pairs.items(), key=lambda item: (-item[1].criticality, item[0]))
+    choices = []
+    for key, pair in ordered[:slots]:
+        target = pair.catalog.newest_clear
+        if target is not None:
+            choices.append(_Choice(key, target, pair.criticality))
+    return choices
+
+
+def _valid_prevention(additions, preventive, repairs, slots):
+    unique = {pick.pair for pick in additions}
+    if len(additions) > slots or len(unique) != len(additions) or unique & repairs.keys():
+        return False
+    for pick in additions:
+        pair = preventive.get(pick.pair)
+        if pair is None or not pair.first <= pick.target < len(pair.catalog.versions):
+            return False
+        if pair.catalog.affected[pair.first - 1] or pair.catalog.affected[pick.target]:
+            return False
+    return True
+
+
 def choose_upgrades(*, day, slots, deployments, releases, advisories, exposures,
                     policy="optimized") -> list[dict]:
     """Return the plan without changing any record from the service snapshot."""
-    if not slots or not exposures:
-        return []
     optimized = policy == "optimized"
-    current, future = _eligible_pairs(day, deployments, releases, advisories, exposures,
-                                      include_future=optimized)
-    if not current:
+    if not slots or (not exposures and not optimized):
         return []
-    choices = _optimized_choices(day, slots, current, future) if optimized else None
-    if choices is None or not _valid(choices, current, min(slots, len(current))):
+    current, future, preventive = _eligible_pairs(day, deployments, releases, advisories,
+                                                  exposures, optimized)
+    choices = None
+    if optimized:
+        optimized_choices = _optimized_choices(day, slots, current, future)
+        if optimized_choices is not None and _valid(
+            optimized_choices, current, min(slots, len(current))
+        ):
+            spare = slots - len(optimized_choices)
+            additions = _preventive_choices(preventive, spare) if spare else []
+            if _valid_prevention(additions, preventive, current, spare):
+                choices = optimized_choices + additions
+    if choices is None:
         choices = _baseline_choices(day, current)[:slots]
     return [
         {"deployment_id": pick.pair[0], "package": pick.pair[1],
-         "version": current[pick.pair].catalog.versions[pick.target]}
+         "version": (current.get(pick.pair) or preventive[pick.pair]).catalog.versions[pick.target]}
         for pick in choices
     ]

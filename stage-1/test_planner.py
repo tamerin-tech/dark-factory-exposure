@@ -151,6 +151,31 @@ class PlannerTest(unittest.TestCase):
         self.assertEqual(planner.choose_upgrades(**scenario, policy="optimized"),
                          [upgrade("infrequent", "2.0.0")])
 
+    def test_spare_slots_use_safe_targets_after_all_repairs(self):
+        scenario = {
+            "day": 0,
+            "slots": 1,
+            "deployments": [
+                deployment("repair", "1.0.0"),
+                deployment("prevent", "1.0.0", criticality=5, package="libc"),
+                deployment("closed-window", "1.0.0", windows=(1,), package="libc"),
+            ],
+            "releases": [
+                release(version, package)
+                for package, count in (("libz", 2), ("libc", 3))
+                for version in (f"{part}.0.0" for part in range(1, count + 1))
+            ],
+            "advisories": [advisory("A", [(None, "2.0.0")]),
+                           advisory("B", [("3.0.0", None)], package="libc")],
+            "exposures": [exposure("repair", "A")],
+        }
+        self.assertEqual(planner.choose_upgrades(**scenario), [upgrade("repair", "2.0.0")])
+        scenario["slots"] = 3
+        self.assertEqual(planner.choose_upgrades(**scenario),
+                         [upgrade("repair", "2.0.0"), upgrade("prevent", "2.0.0", "libc")])
+        self.assertEqual(planner.choose_upgrades(**scenario, policy="baseline"),
+                         [upgrade("repair", "2.0.0")])
+
     def test_randomized_baseline_and_optimized_fill(self):
         randomizer = random.Random(9476)
         versions = [f"1.{n}.0" for n in range(12)]
@@ -195,10 +220,18 @@ class PlannerTest(unittest.TestCase):
                                  baseline[:slots])
                 optimized = planner.choose_upgrades(**scenario)
                 chosen = {item["deployment_id"]: item["version"] for item in optimized}
-                self.assertEqual(len(chosen), min(slots, len(selectable)))
+                self.assertEqual(len(chosen.keys() & selectable.keys()), min(slots, len(selectable)))
+                self.assertLessEqual(len(chosen), slots)
                 self.assertEqual(len(optimized), len(chosen))
+                installed = {row["deployment_id"]: row["packages"][0]["version"]
+                             for row in deployments}
                 for name, target in chosen.items():
-                    self.assertIn(target, selectable[name])
+                    if name in selectable:
+                        self.assertIn(target, selectable[name])
+                    else:
+                        self.assertGreater(versions.index(target), versions.index(installed[name]))
+                        self.assertFalse(any(affected(installed[name], row["ranges"]) or
+                                             affected(target, row["ranges"]) for row in rows))
 
 
 if __name__ == "__main__":
