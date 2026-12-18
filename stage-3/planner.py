@@ -437,7 +437,9 @@ def _work_for(pairs):
     )
 
 
-def _candidate_groups(day, pairs, duration, forecasts=None, incidence=None):
+def _candidate_groups(
+    day, pairs, duration, forecasts=None, incidence=None, relation=None
+):
     groups: dict[_Group, list[_Choice]] = defaultdict(list)
     for key, pair in pairs.items():
         multiplier = 1
@@ -449,6 +451,18 @@ def _candidate_groups(day, pairs, duration, forecasts=None, incidence=None):
             for pick in _options(day, key, pair, duration, multiplier, incidence)
             if pick.benefit > 0
         )
+        if relation is not None and key[1:] in relation.catalog.related:
+            installation = relation.installation(key[0])
+            alone = installation.single_targets({}, key[1:], pair.first)
+            legal_targets = alone if isinstance(alone, range) else set(alone)
+            # A target that is incompatible on its own needs at least one
+            # more group on this deployment before its benefit can be realized.
+            options = (
+                _Choice(option.pair, option.target, (option.benefit + 1) // 2)
+                if option.target not in legal_targets
+                else option
+                for option in options
+            )
         if key[1] == "plain":
             pick = max(
                 options,
@@ -583,7 +597,7 @@ def _observed_exploits(day, advisories):
     )
 
 
-def _optimized_choices(day, slots, pairs, future, advisories):
+def _optimized_choices(day, slots, pairs, future, advisories, relation=None):
     if _work_for(pairs) > _WORK_BUDGET:
         return None
     package_stock = {key[1:] for key in pairs if key[1] != "plain"}
@@ -592,13 +606,13 @@ def _optimized_choices(day, slots, pairs, future, advisories):
     forecast_work = _work_for(future) * _WEEK
     future_groups = {}
     if forecast_work <= _LOOKAHEAD_BUDGET:
-        future_groups = _candidate_groups(day, future, duration)
+        future_groups = _candidate_groups(day, future, duration, relation=relation)
     forecasts = {
         key: offset
         for key, (offset, _) in _schedule_future(slots, future, future_groups).items()
     }
     incidence = _observed_exploits(day, advisories)
-    groups = _candidate_groups(day, pairs, duration, forecasts, incidence)
+    groups = _candidate_groups(day, pairs, duration, forecasts, incidence, relation)
     choices = _select_groups(slots, groups)
     if future_groups and forecast_work <= _ROLLOUT_BUDGET:
         choices = _rollout_swap(slots, future, future_groups, groups, choices)
@@ -1090,8 +1104,15 @@ def choose_upgrades(
         optimized,
         include_support=catalog is not None,
     )
+    relation = (
+        _DeploymentPlans(slots, deployments, catalog)
+        if optimized and catalog is not None
+        else None
+    )
     choices = (
-        _optimized_choices(day, slots, pairs, future, advisories) if optimized else None
+        _optimized_choices(day, slots, pairs, future, advisories, relation)
+        if optimized
+        else None
     )
     if choices is not None:
         _add_safe_members(choices, inventory)

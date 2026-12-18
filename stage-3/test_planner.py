@@ -541,6 +541,27 @@ def inventory_row(name, packages, ecosystem="plain"):
 
 
 class DependencyPlannerTest(unittest.TestCase):
+    def test_group_estimate_prices_an_extra_slot_for_a_support_upgrade(self):
+        deployments = [inventory_row("d", {"libz": "1.0.0", "helper": "1.0.0"})]
+        releases = [
+            release("1.0.0"),
+            release("2.0.0"),
+            {**release("3.0.0"), "requires": [requirement("helper", "2.0.0")]},
+            release("1.0.0", "helper"),
+            release("2.0.0", "helper"),
+        ]
+        advisories = [advisory("fix", [(None, "2.0.0")])]
+        pairs, _, _ = planner._pairs(
+            0, deployments, releases, advisories, [exposure("d", "fix")], (), True
+        )
+        relation = planner._DeploymentPlans(
+            1, deployments, planner.ReleaseCatalog(0, releases)
+        )
+        preferred = planner._candidate_groups(0, pairs, 1, relation=relation)
+        key = "d", "plain", "libz"
+        pick = next(iter(preferred.values()))[0]
+        self.assertEqual(pairs[key].catalog.versions[pick.target], "2.0.0")
+
     def test_clients_and_library_have_to_move_together(self):
         scenario = {
             "day": 0,
