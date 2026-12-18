@@ -240,7 +240,9 @@ def _pairs(
         if forecast or include_support or package in advisory_rows
     }
     pairs: dict[_PairKey, _Pair] = {}
+    installations: dict[_Package, dict[str, _Pair]] = defaultdict(dict)
     for deployment, available, wait in eligible:
+        deployment_id = deployment["deployment_id"]
         for item in deployment["packages"]:
             package = _package(item)
             catalog = catalogs.get(package)
@@ -248,8 +250,7 @@ def _pairs(
                 continue
             first = bisect_right(catalog.keys, version_key(package[0], item["version"]))
             if first < len(catalog.versions):
-                key = deployment["deployment_id"], *package
-                pairs[key] = _Pair(
+                installed_pair = _Pair(
                     deployment["criticality"],
                     catalog,
                     first,
@@ -257,20 +258,28 @@ def _pairs(
                     next_window=wait,
                     available=available,
                 )
+                pairs[deployment_id, *package] = installed_pair
+                installations[package][deployment_id] = installed_pair
+    # Each advisory ID identifies its package throughout an accepted snapshot.
+    exposure_packages = {
+        advisory_id: (installations[package], advisory.bit)
+        for package, catalog in catalogs.items()
+        if package in installations
+        for advisory_id, advisory in catalog.advisories.items()
+    }
     for row in exposures:
-        key = row["deployment_id"], row.get("ecosystem", "plain"), row["package"]
-        pair = pairs.get(key)
-        if pair is not None:
-            advisory_id = row["advisory_id"]
-            advisory = pair.catalog.advisories.get(advisory_id)
-            if advisory is None:
-                continue
-            until = row.get("accepted_until")
-            if until is not None and day <= until:
-                pair.accepted_mask |= advisory.bit
-            else:
-                pair.exposures[advisory_id] = row["fix_by"]
-                pair.open_mask |= advisory.bit
+        advisory_id = row["advisory_id"]
+        if (location := exposure_packages.get(advisory_id)) is None:
+            continue
+        targets, bit = location
+        if (pair := targets.get(row["deployment_id"])) is None:
+            continue
+        until = row.get("accepted_until")
+        if until is not None and day <= until:
+            pair.accepted_mask |= bit
+        else:
+            pair.exposures[advisory_id] = row["fix_by"]
+            pair.open_mask |= bit
     repairable = {
         key: pair
         for key, pair in pairs.items()
