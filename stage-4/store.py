@@ -6,7 +6,7 @@ import hmac
 import json
 import sqlite3
 import zlib
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import contextmanager
@@ -245,6 +245,10 @@ class Store:
         self.pending: Queue[tuple[Callable, Future] | None] = Queue()
         self.export_lock = Lock()
         self.export_cache: tuple[int, bytes] | None = None
+        self.summary_lock = Lock()
+        self.summary_cache: OrderedDict[tuple[int, int | None, int | None], Future] = (
+            OrderedDict()
+        )
         self.checkpoint_needed = Event()
         self.checkpoint_stop = Event()
         Path(path).parent.mkdir(parents=True, exist_ok=True)
@@ -464,6 +468,32 @@ class Store:
             ).encode("utf-8")
             self.export_cache = (generation, snapshot)
             return snapshot
+
+    def read_summary(self, db, day, knowledge):
+        generation = db.execute(
+            "SELECT generation FROM state_generation WHERE singleton = 1"
+        ).fetchone()[0]
+        key = generation, day, knowledge
+        with self.summary_lock:
+            existing = self.summary_cache.get(key)
+            if existing is not None:
+                self.summary_cache.move_to_end(key)
+            else:
+                pending: Future = Future()
+                self.summary_cache[key] = pending
+                if len(self.summary_cache) > 128:
+                    self.summary_cache.popitem(last=False)
+        if existing is not None:
+            return existing.result()
+        try:
+            result = summary(db, day, knowledge)
+        except BaseException as error:
+            with self.summary_lock:
+                self.summary_cache.pop(key, None)
+            pending.set_exception(error)
+            raise
+        pending.set_result(result)
+        return result
 
     def import_state(self, body):
         try:
@@ -1307,6 +1337,13 @@ def exposure_page(
         params["ecosystem"] = ecosystem
     if historical_view:
         params["knowledge"] = timeline.sequence(db) if knowledge is None else knowledge
+        if historical.saved_risk_buckets(db, str(day)) is None:
+            original = timeline.end_of_day_cutoff(db, day)
+            deployments, _ = historical.retroactive_scope(
+                db, day, original, params["knowledge"]
+            )
+            if not deployments:
+                return {"exposures": [], "has_more": False}
         entries = historical.exposure_rows(db, conditions, params)
         deployment_ids = {row[0] for row in entries[:limit]}
         packages = {
@@ -1355,11 +1392,7 @@ def summary(db, as_of=None, knowledge=None):
     if as_of is not None and as_of < current:
         if knowledge is None:
             knowledge = timeline.sequence(db)
-        if not historical.archive_is_valid(db, as_of, knowledge):
-            return {
-                "day": as_of,
-                **dict(historical.exposure_totals(db, as_of, knowledge)),
-            }
+        original = timeline.end_of_day_cutoff(db, as_of)
         totals = {
             "day": as_of,
             "open_exposures": 0,
@@ -1378,10 +1411,16 @@ def summary(db, as_of=None, knowledge=None):
             and db.execute("SELECT 1 FROM acceptances LIMIT 1").fetchone()
         ):
             accepted = historical.exposure_totals(
-                db, as_of, knowledge, accepted_only=True
+                db, as_of, original, accepted_only=True
             )
             totals["overdue"] -= accepted["overdue"]
             totals["risk"] -= accepted["risk"]
+        scope = historical.retroactive_scope(db, as_of, original, knowledge)
+        if any(scope):
+            before = historical.exposure_totals(db, as_of, original, scope=scope)
+            after = historical.exposure_totals(db, as_of, knowledge, scope=scope)
+            for name in before.keys():
+                totals[name] += after[name] - before[name]
         return totals
     day = str(current)
     row = db.execute(

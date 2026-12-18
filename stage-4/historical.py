@@ -120,24 +120,32 @@ def exposure_rows(db, conditions, parameters):
     ).fetchall()
 
 
-def archive_is_valid(db, day, knowledge):
-    cutoff = timeline.end_of_day_cutoff(db, day)
-    if knowledge == cutoff:
-        return True
-    return db.execute(
-        """SELECT NOT EXISTS (
-               SELECT 1 FROM late_scans WHERE sequence > :original AND sequence <= :knowledge
-                 AND (length(day), day) <= (length(:day), :day)
-           ) AND NOT EXISTS (
-               SELECT 1 FROM advisories WHERE exploited_sequence > :original
-                 AND exploited_sequence <= :knowledge
-                 AND (length(exploited_day), exploited_day) <= (length(:day), :day)
-           )""",
-        {"day": str(day), "original": cutoff, "knowledge": knowledge},
-    ).fetchone()[0]
+def retroactive_scope(db, day, original, knowledge):
+    if knowledge == original:
+        return [], []
+    parameters = {"day": str(day), "original": original, "knowledge": knowledge}
+    deployments = [
+        row[0]
+        for row in db.execute(
+            """SELECT DISTINCT deployment_id FROM late_scans
+           WHERE sequence > :original AND sequence <= :knowledge
+             AND (length(day), day) <= (length(:day), :day)""",
+            parameters,
+        )
+    ]
+    advisories = [
+        row[0]
+        for row in db.execute(
+            """SELECT advisory_id FROM advisories
+           WHERE exploited_sequence > :original AND exploited_sequence <= :knowledge
+             AND (length(exploited_day), exploited_day) <= (length(:day), :day)""",
+            parameters,
+        )
+    ]
+    return deployments, advisories
 
 
-def exposure_totals(db, day, knowledge, *, accepted_only=False):
+def exposure_totals(db, day, knowledge, *, accepted_only=False, scope=None):
     """Aggregate historical risk from effective intervals."""
     criticality = LATEST_REQUEST.replace(":deployment", "d.deployment_id")
     if accepted_only:
@@ -145,12 +153,19 @@ def exposure_totals(db, day, knowledge, *, accepted_only=False):
             ON e.deployment_id = c.deployment_id AND e.advisory_id = c.advisory_id"""
         contributes = "1"
     else:
-        from_clause = """exposure_periods AS e LEFT JOIN covering AS c
-            USING (deployment_id, advisory_id)"""
+        from_clause = "affected_periods AS e LEFT JOIN covering AS c USING (deployment_id, advisory_id)"
         contributes = "c.advisory_id IS NULL"
     # Compare decimal day text to retain exact arithmetic beyond SQLite's integer range.
     sql = f"""
-        WITH advisory_facts AS MATERIALIZED (
+        WITH affected_deployments AS MATERIALIZED (SELECT value AS deployment_id FROM json_each(:deployments)),
+        affected_periods AS (
+            SELECT e.* FROM affected_deployments AS changed CROSS JOIN exposure_periods AS e
+            ON e.deployment_id = changed.deployment_id
+            UNION ALL
+            SELECT e.* FROM json_each(:advisories) AS changed CROSS JOIN deployments AS d
+            CROSS JOIN exposure_periods AS e ON e.advisory_id = changed.value AND e.deployment_id = d.deployment_id
+            WHERE d.deployment_id NOT IN (SELECT deployment_id FROM affected_deployments)
+        ), advisory_facts AS MATERIALIZED (
             SELECT advisory_id, ({SEVERITY_AT_DAY}) AS severity,
                    COALESCE(({EXPLOITED_AT_DAY}), 0) AS exploited
             FROM advisories AS a
@@ -181,6 +196,7 @@ def exposure_totals(db, day, knowledge, *, accepted_only=False):
                COALESCE(SUM(weight * (1 + 4 * overdue) * contributes), 0) AS risk
         FROM weights
     """
+    deployments, advisories = scope if scope is not None else ([], [])
     return db.execute(
         sql,
         {
@@ -188,6 +204,8 @@ def exposure_totals(db, day, knowledge, *, accepted_only=False):
             "knowledge": knowledge,
             "operation": "change",
             "field": "$.criticality",
+            "deployments": json_text(deployments),
+            "advisories": json_text(advisories),
             **{
                 f"threshold_{days}": str(max(day - days, 0))
                 for days in (7, 30, 90, 180)

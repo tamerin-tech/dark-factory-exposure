@@ -38,9 +38,9 @@ def get_deployment(db, query, deployment, _caller):
     return {"deployment": store.deployment_response(deployment, packages)}
 
 
-def get_summary(db, query, _resource, _caller):
+def get_summary(db, query, _resource, _caller, state):
     day, knowledge = exposure_days(db, query)
-    return store.summary(db, day, knowledge)
+    return state.read_summary(db, day, knowledge)
 
 
 def get_exposures(db, query, _resource, caller):
@@ -330,9 +330,10 @@ class ExposureHandler(BaseHTTPRequestHandler):
             resource = route.lookup(db, unquote(identifiers[0]), caller)
         if route.validator is not None:
             return self.mutate(db, caller, route, path, resource, body, responses)
-        return 200, route.action(
-            db, parse_qs(query, keep_blank_values=True), resource, caller
-        )
+        params = parse_qs(query, keep_blank_values=True)
+        if route.action is get_summary:
+            return 200, route.action(db, params, resource, caller, self.server.state)
+        return 200, route.action(db, params, resource, caller)
 
     def authenticate(self, db):
         headers = self.headers.get_all("Authorization") or []

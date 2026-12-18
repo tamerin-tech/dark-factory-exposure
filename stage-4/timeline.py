@@ -1,6 +1,7 @@
 """Effective exposure intervals and the accepted order of new information."""
 
 import json
+from collections import defaultdict
 from heapq import merge
 
 from validation import affected, invalid, package_ecosystem
@@ -257,18 +258,35 @@ def replace_periods(db, deployment, day, transitions, accepted):
             SELECT a.advisory_id, a.ecosystem, a.package, a.severity, a.exploited_day IS NOT NULL
             FROM packages JOIN advisories AS a USING (ecosystem, package)""",
         tuple(part for key in transitions for part in key),
+    ).fetchall()
+    if not candidates:
+        return current
+    ids = {row[0] for row in candidates}
+    placeholders = ",".join("?" for _ in ids)
+    revisions_by_advisory: defaultdict[str, list[tuple[Moment, str]]] = defaultdict(
+        list
     )
+    for advisory, sequence, revised, ranges in db.execute(
+        f"""SELECT advisory_id, sequence, day, ranges FROM advisory_revisions
+            WHERE advisory_id IN ({placeholders}) ORDER BY advisory_id, sequence""",
+        tuple(ids),
+    ):
+        revisions_by_advisory[advisory].append(((int(revised), sequence, 0), ranges))
+
     day_text = str(day)
+    existing: defaultdict[str, dict[Interval, int]] = defaultdict(dict)
+    for advisory, opened, closed, recorded in db.execute(
+        """SELECT advisory_id, opened_day, closed_day, seen_from FROM exposure_periods
+           WHERE deployment_id = :deployment AND seen_until IS NULL
+             AND (closed_day IS NULL OR (length(closed_day), closed_day) > (length(:day), :day))
+             AND (closed_day IS NULL OR closed_day != opened_day)""",
+        {"deployment": deployment, "day": day_text},
+    ):
+        if advisory in ids:
+            existing[advisory][opened, closed] = recorded
+    new_rows, superseded_rows = [], []
     for advisory, ecosystem, package, severity, exploited in candidates:
-        previous = {
-            (opened, closed): recorded
-            for opened, closed, recorded in db.execute(
-                """SELECT opened_day, closed_day, seen_from FROM exposure_periods
-                   WHERE deployment_id = :deployment AND advisory_id = :advisory AND seen_until IS NULL
-                     AND (closed_day IS NULL OR (length(closed_day), closed_day) > (length(:day), :day))""",
-                {"deployment": deployment, "advisory": advisory, "day": day_text},
-            )
-        }
+        previous = existing[advisory]
         opened = next(
             (
                 start
@@ -278,14 +296,11 @@ def replace_periods(db, deployment, day, transitions, accepted):
             None,
         )
         ranges, revisions = None, []
-        for order, revised, value in db.execute(
-            "SELECT sequence, day, ranges FROM advisory_revisions WHERE advisory_id = ? ORDER BY sequence",
-            (advisory,),
-        ):
-            if int(revised) <= day:
+        for moment, value in revisions_by_advisory[advisory]:
+            if moment[0] <= day:
                 ranges = value
             else:
-                revisions.append(((int(revised), order, 0), value))
+                revisions.append((moment, value))
         intervals = effective_intervals(
             ecosystem, transitions[(ecosystem, package)], revisions, opened, ranges
         )
@@ -299,20 +314,17 @@ def replace_periods(db, deployment, day, transitions, accepted):
             if interval in previous:
                 del previous[interval]
             else:
-                db.execute(
-                    "INSERT INTO exposure_periods VALUES (?, ?, ?, ?, ?, ?, NULL)",
-                    (deployment, advisory, ecosystem, *interval, accepted),
-                )
-        supersede(db, deployment, advisory, accepted, previous)
-    return current
-
-
-def supersede(db, deployment, advisory, accepted, previous):
+                new_rows.append((deployment, advisory, ecosystem, *interval, accepted))
+        superseded_rows.extend(
+            (accepted, deployment, advisory, recorded, opened)
+            for (opened, _), recorded in previous.items()
+        )
+    db.executemany(
+        "INSERT INTO exposure_periods VALUES (?, ?, ?, ?, ?, ?, NULL)", new_rows
+    )
     db.executemany(
         """UPDATE exposure_periods SET seen_until = ?
            WHERE deployment_id = ? AND advisory_id = ? AND seen_from = ? AND opened_day = ?""",
-        (
-            (accepted, deployment, advisory, recorded, opened)
-            for (opened, _), recorded in previous.items()
-        ),
+        superseded_rows,
     )
+    return current
