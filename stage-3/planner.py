@@ -568,7 +568,7 @@ def _rollout_swap(slots, future, future_groups, groups, choices):
 
 
 def _recent_exploits(day, advisories):
-    start = day - _WEEK
+    start = day - 2 * _WEEK
     risk_days = flags = 0
     for row in advisories:
         flagged = row["exploited_day"]
