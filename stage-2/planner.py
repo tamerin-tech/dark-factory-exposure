@@ -3,14 +3,12 @@
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
-from heapq import heapify, heappop, heappush
 
 from versioning import version_key
 
 
 _WORK_BUDGET = 400_000
 _GREEDY_BUDGET = 240_000
-_OPTIMIZATION = "static"
 _PairKey = tuple[str, str, str]
 _Package = tuple[str, str]
 _Group = tuple[str, str, int, str]
@@ -39,6 +37,7 @@ class _Catalog:
     covered: list[int]
     always_covered: list[int]
     events: int
+    newest_clear: int | None
 
 
 @dataclass(slots=True)
@@ -120,8 +119,18 @@ def _catalog(day, ecosystem, releases, advisories):
     for toggle in toggles[:-1]:
         active ^= toggle
         covered.append(active)
+    newest_clear = next(
+        (index for index in range(len(covered) - 1, -1, -1) if not covered[index]),
+        None,
+    )
     return _Catalog(
-        keys, versions, entries, covered, _suffix_intersection(covered), events
+        keys,
+        versions,
+        entries,
+        covered,
+        _suffix_intersection(covered),
+        events,
+        newest_clear,
     )
 
 
@@ -132,7 +141,7 @@ def _suffix_intersection(masks: list[int]) -> list[int]:
     return suffix
 
 
-def _pairs(day, deployments, releases, advisories, exposures, freezes):
+def _pairs(day, deployments, releases, advisories, exposures, freezes, include_safe):
     frozen = {
         row["deployment_id"] for row in freezes if row["from"] <= day <= row["until"]
     }
@@ -155,7 +164,7 @@ def _pairs(day, deployments, releases, advisories, exposures, freezes):
     catalogs = {
         package: _catalog(day, package[0], versions, advisory_rows[package])
         for package, versions in release_rows.items()
-        if package in advisory_rows
+        if include_safe or package in advisory_rows
     }
     pairs: dict[_PairKey, _Pair] = {}
     for deployment in eligible:
@@ -169,36 +178,37 @@ def _pairs(day, deployments, releases, advisories, exposures, freezes):
                 key = deployment["deployment_id"], *package
                 pairs[key] = _Pair(deployment["criticality"], catalog, first, {})
     for row in exposures:
-        key = row["deployment_id"], *_package(row)
+        key = row["deployment_id"], row.get("ecosystem", "plain"), row["package"]
         pair = pairs.get(key)
         if pair is not None:
             advisory_id = row["advisory_id"]
             pair.exposures[advisory_id] = row["fix_by"]
             pair.open_mask |= pair.catalog.advisories[advisory_id].bit
-    return {
+    repairable = {
         key: pair
         for key, pair in pairs.items()
         if pair.open_mask & ~pair.catalog.always_covered[pair.first]
     }
+    return repairable, pairs
 
 
 def _baseline_rank(pick: _Choice):
     return -pick.benefit, pick.pair[0], pick.advisory_id
 
 
-def _best_exposure(day, pair, never_closes, duration):
+def _best_exposure(day, pair, never_closes):
     best_id, best_weight = "", -1
     for advisory_id, fix_by in pair.exposures.items():
         advisory = pair.catalog.advisories[advisory_id]
         if never_closes & advisory.bit:
             continue
-        weight = _projected_loss(day, advisory.daily_weight, fix_by, duration)
+        weight = advisory.daily_weight * (5 if day > fix_by else 1)
         if weight > best_weight or (weight == best_weight and advisory_id < best_id):
             best_id, best_weight = advisory_id, weight
     return best_id, best_weight * pair.criticality
 
 
-def _baseline(day, slots, pairs, initial=(), reuse_at_capacity=True, duration=1):
+def _baseline(day, slots, pairs, initial=(), reuse_at_capacity=True):
     """Walk the specified ranks, changing the target search once all slots are paid."""
     choices = {pick.pair: pick for pick in initial}
     paid = {pick.group() for pick in choices.values()}
@@ -209,7 +219,7 @@ def _baseline(day, slots, pairs, initial=(), reuse_at_capacity=True, duration=1)
                 continue
             catalog = pair.catalog
             advisory_id, weight = _best_exposure(
-                day, pair, catalog.always_covered[pair.first], duration
+                day, pair, catalog.always_covered[pair.first]
             )
             if advisory_id:
                 target = catalog.advisories[advisory_id].first_clear(pair.first)
@@ -247,7 +257,7 @@ def _baseline(day, slots, pairs, initial=(), reuse_at_capacity=True, duration=1)
         never_closes = suffix_by_package[package][start]
         if not (pair.open_mask & ~never_closes):
             continue
-        advisory_id, weight = _best_exposure(day, pair, never_closes, duration)
+        advisory_id, weight = _best_exposure(day, pair, never_closes)
         bit = pair.catalog.advisories[advisory_id].bit
         target = next(index for index in targets[start:] if not covered[index] & bit)
         additional.append(_Choice(key, target, weight, advisory_id))
@@ -300,47 +310,39 @@ def _group_order(group: _Group):
     return ecosystem, package, -target, deployment
 
 
-def _marginal(choices, selected):
-    reduction = 0
-    for pick in choices:
-        current = selected.get(pick.pair)
-        value = current.benefit if current is not None else 0
-        reduction += max(0, pick.benefit - value)
-    return reduction
+def _ranked_groups(groups):
+    return sorted(
+        groups,
+        key=lambda group: (
+            -sum(pick.benefit for pick in groups[group]),
+            _group_order(group),
+        ),
+    )
 
 
-def _greedy(slots, groups, lazy):
-    heap = [
-        (-sum(pick.benefit for pick in picks), _group_order(group), group)
-        for group, picks in groups.items()
-    ]
-    heapify(heap)
+def _select_groups(slots, groups):
     selected: dict[_PairKey, _Choice] = {}
     used = 0
     visits = 0
-    while heap and used < slots:
-        _, order, group = heappop(heap)
+    for group in _ranked_groups(groups):
         picks = groups[group]
         visits += len(picks)
         if visits > _GREEDY_BUDGET:
             break
-        gain = _marginal(picks, selected)
-        if not gain:
-            continue
-        if lazy and heap and (-gain, order, group) > heap[0]:
-            heappush(heap, (-gain, order, group))
-            continue
+        improved = False
         for pick in picks:
             current = selected.get(pick.pair)
             if current is None or pick.benefit > current.benefit:
                 selected[pick.pair] = pick
-        used += 1
+                improved = True
+        if improved:
+            used += 1
+            if used == slots:
+                break
     return list(selected.values())
 
 
 def _optimized_choices(day, slots, pairs):
-    if _OPTIMIZATION == "baseline":
-        return None
     work = sum(
         len(pair.catalog.versions)
         - pair.first
@@ -353,10 +355,6 @@ def _optimized_choices(day, slots, pairs):
     package_stock = {key[1:] for key in pairs if key[1] != "plain"}
     demand = len(package_stock) + sum(key[1] == "plain" for key in pairs)
     duration = max(1, (demand - 1) // slots + 1)
-    if _OPTIMIZATION == "projected_baseline":
-        return _baseline(day, slots, pairs, duration=duration)
-    if _OPTIMIZATION != "projected":
-        duration = 1
     groups: dict[_Group, list[_Choice]] = defaultdict(list)
     for key, pair in pairs.items():
         options = (
@@ -373,24 +371,69 @@ def _optimized_choices(day, slots, pairs):
         else:
             for pick in options:
                 groups[pick.group()].append(pick)
-    choices = _greedy(slots, groups, lazy=_OPTIMIZATION != "static")
+    choices = _select_groups(slots, groups)
     if len({pick.group() for pick in choices}) < slots and len(choices) < len(pairs):
         choices = _baseline(day, slots, pairs, choices, reuse_at_capacity=False)
-    return sorted(choices, key=lambda pick: pick.pair)
+    return choices
 
 
-def _valid(choices, pairs, slots):
+def _add_safe_members(choices, inventory):
+    paid: dict[_Package, list[int]] = defaultdict(list)
+    selected = {pick.pair for pick in choices}
+    for ecosystem, package, target, deployment in {pick.group() for pick in choices}:
+        if not deployment:
+            paid[ecosystem, package].append(target)
+    for key, pair in inventory.items():
+        package = key[1], key[2]
+        if key in selected or pair.open_mask or package not in paid:
+            continue
+        target = max(
+            (
+                index
+                for index in paid[package]
+                if index >= pair.first and not pair.catalog.covered[index]
+            ),
+            default=None,
+        )
+        if target is not None:
+            choices.append(_Choice(key, target))
+
+
+def _add_spare_groups(choices, inventory, pairs, slots):
+    selected = {pick.pair for pick in choices}
+    paid = {pick.group() for pick in choices}
+    spare = slots - len(paid)
+    if not spare or pairs.keys() - selected:
+        return
+    groups: dict[_Group, list[_Choice]] = defaultdict(list)
+    for key, pair in inventory.items():
+        target = pair.catalog.newest_clear
+        if key in selected or pair.open_mask or target is None or target < pair.first:
+            continue
+        pick = _Choice(key, target, pair.criticality)
+        if pick.group() not in paid:
+            groups[pick.group()].append(pick)
+    for group in _ranked_groups(groups)[:spare]:
+        choices.extend(groups[group])
+
+
+def _valid(choices, pairs, slots, inventory):
     selected = {pick.pair for pick in choices}
     if len(selected) != len(choices):
         return False
-    cost = len({pick.group() for pick in choices})
-    if cost > slots or (cost < slots and pairs.keys() - selected):
-        return False
+    ordinary = 0
+    shared: set[tuple[str, str, tuple]] = set()
     for pick in choices:
-        pair = pairs.get(pick.pair)
+        pair = inventory.get(pick.pair)
         if pair is None or not pair.first <= pick.target < len(pair.catalog.versions):
             return False
-    return True
+        _, ecosystem, package = pick.pair
+        if ecosystem == "plain":
+            ordinary += 1
+        else:
+            shared.add((ecosystem, package, pair.catalog.keys[pick.target]))
+    cost = ordinary + len(shared)
+    return cost <= slots and (cost == slots or not pairs.keys() - selected)
 
 
 def choose_upgrades(
@@ -405,18 +448,25 @@ def choose_upgrades(
     policy="optimized",
 ) -> list[dict]:
     """Return released spelling and preserve the service snapshot."""
-    if not slots or not exposures:
+    optimized = policy == "optimized"
+    if not slots or (not exposures and not optimized):
         return []
-    pairs = _pairs(day, deployments, releases, advisories, exposures, freezes)
-    choices = _optimized_choices(day, slots, pairs) if policy == "optimized" else None
-    if choices is None or not _valid(choices, pairs, slots):
+    pairs, inventory = _pairs(
+        day, deployments, releases, advisories, exposures, freezes, optimized
+    )
+    choices = _optimized_choices(day, slots, pairs) if optimized else None
+    if choices is not None:
+        _add_safe_members(choices, inventory)
+        _add_spare_groups(choices, inventory, pairs, slots)
+        choices.sort(key=lambda pick: pick.pair)
+    if choices is None or not _valid(choices, pairs, slots, inventory):
         choices = _baseline(day, slots, pairs)
     return [
         {
             "deployment_id": pick.pair[0],
             "ecosystem": pick.pair[1],
             "package": pick.pair[2],
-            "version": pairs[pick.pair].catalog.versions[pick.target],
+            "version": inventory[pick.pair].catalog.versions[pick.target],
         }
         for pick in choices
     ]

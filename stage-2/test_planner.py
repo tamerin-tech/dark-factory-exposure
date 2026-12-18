@@ -191,11 +191,10 @@ class PlannerTest(unittest.TestCase):
             planner.choose_upgrades(**scenario, policy="baseline"),
             [upgrade("d", "2.0.0")],
         )
-        with patch.object(planner, "_OPTIMIZATION", "lazy"):
-            self.assertEqual(
-                planner.choose_upgrades(**scenario, policy="optimized"),
-                [upgrade("d", "3.0.0")],
-            )
+        self.assertEqual(
+            planner.choose_upgrades(**scenario, policy="optimized"),
+            [upgrade("d", "3.0.0")],
+        )
         with patch.object(planner, "_optimized_choices", return_value=[]):
             self.assertEqual(
                 planner.choose_upgrades(**scenario, policy="optimized"),
@@ -231,14 +230,45 @@ class PlannerTest(unittest.TestCase):
             planner.choose_upgrades(**scenario, policy="baseline"),
             [upgrade("plain", "2.0.0")],
         )
-        with patch.object(planner, "_OPTIMIZATION", "lazy"):
-            self.assertEqual(
-                planner.choose_upgrades(**scenario),
-                [
-                    upgrade("a", "2.0.0+stable", ecosystem="wren"),
-                    upgrade("b", "2.0.0+stable", ecosystem="wren"),
-                ],
-            )
+        self.assertEqual(
+            planner.choose_upgrades(**scenario),
+            [
+                upgrade("a", "2.0.0+stable", ecosystem="wren"),
+                upgrade("b", "2.0.0+stable", ecosystem="wren"),
+            ],
+        )
+
+    def test_safe_members_and_spare_groups_follow_repairs(self):
+        scenario = {
+            "day": 0,
+            "slots": 1,
+            "deployments": [
+                deployment("repair", "1", ecosystem="heron"),
+                deployment("share", "2.0.0", ecosystem="heron"),
+                deployment("spare", "1.0.0"),
+            ],
+            "releases": [
+                release("1.0.0"),
+                release("2.0.0"),
+                release("2.0", ecosystem="heron"),
+                release("3.0", ecosystem="heron"),
+            ],
+            "advisories": [advisory("fix", [(None, "2")], ecosystem="heron")],
+            "exposures": [exposure("repair", "fix", "1", ecosystem="heron")],
+        }
+        repaired = [
+            upgrade("repair", "3.0", ecosystem="heron"),
+            upgrade("share", "3.0", ecosystem="heron"),
+        ]
+        self.assertEqual(planner.choose_upgrades(**scenario), repaired)
+        scenario["slots"] = 2
+        self.assertEqual(
+            planner.choose_upgrades(**scenario), repaired + [upgrade("spare", "2.0.0")]
+        )
+        self.assertEqual(
+            planner.choose_upgrades(**scenario, policy="baseline"),
+            [upgrade("repair", "2.0", ecosystem="heron")],
+        )
 
     def test_baseline_at_capacity_skips_exposures_without_paid_targets(self):
         deployments = [
