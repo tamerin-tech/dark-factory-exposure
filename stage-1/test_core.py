@@ -1,0 +1,339 @@
+"""Tests for Stage 1 HTTP behavior and durable state transfer."""
+
+import http.client
+import json
+import secrets
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from app import ExposureServer
+from store import Store
+
+
+class RunningService:
+    def __init__(self, path):
+        self.server = ExposureServer(("127.0.0.1", 0), Store(path), "baseline")
+        self.thread = threading.Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": 0.01}
+        )
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
+
+    def ask(self, path, body=None, *, bearer=None, key=None, method=None):
+        headers = {}
+        if bearer is not None:
+            headers["Authorization"] = f"Bearer {bearer}"
+        if key is not None:
+            headers["Idempotency-Key"] = key
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        payload = (
+            body
+            if isinstance(body, bytes)
+            else json.dumps(body).encode()
+            if body is not None
+            else None
+        )
+        conn = http.client.HTTPConnection(
+            "127.0.0.1", self.server.server_port, timeout=3
+        )
+        try:
+            conn.request(
+                method or ("GET" if body is None else "POST"), path, payload, headers
+            )
+            response = conn.getresponse()
+            data = response.read()
+            return response.status, json.loads(data) if data else None
+        finally:
+            conn.close()
+
+
+class CoreTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "service.sqlite3"
+        self.service = RunningService(self.path)
+        self.addCleanup(lambda: self.service.close())
+        self.bearers = {
+            role: secrets.token_urlsafe(24)
+            for role in ("feed", "scanner", "ops", "north", "south")
+        }
+        teams = [
+            {"team_id": team, "token": self.bearers[team]}
+            for team in ("north", "south")
+        ]
+        deployments = [
+            {
+                "deployment_id": "d:a",
+                "team_id": "north",
+                "criticality": 2,
+                "windows": [0, 1, 2],
+            },
+            {
+                "deployment_id": "d:b",
+                "team_id": "south",
+                "criticality": 4,
+                "windows": [0, 1],
+            },
+        ]
+        body = {
+            "teams": teams,
+            "deployments": deployments,
+            **{
+                f"{role}_token": self.bearers[role]
+                for role in ("feed", "scanner", "ops")
+            },
+        }
+        self.assertEqual(self.service.ask("/_test/reset", body), (204, None))
+
+    def ask(self, role, path, body=None, *, key=None):
+        if body is not None and key is None:
+            key = secrets.token_hex(16)
+        return self.service.ask(path, body, bearer=self.bearers.get(role), key=key)
+
+    def expect(self, status, role, path, body=None, *, key=None):
+        result, value = self.ask(role, path, body, key=key)
+        self.assertEqual(result, status, value)
+        return value
+
+    def error(self, status, code, role, path, body=None, *, key=None):
+        result = self.expect(status, role, path, body, key=key)
+        self.assertEqual(result["error"]["code"], code)
+
+    def release(self, version, day=0):
+        return self.expect(
+            201,
+            "feed",
+            "/releases",
+            {"day": day, "package": "library", "version": version},
+        )
+
+    def scan(self, deployment, version, day):
+        packages = (
+            [] if version is None else [{"package": "library", "version": version}]
+        )
+        return self.expect(
+            200,
+            "scanner",
+            f"/deployments/{deployment}/scans",
+            {"day": day, "packages": packages},
+        )
+
+    def publish(self, advisory_id, severity, day):
+        return self.expect(
+            201,
+            "feed",
+            "/advisories",
+            {
+                "advisory_id": advisory_id,
+                "day": day,
+                "package": "library",
+                "severity": severity,
+                "likelihood": 10,
+                "ranges": [{"introduced": None, "fixed": "1.10.0"}],
+            },
+        )
+
+    def test_ordered_failures_and_strict_validation(self):
+        path = "/deployments/missing/scans"
+        self.error(401, "unauthenticated", None, path, b"bad json")
+        self.error(403, "forbidden", "feed", path, b"bad json")
+        self.error(404, "not_found", "scanner", path, b"bad json")
+        self.error(
+            422, "validation_failed", "scanner", "/deployments/d:a/scans", b"bad json"
+        )
+        self.error(404, "not_found", "north", "/deployments/d:b")
+        self.error(404, "not_found", "north", "/exposures?deployment_id=d:b&limit=0")
+        self.error(422, "validation_failed", "ops", "/exposures?after=d:a/bad/extra")
+        self.error(
+            422,
+            "validation_failed",
+            "feed",
+            "/releases",
+            {
+                "day": True,
+                "package": "library",
+                "version": "1.9.0",
+            },
+        )
+        self.error(
+            422,
+            "validation_failed",
+            "feed",
+            "/releases",
+            {
+                "day": 0,
+                "package": "library",
+                "version": "1.09.0",
+            },
+        )
+        self.error(422, "validation_failed", "feed", "/releases", b'{"day":0,"day":2}')
+        self.error(
+            422,
+            "validation_failed",
+            "scanner",
+            "/deployments/d:a/scans",
+            {
+                "day": 0,
+                "packages": [
+                    {"package": "library", "version": "1.0.0", "extra": False}
+                ],
+            },
+        )
+        result = self.expect(200, "ops", "/summary")
+        self.assertEqual(
+            result,
+            {
+                "day": 0,
+                "open_exposures": 0,
+                "overdue": 0,
+                "exploited_open": 0,
+                "risk": 0,
+            },
+        )
+
+    def test_exposure_lifecycle_current_version_and_weight(self):
+        for version in ("1.0.0", "1.9.0", "1.10.0"):
+            self.release(version)
+        self.publish("A", 95, 1)
+        self.scan("d:a", "1.0.0", 2)
+        self.scan("d:b", "1.9.0", 2)
+        self.publish("B", 75, 3)
+        self.scan("d:a", "1.9.0", 4)
+        self.expect(200, "feed", "/advisories/A/exploited", {"day": 5})
+        self.expect(
+            200,
+            "ops",
+            "/deployments/d:a/changes",
+            {"day": 10, "criticality": 3, "windows": [1]},
+        )
+        first = self.expect(200, "north", "/exposures?limit=1")
+        self.assertEqual(
+            first,
+            {
+                "has_more": True,
+                "exposures": [
+                    {
+                        "deployment_id": "d:a",
+                        "advisory_id": "A",
+                        "package": "library",
+                        "version": "1.9.0",
+                        "opened_day": 2,
+                        "fix_by": 9,
+                        "exploited": True,
+                        "overdue": True,
+                    }
+                ],
+            },
+        )
+        second = self.expect(200, "north", "/exposures?limit=1&after=d:a%2FA")
+        self.assertEqual(second["exposures"][0]["fix_by"], 33)
+        self.assertFalse(second["has_more"])
+        self.assertEqual(
+            self.expect(200, "ops", "/summary"),
+            {
+                "day": 10,
+                "open_exposures": 4,
+                "overdue": 2,
+                "exploited_open": 2,
+                "risk": 7 * (95 * 50 + 75),
+            },
+        )
+        self.scan("d:a", "1.10.0", 10)
+        self.assertEqual(
+            self.expect(200, "north", "/exposures"),
+            {"exposures": [], "has_more": False},
+        )
+        self.scan("d:a", "1.0.0", 11)
+        reopened = self.expect(200, "north", "/exposures")["exposures"][0]
+        self.assertEqual(
+            (reopened["opened_day"], reopened["fix_by"], reopened["exploited"]),
+            (11, 18, True),
+        )
+
+    def test_retries_survive_rotation_restart_and_cross_instance_import(self):
+        release = {"day": 2, "package": "library", "version": "1.9.0"}
+        original = self.expect(201, "feed", "/releases", release, key="first-release")
+        refusal = self.expect(
+            409, "feed", "/releases", release, key="duplicate-release"
+        )
+        old_bearer = self.bearers["feed"]
+        self.bearers["feed"] = secrets.token_urlsafe(24)
+        self.expect(
+            200,
+            "ops",
+            "/tokens",
+            {"day": 7, "role": "feed", "token": self.bearers["feed"]},
+        )
+        self.assertEqual(
+            self.service.ask(
+                "/releases", release, bearer=old_bearer, key="first-release"
+            )[0],
+            401,
+        )
+        self.service.close()
+        self.service = RunningService(self.path)
+        self.assertEqual(
+            self.ask("feed", "/releases", release, key="first-release"), (201, original)
+        )
+        self.assertEqual(
+            self.ask("feed", "/releases", release, key="duplicate-release"),
+            (409, refusal),
+        )
+        self.error(
+            409,
+            "idempotency_key_reuse",
+            "feed",
+            "/releases",
+            {**release, "day": 1},
+            key="first-release",
+        )
+        self.error(409, "stale_time", "feed", "/releases", release)
+        self.error(
+            409,
+            "token_taken",
+            "ops",
+            "/tokens",
+            {"day": 7, "role": "scanner", "token": old_bearer},
+        )
+        _, snapshot = self.service.ask("/_test/export")
+        self.assertNotIn(self.bearers["feed"], json.dumps(snapshot))
+        self.service.close()
+        self.service = RunningService(self.path.with_name("imported.sqlite3"))
+        self.assertEqual(self.service.ask("/_test/import", snapshot), (204, None))
+        self.assertEqual(
+            self.ask("feed", "/releases", release, key="first-release"), (201, original)
+        )
+        self.assertEqual(
+            self.ask("feed", "/releases", release, key="duplicate-release"),
+            (409, refusal),
+        )
+        self.error(
+            422, "validation_failed", None, "/_test/import", {**snapshot, "state": {}}
+        )
+        self.assertEqual(self.expect(200, "ops", "/summary")["day"], 7)
+
+    def test_fifty_concurrent_retries_have_one_effect(self):
+        body = {"day": 5, "package": "library", "version": "1.9.0"}
+        barrier = threading.Barrier(50)
+
+        def replay(_):
+            barrier.wait()
+            return self.ask("feed", "/releases", body, key="one-release")
+
+        with ThreadPoolExecutor(max_workers=50) as pool:
+            replies = list(pool.map(replay, range(50)))
+        self.assertTrue(all(reply == (201, {"release": body}) for reply in replies))
+        self.error(409, "already_released", "feed", "/releases", body)
+
+
+if __name__ == "__main__":
+    unittest.main()
