@@ -2,6 +2,8 @@
 
 import json
 from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from heapq import merge
 from itertools import chain
 
@@ -113,6 +115,7 @@ def write_revision(db, advisory, day, ranges, severity):
         "INSERT INTO advisory_revisions VALUES (?, ?, ?, ?, ?)",
         (advisory, sequence(db), str(day), ranges, severity),
     )
+    invalidate_repair_catalog()
 
 
 def start_periods(db, rows, accepted):
@@ -251,9 +254,37 @@ def effective_intervals(ecosystem, versions, revisions, opened, ranges):
     return intervals
 
 
-def replace_periods(db, deployment, day, transitions, accepted):
-    current: dict[str, tuple[str, str | None, str | None, int, bool]] = {}
-    filters = ",".join("(?, ?)" for _ in transitions)
+RepairCatalog = tuple[
+    list[tuple[str, str, str, int, bool, str | None]],
+    set[str],
+    dict[str, list[tuple[Moment, str]]],
+]
+_repair_catalog: ContextVar[
+    dict[tuple[int, frozenset[Package]], RepairCatalog] | None
+] = ContextVar("late_scan_advisories", default=None)
+
+
+@contextmanager
+def repair_batch():
+    scope = _repair_catalog.set({})
+    try:
+        yield
+    finally:
+        _repair_catalog.reset(scope)
+
+
+def invalidate_repair_catalog():
+    cached = _repair_catalog.get()
+    if cached is not None:
+        cached.clear()
+
+
+def read_repair_catalog(db, day, packages):
+    cached = _repair_catalog.get()
+    key = day, frozenset(packages)
+    if cached is not None and key in cached:
+        return cached[key]
+    filters = ",".join("(?, ?)" for _ in packages)
     day_text = str(day)
     cursor = db.cursor()
     cursor.row_factory = None
@@ -272,11 +303,11 @@ def replace_periods(db, deployment, day, transitions, accepted):
                       ORDER BY revision.sequence DESC LIMIT 1)
               END
             FROM packages JOIN advisories AS a USING (ecosystem, package) CROSS JOIN boundary AS b""",
-        (len(day_text), day_text, *chain.from_iterable(transitions)),
+        (len(day_text), day_text, *chain.from_iterable(packages)),
     ).fetchall()
-    if not candidates:
-        return current, False
     ids = {row[0] for row in candidates}
+    if not ids:
+        return candidates, ids, {}
     placeholders = ",".join("?" for _ in ids)
     revisions_by_advisory: defaultdict[str, list[tuple[Moment, str]]] = defaultdict(
         list
@@ -289,7 +320,21 @@ def replace_periods(db, deployment, day, transitions, accepted):
         (*ids, day_text, day_text),
     ):
         revisions_by_advisory[advisory].append(((int(revised), sequence, 0), ranges))
+    result = candidates, ids, revisions_by_advisory
+    if cached is not None:
+        cached.clear()
+        cached[key] = result
+    return result
 
+
+def replace_periods(db, deployment, day, transitions, accepted):
+    current: dict[str, tuple[str, str | None, str | None, int, bool]] = {}
+    candidates, ids, revisions_by_advisory = read_repair_catalog(db, day, transitions)
+    if not candidates:
+        return current, False
+    day_text = str(day)
+    cursor = db.cursor()
+    cursor.row_factory = None
     existing: defaultdict[str, dict[Interval, int]] = defaultdict(dict)
     open_at_start: dict[str, str] = {}
     open_now: dict[str, str] = {}

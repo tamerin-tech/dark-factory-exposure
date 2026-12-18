@@ -369,7 +369,7 @@ class Store:
         responses: dict[tuple[str, str, str], tuple[str, str, int, bytes]] = {}
         try:
             # Savepoints isolate each request. No reply can leave before the shared commit.
-            with self.transaction(write=True, connection=db):
+            with self.transaction(write=True, connection=db), timeline.repair_batch():
                 for action, _ in batch:
                     db.execute("SAVEPOINT request")
                     try:
@@ -951,6 +951,7 @@ def mark_exploited(db, body, advisory):
             advisory["advisory_id"],
         ),
     )
+    timeline.invalidate_repair_catalog()
     return 200, {
         "advisory": {**advisory_response(advisory), "exploited_day": effective}
     }

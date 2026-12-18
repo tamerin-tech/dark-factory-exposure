@@ -14,6 +14,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import store
+import timeline
 from app import ExposureServer
 from store import (
     LEGACY_FORMAT,
@@ -1042,6 +1044,27 @@ class CoreTest(unittest.TestCase):
             "/advisories/A/amendments",
             {"day": 8, "severity": 80},
         )
+
+    def test_late_scan_catalog_refreshes_during_an_advisory_write_batch(self):
+        self.publish("A", 90, 1)
+        packages = (("plain", "library"),)
+        state = self.service.server.state
+        with state.transaction(write=True) as db, timeline.repair_batch():
+            initial = timeline.read_repair_catalog(db, 1, packages)
+            self.assertEqual(initial[0][0][3:5], (90, False))
+
+            timeline.record_accepted_order(db, 2, 1)
+            advisory = store.advisory_by_id(db, "A", None)
+            store.amend_advisory(db, {"day": 2, "severity": 65}, advisory)
+            after_amendment = timeline.read_repair_catalog(db, 1, packages)
+            self.assertEqual(after_amendment[0][0][3:5], (65, False))
+            self.assertEqual(after_amendment[2]["A"][0][0][0], 2)
+
+            timeline.record_accepted_order(db, 2, 2)
+            advisory = store.advisory_by_id(db, "A", None)
+            store.mark_exploited(db, {"day": 2, "since": 1}, advisory)
+            after_flag = timeline.read_repair_catalog(db, 1, packages)
+            self.assertEqual(after_flag[0][0][3:5], (65, True))
 
     def test_late_flag_and_risk_acceptance_cover_the_read_day(self):
         self.release("1.0.0")
