@@ -354,8 +354,7 @@ def replace_periods(db, deployment, day, transitions, accepted):
                 open_now[advisory] = opened
 
     new_periods: defaultdict[Interval, list[str]] = defaultdict(list)
-    superseded: defaultdict[tuple[int, str], list[str]] = defaultdict(list)
-    closures: defaultdict[tuple[str, int, str], list[str]] = defaultdict(list)
+    changes: list[tuple[str, int, str, str | None]] = []
     shared_intervals: dict[tuple[Package, str | None, str | None], list[Interval]] = {}
     for advisory, ecosystem, package, severity, exploited, ranges in candidates:
         previous = existing[advisory]
@@ -380,11 +379,11 @@ def replace_periods(db, deployment, day, transitions, accepted):
                 del previous[interval]
             elif end is not None and (start, None) in previous:
                 recorded = previous.pop((start, None))
-                closures[end, recorded, start].append(advisory)
+                changes.append((advisory, recorded, start, end))
             else:
                 new_periods[interval].append(advisory)
         for (opened, _), recorded in previous.items():
-            superseded[recorded, opened].append(advisory)
+            changes.append((advisory, recorded, opened, None))
 
     for (opened, closed), advisories in new_periods.items():
         filters = ",".join("?" for _ in advisories)
@@ -394,19 +393,20 @@ def replace_periods(db, deployment, day, transitions, accepted):
                 FROM advisories WHERE advisory_id IN ({filters})""",
             (deployment, opened, closed, accepted, *advisories),
         )
-    # An existing interval can gain a closing day while remaining open in earlier knowledge.
-    for (day_closed, recorded, opened), advisories in closures.items():
-        filters = ",".join("?" for _ in advisories)
+    # Join on the full period identity so different publication sequences can be updated together.
+    # A closing correction preserves the earlier open view. A replacement ends that row's visibility.
+    for offset in range(0, len(changes), 600):
+        group = changes[offset : offset + 600]
+        placeholders = ",".join(["(?, ?, ?, ?)"] * len(group))
         db.execute(
-            f"""UPDATE exposure_periods SET closed_day = ?, close_seen_from = ?
-                WHERE deployment_id = ? AND seen_from = ? AND opened_day = ? AND advisory_id IN ({filters})""",
-            (day_closed, accepted, deployment, recorded, opened, *advisories),
+            f"""WITH revisions (advisory, recorded, opened, closed) AS (VALUES {placeholders})
+                UPDATE exposure_periods AS e
+                SET closed_day = COALESCE(revisions.closed, e.closed_day),
+                    close_seen_from = CASE WHEN revisions.closed IS NULL THEN e.close_seen_from ELSE ? END,
+                    seen_until = CASE WHEN revisions.closed IS NULL THEN ? ELSE e.seen_until END
+                FROM revisions
+                WHERE e.deployment_id = ? AND e.advisory_id = revisions.advisory
+                  AND e.seen_from = revisions.recorded AND e.opened_day = revisions.opened""",
+            (*chain.from_iterable(group), accepted, accepted, deployment),
         )
-    for (recorded, opened), advisories in superseded.items():
-        filters = ",".join("?" for _ in advisories)
-        db.execute(
-            f"""UPDATE exposure_periods SET seen_until = ?
-                WHERE deployment_id = ? AND seen_from = ? AND opened_day = ? AND advisory_id IN ({filters})""",
-            (accepted, deployment, recorded, opened, *advisories),
-        )
-    return current, bool(new_periods or closures or superseded)
+    return current, bool(new_periods or changes)
