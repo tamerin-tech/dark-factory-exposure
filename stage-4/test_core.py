@@ -457,6 +457,37 @@ class CoreTest(unittest.TestCase):
         self.scan("d:a", "1.10.0", 9)
         self.assertEqual(self.expect(200, "ops", "/exposures")["exposures"], [])
 
+    def test_planner_projection_keeps_each_deployment_and_acceptance(self):
+        self.release("1.0.0")
+        self.publish("A", 90, 1)
+        for deployment in ("d:a", "d:b"):
+            self.scan(deployment, "1.0.0", 1)
+        self.expect(
+            201,
+            "ops",
+            "/acceptances",
+            {"deployment_id": "d:a", "advisory_id": "A", "day": 9, "until": 11},
+        )
+        chooser = Mock(return_value=[])
+        with patch.dict(
+            sys.modules, {"planner": SimpleNamespace(choose_upgrades=chooser)}
+        ):
+            for day in (9, 12):
+                self.expect(201, "ops", "/plans", {"day": day, "slots": 0})
+        self.assertEqual(
+            [
+                [
+                    (row["deployment_id"], row["accepted_until"], row["overdue"])
+                    for row in call.kwargs["exposures"]
+                ]
+                for call in chooser.call_args_list
+            ],
+            [
+                [("d:a", 11, False), ("d:b", None, True)],
+                [("d:a", None, True), ("d:b", None, True)],
+            ],
+        )
+
     def test_ecosystem_identity_and_scan_spelling(self):
         versions = {
             "crane": ("1.02-0", "1.2"),
