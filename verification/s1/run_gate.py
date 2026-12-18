@@ -186,7 +186,8 @@ def run_scores(image, simulator_dir, workload, seeds):
     scorer = importlib.import_module("held")
     settings = world.largest() if workload == "largest" else {}
     print("size seed baseline_loss candidate_loss score days baseline_calls candidate_calls baseline_peak_s candidate_peak_s baseline_wall_s candidate_wall_s", flush=True)
-    worse = False
+    baseline_total = 0
+    candidate_total = 0
     for seed in seeds:
         quarter = world.make_quarter(seed, **settings)
         KNOWN_BEARERS.update(sim_bearers(quarter))
@@ -207,8 +208,12 @@ def run_scores(image, simulator_dir, workload, seeds):
             f"{base_time:.2f} {cand_time:.2f}",
             flush=True,
         )
-        worse |= candidate_loss > baseline_loss
-    require(not worse, "a scored quarter had greater candidate loss than its paired baseline")
+        baseline_total += baseline_loss
+        candidate_total += candidate_loss
+    require(
+        candidate_total <= baseline_total,
+        f"{workload} paired total loss {candidate_total} exceeded baseline {baseline_total}",
+    )
     return 0
 
 

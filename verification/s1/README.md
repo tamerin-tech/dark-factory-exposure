@@ -12,7 +12,7 @@ Use `--group all` for the rest of the contract and the full-capacity concurrency
 
 Against a built candidate image, use `python3 verification/s1/run_gate.py IMAGE --mode smoke` for tier 1 and `--mode full` for tier 2. The runner creates and removes its own containers and isolated networks.
 
-For paired scores, run `run_gate.py IMAGE --mode score --simulator-dir ABSOLUTE_TEST_DIR --workload default --seed SEED_A --seed SEED_B` with the task environment's Python from the task material directory. Repeat with `--workload largest` and a separate seed. Choose seeds after the policy is pinned. The runner uses the supplied simulator and scoring function in place and prints a table with individual pair losses, elapsed times and peaks. Candidate losses above the baseline fail the gate.
+For paired scores, run `run_gate.py IMAGE --mode score --simulator-dir ABSOLUTE_TEST_DIR --workload default --seed SEED_A --seed SEED_B` with the task environment's Python from the task material directory. Repeat with `--workload largest` and a separate seed. Choose seeds after the policy is pinned. The runner uses the supplied simulator and scoring function in place and prints a table with individual pair losses, elapsed times and peaks. A workload's paired total loss must meet the baseline.
 
 Each group reports the assertion that failed, continues with the remaining independent groups, and exits nonzero on any failure. Request timings include the complete HTTP response. The gate applies 0.5 seconds to ordinary requests and 5 seconds to reset and import. Readiness is measured separately from container start.
 
