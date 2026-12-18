@@ -427,11 +427,11 @@ class PlannerTest(unittest.TestCase):
             {"published_day": 10, "exploited_day": None},
             {"published_day": 0, "exploited_day": None},
         ]
-        incidence = planner._recent_exploits(20, observations)
+        incidence = planner._recent_exploits(21, observations)
         assert incidence is not None
         self.assertEqual(incidence.scale, 56)
         self.assertEqual(incidence.risk_scale(3, 4), 83)
-        self.assertIsNone(planner._recent_exploits(20, observations[1:]))
+        self.assertIsNone(planner._recent_exploits(21, observations[1:]))
 
     def test_weekly_swap_prices_the_day_a_second_repair_can_move_to(self):
         scenario = {

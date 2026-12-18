@@ -568,13 +568,14 @@ def _rollout_swap(slots, future, future_groups, groups, choices):
 
 
 def _recent_exploits(day, advisories):
-    start = day - 2 * _WEEK
+    observed_day = day - 1
+    start = observed_day - 2 * _WEEK
     risk_days = flags = 0
     for row in advisories:
         flagged = row["exploited_day"]
-        end = min(day, flagged) if flagged is not None else day
+        end = min(observed_day, flagged) if flagged is not None else observed_day
         risk_days += max(0, end - max(start, row["published_day"]))
-        flags += flagged is not None and start < flagged <= day
+        flags += flagged is not None and start < flagged <= observed_day
     return _Incidence(2 * risk_days, 0, flags) if risk_days and flags else None
 
 
