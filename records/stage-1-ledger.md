@@ -105,7 +105,7 @@ Examiner independently verifies every row. Owners in the table implement the req
 | H1.10 | Examiner | ACCEPTED needs every suite's weighted file pass rate in report.json at 0.5 or more. | Check report.json and exact delivered SHA from clean clone; Stage 1 isolated suite 1. Retain the checker result line. |
 | H1.11 | Examiner | Until the operator adds the room file it prints only the room.json-is-missing line and "1 problem(s)"; anything else is a defect. | Run offline check on fresh delivery clone; report exactly the observed output. Repeat on final main. |
 | H1.12 | Lead + Examiner | verification/s1/ to s4/: Examiner's. records/: Lead's. Leave README.md, FACTORY.md, LICENSE and mandates/ unchanged. | Verify Git paths, committed audit and evidence, no task material committed, and absence of changes to protected root paths. |
-| H1.13 | Specialist + Lead | objective rounds run to two thirds of each timebox, no earlier stop | Keep round model, preregistration, paired results and pin time; new work stops at timebox with one defined fix window. |
+| H1.13 | Specialist + Lead | objective rounds run to two thirds of each timebox, no earlier stop | Record the incumbent's remaining scored loss by cause, the preregistered changes, screen-to-service answer equivalence and real-interface confirmation on fresh inputs. Promote only legal, timely candidates with no paired run below baseline, lower loss than the incumbent in more than half the runs, and lower total loss. Diagnose predictions that fail before retesting once. Record the pin time, timebox and fix window. |
 | H1.14 | Lead + Examiner | A stage closes when Examiner has ACCEPTED one revision on a fresh clone and you post STAGE CLOSED rev <full sha> with its record in records/. | Match acceptance to exact revision and tree. Record checker lines, scores, ledger coverage, dispositions, carried work and time. |
 | H1.15 | Specialist | Objective logic checks its output against every stated rule before answering and answers with the baseline when a check fails. Bound its work by counts, never by the clock | Exercise planner validity guard and fallback. Verify same inputs produce the same result across machines. |
 
@@ -117,3 +117,7 @@ Examiner independently verifies every row. Owners in the table implement the req
 - W1.4 Lead owns `records/`, timings, ledger, rulings, carry-forward and closure.
 
 Lead merges the ledger. Specialist delivers a component commit to Builder. Builder merges it into the Builder branch, runs checks and merges the integrated service into `main` under the merge lock. Examiner merges verification records independently. Stage 1 opens with no carry-forward items.
+
+## Audit
+
+Examiner reviewed all 80 spec rows and 15 house rows in `verification/s1/ledger-audit.md` at `f6ee94080aa43bc7b2de581e499a83e3d367711d`. H1.13 now specifies the promotion evidence. For O1.028, the exact `404 not_found` applies to unknown IDs; unserved methods and paths need a client error in the contract envelope. For O1.029 and O1.073, use a failure after token, permission, path, body and key validation to prove replay of a refusal. Test validation precedence independently.
