@@ -3,7 +3,7 @@
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from heapq import heapify, heappop, heappush
 from itertools import accumulate
 
@@ -72,6 +72,8 @@ class _Pair:
     open_mask: int = 0
     next_window: int = 1
     available: int = 1
+    accepted: dict[str, tuple[int, int]] = field(default_factory=dict)
+    accepted_mask: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +122,14 @@ def _coverage(keys, ranges, ecosystem):
     return tuple(start for start, _ in merged), tuple(end for _, end in merged)
 
 
+def _flag_observation(row, day):
+    effective = row["exploited_day"]
+    observed = row.get("exploited_observed_day")
+    if observed is None:
+        observed = effective
+    return observed if effective is not None and observed <= day else None
+
+
 def _catalog(day, ecosystem, releases, advisories):
     keys, versions = zip(
         *sorted((version_key(ecosystem, text), text) for text in releases)
@@ -130,9 +140,8 @@ def _catalog(day, ecosystem, releases, advisories):
     for index, row in enumerate(advisories):
         starts, ends = _coverage(keys, row["ranges"], ecosystem)
         severity, exploited_day = row["severity"], row["exploited_day"]
-        weight = severity * (
-            10 if exploited_day is not None and exploited_day <= day else 1
-        )
+        flagged = _flag_observation(row, day) is not None
+        weight = severity * (10 if flagged and exploited_day <= day else 1)
         bit = 1 << index
         entries[row["advisory_id"]] = _Advisory(
             severity, weight, bit, starts, ends, row["published_day"]
@@ -254,8 +263,16 @@ def _pairs(
         pair = pairs.get(key)
         if pair is not None:
             advisory_id = row["advisory_id"]
-            pair.exposures[advisory_id] = row["fix_by"]
-            pair.open_mask |= pair.catalog.advisories[advisory_id].bit
+            advisory = pair.catalog.advisories.get(advisory_id)
+            if advisory is None:
+                continue
+            until = row.get("accepted_until")
+            if until is not None and day <= until:
+                pair.accepted[advisory_id] = until, row["fix_by"]
+                pair.accepted_mask |= advisory.bit
+            else:
+                pair.exposures[advisory_id] = row["fix_by"]
+                pair.open_mask |= advisory.bit
     repairable = {
         key: pair
         for key, pair in pairs.items()
@@ -362,6 +379,8 @@ def _options(day, key, pair, duration, delay, incidence):
     events = [0] * (len(catalog.versions) + 1)
     current_risk = 0
     for advisory_id, advisory in catalog.advisories.items():
+        if advisory_id in pair.accepted:
+            continue
         fix_by = pair.exposures.get(advisory_id)
         if fix_by is None:
             loss = _projected_loss(
@@ -572,7 +591,7 @@ def _recent_exploits(day, advisories):
     start = observed_day - 2 * _WEEK
     risk_days = flags = 0
     for row in advisories:
-        flagged = row["exploited_day"]
+        flagged = _flag_observation(row, observed_day)
         end = min(observed_day, flagged) if flagged is not None else observed_day
         risk_days += max(0, end - max(start, row["published_day"]))
         flags += flagged is not None and start < flagged <= observed_day
@@ -583,7 +602,7 @@ def _observed_exploits(day, advisories):
     observed = []
     flagged_ages = []
     for row in advisories:
-        exploited = row["exploited_day"]
+        exploited = _flag_observation(row, day)
         last_day = day if exploited is None else exploited
         days = max(1, last_day - row["published_day"])
         observed.append(days)
@@ -648,7 +667,8 @@ def _add_safe_members(choices, inventory):
                 index
                 for index in paid[package]
                 if index >= pair.first
-                and not pair.catalog.covered[index] & ~pair.open_mask
+                and not pair.catalog.covered[index]
+                & ~(pair.open_mask | pair.accepted_mask)
             ),
             default=None,
         )
@@ -1006,7 +1026,7 @@ def _walk_dependencies(day, pairs, plan):
 def _support_losses(day, pair):
     events = [0] * (len(pair.catalog.versions) + 1)
     for advisory in pair.catalog.advisories.values():
-        if pair.open_mask & advisory.bit:
+        if (pair.open_mask | pair.accepted_mask) & advisory.bit:
             continue
         weight = _projected_loss(
             day,
@@ -1105,6 +1125,12 @@ def choose_upgrades(
     optimized = policy == "optimized"
     if not slots or (not exposures and not optimized):
         return []
+    advisories = [
+        row
+        for row in advisories
+        if row["published_day"] <= day
+        and (row.get("withdrawn_day") is None or day < row["withdrawn_day"])
+    ]
     catalog = None
     if any(row.get("requires") for row in releases):
         catalog = ReleaseCatalog(day, releases)

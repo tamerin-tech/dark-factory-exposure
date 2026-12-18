@@ -433,6 +433,21 @@ class PlannerTest(unittest.TestCase):
         self.assertEqual(incidence.risk_scale(3, 4), 83)
         self.assertIsNone(planner._recent_exploits(21, observations[1:]))
 
+    def test_flags_use_observation_day_for_forecast_and_effective_day_for_risk(self):
+        row = {
+            **advisory("fix", [(None, "2.0.0")], exploited_day=1),
+            "exploited_observed_day": 22,
+        }
+        releases = ("1.0.0", "2.0.0")
+        before = planner._catalog(21, "plain", releases, [row])
+        after = planner._catalog(22, "plain", releases, [row])
+        self.assertEqual(before.advisories["fix"].daily_weight, row["severity"])
+        self.assertEqual(after.advisories["fix"].daily_weight, 10 * row["severity"])
+        self.assertIsNone(planner._recent_exploits(22, [row]))
+        recent = planner._recent_exploits(23, [row])
+        assert recent is not None
+        self.assertEqual(recent.late_flags, 1)
+
     def test_weekly_swap_prices_the_day_a_second_repair_can_move_to(self):
         scenario = {
             "day": 0,
@@ -554,6 +569,37 @@ def inventory_row(name, packages, ecosystem="plain"):
 
 
 class DependencyPlannerTest(unittest.TestCase):
+    def test_acceptance_excludes_a_repair_root_and_allows_required_support(self):
+        lib = exposure("d", "lib")
+        accepted = {**exposure("d", "helper", package="helper"), "accepted_until": 7}
+        scenario = {
+            "day": 7,
+            "slots": 2,
+            "deployments": [inventory_row("d", {"libz": "1.0.0", "helper": "1.0.0"})],
+            "releases": [
+                release("1.0.0"),
+                release("1.0.0", "helper"),
+                release("2.0.0", "helper"),
+                {**release("2.0.0"), "requires": [requirement("helper", "2.0.0")]},
+            ],
+            "advisories": [
+                advisory("lib", [(None, "2.0.0")], severity=40),
+                advisory("helper", [(None, "2.0.0")], severity=99, package="helper"),
+            ],
+            "policy": "baseline",
+        }
+        self.assertEqual(planner.choose_upgrades(**scenario, exposures=[accepted]), [])
+        self.assertEqual(
+            planner.choose_upgrades(**scenario, exposures=[accepted, lib]),
+            [upgrade("d", "2.0.0"), upgrade("d", "2.0.0", package="helper")],
+        )
+        self.assertEqual(
+            planner.choose_upgrades(
+                **scenario, exposures=[{**accepted, "accepted_until": 6}]
+            ),
+            [upgrade("d", "2.0.0", package="helper")],
+        )
+
     def test_group_estimate_prices_an_extra_slot_for_a_support_upgrade(self):
         deployments = [inventory_row("d", {"libz": "1.0.0", "helper": "1.0.0"})]
         releases = [
