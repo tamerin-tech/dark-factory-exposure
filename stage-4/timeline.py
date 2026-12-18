@@ -2,6 +2,8 @@
 
 import json
 from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from heapq import merge
 from itertools import chain
 
@@ -113,6 +115,7 @@ def write_revision(db, advisory, day, ranges, severity):
         "INSERT INTO advisory_revisions VALUES (?, ?, ?, ?, ?)",
         (advisory, sequence(db), str(day), ranges, severity),
     )
+    invalidate_repair_catalog()
 
 
 def start_periods(db, rows, accepted):
@@ -251,9 +254,37 @@ def effective_intervals(ecosystem, versions, revisions, opened, ranges):
     return intervals
 
 
-def replace_periods(db, deployment, day, transitions, accepted):
-    current: dict[str, tuple[str, str | None, str | None, int, bool]] = {}
-    filters = ",".join("(?, ?)" for _ in transitions)
+RepairCatalog = tuple[
+    list[tuple[str, str, str, int, bool, str | None]],
+    set[str],
+    dict[str, list[tuple[Moment, str]]],
+]
+_repair_catalog: ContextVar[
+    dict[tuple[int, frozenset[Package]], RepairCatalog] | None
+] = ContextVar("late_scan_advisories", default=None)
+
+
+@contextmanager
+def repair_batch():
+    scope = _repair_catalog.set({})
+    try:
+        yield
+    finally:
+        _repair_catalog.reset(scope)
+
+
+def invalidate_repair_catalog():
+    cached = _repair_catalog.get()
+    if cached is not None:
+        cached.clear()
+
+
+def read_repair_catalog(db, day, packages):
+    cached = _repair_catalog.get()
+    key = day, frozenset(packages)
+    if cached is not None and key in cached:
+        return cached[key]
+    filters = ",".join("(?, ?)" for _ in packages)
     day_text = str(day)
     cursor = db.cursor()
     cursor.row_factory = None
@@ -272,11 +303,11 @@ def replace_periods(db, deployment, day, transitions, accepted):
                       ORDER BY revision.sequence DESC LIMIT 1)
               END
             FROM packages JOIN advisories AS a USING (ecosystem, package) CROSS JOIN boundary AS b""",
-        (len(day_text), day_text, *chain.from_iterable(transitions)),
+        (len(day_text), day_text, *chain.from_iterable(packages)),
     ).fetchall()
-    if not candidates:
-        return current, False
     ids = {row[0] for row in candidates}
+    if not ids:
+        return candidates, ids, {}
     placeholders = ",".join("?" for _ in ids)
     revisions_by_advisory: defaultdict[str, list[tuple[Moment, str]]] = defaultdict(
         list
@@ -289,7 +320,21 @@ def replace_periods(db, deployment, day, transitions, accepted):
         (*ids, day_text, day_text),
     ):
         revisions_by_advisory[advisory].append(((int(revised), sequence, 0), ranges))
+    result = candidates, ids, revisions_by_advisory
+    if cached is not None:
+        cached.clear()
+        cached[key] = result
+    return result
 
+
+def replace_periods(db, deployment, day, transitions, accepted):
+    current: dict[str, tuple[str, str | None, str | None, int, bool]] = {}
+    candidates, ids, revisions_by_advisory = read_repair_catalog(db, day, transitions)
+    if not candidates:
+        return current, False
+    day_text = str(day)
+    cursor = db.cursor()
+    cursor.row_factory = None
     existing: defaultdict[str, dict[Interval, int]] = defaultdict(dict)
     open_at_start: dict[str, str] = {}
     open_now: dict[str, str] = {}
@@ -309,8 +354,7 @@ def replace_periods(db, deployment, day, transitions, accepted):
                 open_now[advisory] = opened
 
     new_periods: defaultdict[Interval, list[str]] = defaultdict(list)
-    superseded: defaultdict[tuple[int, str], list[str]] = defaultdict(list)
-    closures: defaultdict[tuple[str, int, str], list[str]] = defaultdict(list)
+    changes: list[tuple[str, int, str, str | None]] = []
     shared_intervals: dict[tuple[Package, str | None, str | None], list[Interval]] = {}
     for advisory, ecosystem, package, severity, exploited, ranges in candidates:
         previous = existing[advisory]
@@ -335,11 +379,11 @@ def replace_periods(db, deployment, day, transitions, accepted):
                 del previous[interval]
             elif end is not None and (start, None) in previous:
                 recorded = previous.pop((start, None))
-                closures[end, recorded, start].append(advisory)
+                changes.append((advisory, recorded, start, end))
             else:
                 new_periods[interval].append(advisory)
         for (opened, _), recorded in previous.items():
-            superseded[recorded, opened].append(advisory)
+            changes.append((advisory, recorded, opened, None))
 
     for (opened, closed), advisories in new_periods.items():
         filters = ",".join("?" for _ in advisories)
@@ -349,19 +393,20 @@ def replace_periods(db, deployment, day, transitions, accepted):
                 FROM advisories WHERE advisory_id IN ({filters})""",
             (deployment, opened, closed, accepted, *advisories),
         )
-    # An existing interval can gain a closing day while remaining open in earlier knowledge.
-    for (day_closed, recorded, opened), advisories in closures.items():
-        filters = ",".join("?" for _ in advisories)
+    # Join on the full period identity so different publication sequences can be updated together.
+    # A closing correction preserves the earlier open view. A replacement ends that row's visibility.
+    for offset in range(0, len(changes), 600):
+        group = changes[offset : offset + 600]
+        placeholders = ",".join(["(?, ?, ?, ?)"] * len(group))
         db.execute(
-            f"""UPDATE exposure_periods SET closed_day = ?, close_seen_from = ?
-                WHERE deployment_id = ? AND seen_from = ? AND opened_day = ? AND advisory_id IN ({filters})""",
-            (day_closed, accepted, deployment, recorded, opened, *advisories),
+            f"""WITH revisions (advisory, recorded, opened, closed) AS (VALUES {placeholders})
+                UPDATE exposure_periods AS e
+                SET closed_day = COALESCE(revisions.closed, e.closed_day),
+                    close_seen_from = CASE WHEN revisions.closed IS NULL THEN e.close_seen_from ELSE ? END,
+                    seen_until = CASE WHEN revisions.closed IS NULL THEN ? ELSE e.seen_until END
+                FROM revisions
+                WHERE e.deployment_id = ? AND e.advisory_id = revisions.advisory
+                  AND e.seen_from = revisions.recorded AND e.opened_day = revisions.opened""",
+            (*chain.from_iterable(group), accepted, accepted, deployment),
         )
-    for (recorded, opened), advisories in superseded.items():
-        filters = ",".join("?" for _ in advisories)
-        db.execute(
-            f"""UPDATE exposure_periods SET seen_until = ?
-                WHERE deployment_id = ? AND seen_from = ? AND opened_day = ? AND advisory_id IN ({filters})""",
-            (accepted, deployment, recorded, opened, *advisories),
-        )
-    return current, bool(new_periods or closures or superseded)
+    return current, bool(new_periods or changes)
