@@ -4,8 +4,9 @@ import hashlib
 import hmac
 import json
 import sqlite3
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from threading import Lock
 
 from validation import affected, conflict, invalid, json_text, not_found
 
@@ -13,6 +14,10 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS clock (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     day TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS state_generation (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    generation INTEGER NOT NULL
 ) STRICT;
 CREATE TABLE IF NOT EXISTS teams (team_id TEXT PRIMARY KEY) STRICT;
 CREATE TABLE IF NOT EXISTS callers (
@@ -64,6 +69,57 @@ CREATE TABLE IF NOT EXISTS open_exposures (
     fix_by TEXT NOT NULL,
     PRIMARY KEY (deployment_id, advisory_id)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS open_by_advisory ON open_exposures (advisory_id, deployment_id);
+CREATE TABLE IF NOT EXISTS risk_by_due_date (
+    fix_by TEXT PRIMARY KEY,
+    open_count INTEGER NOT NULL,
+    exploited_count INTEGER NOT NULL,
+    weighted_risk INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS risk_add_open AFTER INSERT ON open_exposures BEGIN
+    INSERT INTO risk_by_due_date
+    SELECT NEW.fix_by, 1, a.exploited_day IS NOT NULL,
+           d.criticality * a.severity * (1 + 9 * (a.exploited_day IS NOT NULL))
+    FROM deployments AS d, advisories AS a
+    WHERE d.deployment_id = NEW.deployment_id AND a.advisory_id = NEW.advisory_id
+    ON CONFLICT (fix_by) DO UPDATE SET
+        open_count = open_count + 1,
+        exploited_count = exploited_count + excluded.exploited_count,
+        weighted_risk = weighted_risk + excluded.weighted_risk;
+END;
+CREATE TRIGGER IF NOT EXISTS risk_remove_open AFTER DELETE ON open_exposures BEGIN
+    UPDATE risk_by_due_date SET open_count = open_count - 1,
+        (exploited_count, weighted_risk) = (
+            SELECT exploited_count - (a.exploited_day IS NOT NULL),
+                   weighted_risk - d.criticality * a.severity * (1 + 9 * (a.exploited_day IS NOT NULL))
+            FROM deployments AS d, advisories AS a
+            WHERE d.deployment_id = OLD.deployment_id AND a.advisory_id = OLD.advisory_id
+        )
+    WHERE fix_by = OLD.fix_by;
+    DELETE FROM risk_by_due_date WHERE fix_by = OLD.fix_by AND open_count = 0;
+END;
+CREATE TRIGGER IF NOT EXISTS risk_mark_exploited AFTER UPDATE OF exploited_day ON advisories
+WHEN OLD.exploited_day IS NULL AND NEW.exploited_day IS NOT NULL BEGIN
+    UPDATE risk_by_due_date
+    SET exploited_count = exploited_count + changes.count, weighted_risk = weighted_risk + changes.bonus
+    FROM (
+        SELECT e.fix_by, COUNT(*) AS count, 9 * NEW.severity * SUM(d.criticality) AS bonus
+        FROM open_exposures AS e JOIN deployments AS d USING (deployment_id)
+        WHERE e.advisory_id = NEW.advisory_id GROUP BY e.fix_by
+    ) AS changes
+    WHERE risk_by_due_date.fix_by = changes.fix_by;
+END;
+CREATE TRIGGER IF NOT EXISTS risk_change_criticality AFTER UPDATE OF criticality ON deployments
+WHEN NEW.criticality <> OLD.criticality BEGIN
+    UPDATE risk_by_due_date SET weighted_risk = weighted_risk + changes.delta
+    FROM (
+        SELECT e.fix_by, (NEW.criticality - OLD.criticality) *
+               SUM(a.severity * (1 + 9 * (a.exploited_day IS NOT NULL))) AS delta
+        FROM open_exposures AS e JOIN advisories AS a USING (advisory_id)
+        WHERE e.deployment_id = NEW.deployment_id GROUP BY e.fix_by
+    ) AS changes
+    WHERE risk_by_due_date.fix_by = changes.fix_by;
+END;
 CREATE TABLE IF NOT EXISTS closed_exposures (
     sequence INTEGER PRIMARY KEY,
     deployment_id TEXT NOT NULL REFERENCES deployments,
@@ -128,14 +184,32 @@ def fingerprint(value):
 class Store:
     def __init__(self, path):
         self.path = str(path)
+        self.write_lock = Lock()
+        self.export_lock = Lock()
+        self.export_cache: tuple[int, bytes] | None = None
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        db = self.connect()
+        self.anchor = self.connect()
         try:
-            db.execute("PRAGMA journal_mode = WAL")
-            db.executescript(SCHEMA)
-            db.execute("INSERT OR IGNORE INTO clock VALUES (1, '0')")
-        finally:
-            db.close()
+            self.anchor.execute("PRAGMA journal_mode = WAL")
+            self.anchor.executescript(SCHEMA)
+            self.anchor.execute("INSERT OR IGNORE INTO clock VALUES (1, '0')")
+            self.anchor.execute("INSERT OR IGNORE INTO state_generation VALUES (1, 0)")
+            self.anchor.execute("""
+                INSERT INTO risk_by_due_date
+                SELECT e.fix_by, COUNT(*), SUM(a.exploited_day IS NOT NULL),
+                       SUM(d.criticality * a.severity * (1 + 9 * (a.exploited_day IS NOT NULL)))
+                FROM open_exposures AS e
+                JOIN deployments AS d USING (deployment_id)
+                JOIN advisories AS a USING (advisory_id)
+                WHERE NOT EXISTS (SELECT 1 FROM risk_by_due_date)
+                GROUP BY e.fix_by
+            """)
+        except BaseException:
+            self.anchor.close()
+            raise
+
+    def close(self):
+        self.anchor.close()
 
     def connect(self):
         db = sqlite3.connect(self.path, isolation_level=None, timeout=5)
@@ -146,16 +220,22 @@ class Store:
 
     @contextmanager
     def transaction(self, write=False):
-        db = self.connect()
-        try:
-            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            yield db
-            db.commit()
-        except BaseException:
-            db.rollback()
-            raise
-        finally:
-            db.close()
+        # Queue local writers instead of sending them through SQLite's busy backoff.
+        with self.write_lock if write else nullcontext():
+            db = self.connect()
+            try:
+                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                yield db
+                if write and db.total_changes:
+                    db.execute(
+                        "UPDATE state_generation SET generation = generation + 1 WHERE singleton = 1"
+                    )
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+            finally:
+                db.close()
 
     def reset(self, body):
         with self.transaction(write=True) as db:
@@ -189,16 +269,26 @@ class Store:
             )
 
     def export_state(self):
-        with self.transaction() as db:
-            state = {
-                name: [list(row) for row in db.execute(f"SELECT * FROM {name}")]
-                for name in TABLES
-            }
-        return {
-            "format": STATE_FORMAT,
-            "sha256": fingerprint(json_text(state)),
-            "state": state,
-        }
+        with self.export_lock:
+            with self.transaction() as db:
+                generation = db.execute(
+                    "SELECT generation FROM state_generation WHERE singleton = 1"
+                ).fetchone()[0]
+                if self.export_cache is not None and self.export_cache[0] == generation:
+                    return self.export_cache[1]
+                db.row_factory = None
+                state = {
+                    name: db.execute(f"SELECT * FROM {name}").fetchall()
+                    for name in TABLES
+                }
+            encoded = json_text(state).encode("utf-8")
+            checksum = hashlib.sha256(encoded).hexdigest()
+            metadata = json_text({"format": STATE_FORMAT, "sha256": checksum}).encode(
+                "utf-8"
+            )
+            snapshot = b"".join((metadata[:-1], b',"state":', encoded, b"}"))
+            self.export_cache = (generation, snapshot)
+            return snapshot
 
     def import_state(self, body):
         try:
@@ -586,15 +676,13 @@ def summary(db):
     day = str(current_day(db))
     row = db.execute(
         """
-        SELECT COUNT(*) AS open_exposures, COALESCE(SUM(overdue), 0) AS overdue,
-               COALESCE(SUM(exploited), 0) AS exploited_open,
-               COALESCE(SUM(criticality * severity * (1 + 9 * exploited) * (1 + 4 * overdue)), 0) AS risk
+        SELECT COALESCE(SUM(open_count), 0) AS open_exposures, COALESCE(SUM(overdue * open_count), 0) AS overdue,
+               COALESCE(SUM(exploited_count), 0) AS exploited_open,
+               COALESCE(SUM(weighted_risk * (1 + 4 * overdue)), 0) AS risk
         FROM (
-            SELECT d.criticality, a.severity, a.exploited_day IS NOT NULL AS exploited,
-                   (length(e.fix_by) < length(:day) OR (length(e.fix_by) = length(:day) AND e.fix_by < :day)) AS overdue
-            FROM open_exposures AS e
-            JOIN deployments AS d USING (deployment_id)
-            JOIN advisories AS a USING (advisory_id)
+            SELECT open_count, exploited_count, weighted_risk,
+                   (length(fix_by) < length(:day) OR (length(fix_by) = length(:day) AND fix_by < :day)) AS overdue
+            FROM risk_by_due_date
         )
     """,
         {"day": day},

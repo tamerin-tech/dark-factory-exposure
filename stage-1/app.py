@@ -131,6 +131,10 @@ class ExposureServer(ThreadingHTTPServer):
     def handle_error(self, _request, _address):
         print("Connection interrupted.", file=sys.stderr)
 
+    def server_close(self):
+        super().server_close()
+        self.state.close()
+
 
 class ExposureHandler(BaseHTTPRequestHandler):
     server: ExposureServer
@@ -186,7 +190,10 @@ class ExposureHandler(BaseHTTPRequestHandler):
         self.send_json(status, body)
 
     def send_json(self, status, body):
-        payload = b"" if body is None else json_text(body).encode("utf-8")
+        if isinstance(body, bytes):
+            payload = body
+        else:
+            payload = b"" if body is None else json_text(body).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Length", str(len(payload)))
         if body is not None:

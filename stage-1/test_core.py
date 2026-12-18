@@ -252,12 +252,20 @@ class CoreTest(unittest.TestCase):
             self.expect(200, "north", "/exposures"),
             {"exposures": [], "has_more": False},
         )
+        self.assertEqual(
+            self.expect(200, "ops", "/summary")["risk"], 4 * (95 * 50 + 75)
+        )
         self.scan("d:a", "1.0.0", 11)
         reopened = self.expect(200, "north", "/exposures")["exposures"][0]
         self.assertEqual(
             (reopened["opened_day"], reopened["fix_by"], reopened["exploited"]),
             (11, 18, True),
         )
+        current_risk = self.expect(200, "ops", "/summary")
+        snapshot = self.expect(200, None, "/_test/export")
+        self.scan("d:a", "1.10.0", 11)
+        self.assertEqual(self.service.ask("/_test/import", snapshot), (204, None))
+        self.assertEqual(self.expect(200, "ops", "/summary"), current_risk)
 
     def test_retries_survive_rotation_restart_and_cross_instance_import(self):
         release = {"day": 2, "package": "library", "version": "1.9.0"}
@@ -305,7 +313,10 @@ class CoreTest(unittest.TestCase):
             {"day": 7, "role": "scanner", "token": old_bearer},
         )
         _, snapshot = self.service.ask("/_test/export")
-        self.assertNotIn(self.bearers["feed"], json.dumps(snapshot))
+        self.assertFalse(
+            self.bearers["feed"] in json.dumps(snapshot),
+            "The export contains a raw bearer token.",
+        )
         self.service.close()
         self.service = RunningService(self.path.with_name("imported.sqlite3"))
         self.assertEqual(self.service.ask("/_test/import", snapshot), (204, None))
@@ -333,6 +344,43 @@ class CoreTest(unittest.TestCase):
             replies = list(pool.map(replay, range(50)))
         self.assertTrue(all(reply == (201, {"release": body}) for reply in replies))
         self.error(409, "already_released", "feed", "/releases", body)
+
+    def test_large_days_remain_exact_and_overdue_is_strict(self):
+        day = 2**80
+        self.release("1.0.0")
+        self.publish("large-day", 90, day)
+        self.scan("d:a", "1.0.0", day)
+        change_path = "/deployments/d:a/changes"
+        self.expect(200, "ops", change_path, {"day": day + 7, "criticality": 2})
+        exposure = self.expect(200, "ops", "/exposures")["exposures"][0]
+        self.assertEqual((exposure["opened_day"], exposure["fix_by"]), (day, day + 7))
+        self.assertFalse(exposure["overdue"])
+        self.assertEqual(self.expect(200, "ops", "/summary")["risk"], 180)
+        self.expect(200, "ops", change_path, {"day": day + 8, "criticality": 2})
+        self.assertEqual(
+            self.expect(200, "ops", "/summary"),
+            {
+                "day": day + 8,
+                "open_exposures": 1,
+                "overdue": 1,
+                "exploited_open": 0,
+                "risk": 900,
+            },
+        )
+
+    def test_export_cache_tracks_mutations_and_completed_refusals(self):
+        initial = self.expect(200, None, "/_test/export")
+        body = {"day": 0, "package": "library", "version": "1.0.0"}
+        self.expect(201, "feed", "/releases", body, key="release")
+        accepted = self.expect(200, None, "/_test/export")
+        self.assertNotEqual(initial["sha256"], accepted["sha256"])
+        self.error(409, "already_released", "feed", "/releases", body, key="refused")
+        refused = self.expect(200, None, "/_test/export")
+        self.assertNotEqual(accepted["sha256"], refused["sha256"])
+        self.error(409, "already_released", "feed", "/releases", body, key="refused")
+        self.assertEqual(
+            self.expect(200, None, "/_test/export")["sha256"], refused["sha256"]
+        )
 
 
 if __name__ == "__main__":
