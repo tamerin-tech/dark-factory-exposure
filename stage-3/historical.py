@@ -12,10 +12,10 @@ CREATE INDEX IF NOT EXISTS history_by_deployment_day ON history (
 );
 CREATE INDEX IF NOT EXISTS closed_by_deployment_advisory
     ON closed_exposures (deployment_id, advisory_id);
-CREATE INDEX IF NOT EXISTS open_by_opened_day
-    ON open_exposures (length(opened_day), opened_day);
-CREATE INDEX IF NOT EXISTS closed_by_closed_day
-    ON closed_exposures (length(closed_day), closed_day);
+CREATE TABLE IF NOT EXISTS open_exposures_by_day (
+    opened_day TEXT PRIMARY KEY,
+    open_count INTEGER NOT NULL CHECK (open_count >= 0)
+) STRICT, WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS history_bounds (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     floor TEXT NOT NULL
@@ -93,22 +93,37 @@ def deployment_at_day(db, deployment, day):
 def exposure_rows(db, conditions, parameters):
     if saved_risk_buckets(db, parameters["day"]) is None:
         return []
+    if (
+        "ecosystem" in parameters
+        and db.execute(
+            "SELECT 1 FROM advisories WHERE ecosystem = :ecosystem LIMIT 1", parameters
+        ).fetchone()
+        is None
+    ):
+        return []
     select = f"""SELECT e.deployment_id, e.advisory_id, a.ecosystem, a.package,
                          e.opened_day, e.fix_by, ({EXPLOITED_AT_DAY}) AS exploited"""
     queries = []
     requested = int(parameters["day"])
     earliest_open = db.execute(
-        "SELECT opened_day FROM open_exposures ORDER BY length(opened_day), opened_day LIMIT 1"
+        "SELECT opened_day FROM open_exposures_by_day ORDER BY length(opened_day), opened_day LIMIT 1"
     ).fetchone()
     latest_close = db.execute(
-        "SELECT closed_day FROM closed_exposures ORDER BY length(closed_day) DESC, closed_day DESC LIMIT 1"
+        "SELECT closed_day FROM closed_exposures ORDER BY sequence DESC LIMIT 1"
     ).fetchone()
     tables = []
     if earliest_open is not None and int(earliest_open[0]) <= requested:
-        tables.append("open_exposures")
+        tables.append(
+            (
+                "open_exposures",
+                "open_by_ecosystem"
+                if "ecosystem" in parameters
+                else "sqlite_autoindex_open_exposures_1",
+            )
+        )
     if latest_close is not None and int(latest_close[0]) > requested:
-        tables.append("closed_exposures")
-    for table in tables:
+        tables.append(("closed_exposures", "closed_by_deployment_advisory"))
+    for table, index in tables:
         filters = [OPEN_AT_DAY, *conditions]
         if "ecosystem" in parameters:
             alias = "a" if table == "closed_exposures" else "e"
@@ -116,7 +131,7 @@ def exposure_rows(db, conditions, parameters):
         if table == "closed_exposures":
             filters.append(CLOSED_AFTER_DAY)
         queries.append(
-            f"{select} FROM {table} AS e CROSS JOIN advisories AS a USING (advisory_id) "
+            f"{select} FROM {table} AS e INDEXED BY {index} CROSS JOIN advisories AS a USING (advisory_id) "
             f"WHERE {' AND '.join(filters)}"
         )
     if not queries:
@@ -135,6 +150,24 @@ def archive_risk(db, day):
            FROM risk_by_due_date""",
         (str(day),),
     )
+
+
+def rebuild_open_days(db):
+    db.execute(
+        """INSERT INTO open_exposures_by_day
+           SELECT opened_day, COUNT(*) FROM open_exposures GROUP BY opened_day"""
+    )
+
+
+def adjust_open_days(db, changes):
+    if changes:
+        db.executemany(
+            """INSERT INTO open_exposures_by_day VALUES (
+                   :day, COALESCE((SELECT open_count FROM open_exposures_by_day WHERE opened_day = :day), 0) + :delta
+               ) ON CONFLICT (opened_day) DO UPDATE SET open_count = excluded.open_count""",
+            ({"day": day, "delta": delta} for day, delta in changes.items()),
+        )
+        db.execute("DELETE FROM open_exposures_by_day WHERE open_count = 0")
 
 
 def saved_risk_buckets(db, day):

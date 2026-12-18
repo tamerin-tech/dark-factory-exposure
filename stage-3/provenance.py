@@ -4,7 +4,7 @@ import json
 from collections import defaultdict
 from functools import lru_cache
 
-from validation import canonical_version
+from validation import canonical_version, json_text
 
 Package = tuple[str, str]
 
@@ -70,10 +70,23 @@ def current_sources(db, deployment_ids):
 def historical_sources(db, packages_by_deployment):
     if not packages_by_deployment:
         return {}
+    keys_by_deployment = {
+        deployment: [
+            (ecosystem, package, canonical_version(ecosystem, version))
+            for (ecosystem, package), version in packages.items()
+        ]
+        for deployment, packages in packages_by_deployment.items()
+    }
+    keys = {key for packages in keys_by_deployment.values() for key in packages}
     requirements = {
         (ecosystem, package, identity): requires
         for ecosystem, package, identity, requires in db.execute(
-            "SELECT ecosystem, package, version_identity, requires FROM releases WHERE requires <> '[]'"
+            """SELECT r.ecosystem, r.package, r.version_identity, r.requires
+               FROM json_each(?) AS installed CROSS JOIN releases AS r
+               ON (r.ecosystem, r.package, r.version_identity) =
+                  (installed.value ->> 0, installed.value ->> 1, installed.value ->> 2)
+               WHERE r.requires <> '[]'""",
+            (json_text(tuple(keys)),),
         )
     }
     if not requirements:
@@ -83,11 +96,9 @@ def historical_sources(db, packages_by_deployment):
             (
                 ecosystem,
                 package,
-                requirements.get(
-                    (ecosystem, package, canonical_version(ecosystem, version)), "[]"
-                ),
+                requirements.get((ecosystem, package, identity), "[]"),
             )
-            for (ecosystem, package), version in packages.items()
+            for ecosystem, package, identity in packages
         )
-        for deployment, packages in packages_by_deployment.items()
+        for deployment, packages in keys_by_deployment.items()
     }

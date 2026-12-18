@@ -236,6 +236,10 @@ class Store:
                 "SELECT 1 FROM risk_by_due_date LIMIT 1"
             ).fetchone():
                 rebuild_risk(self.anchor)
+            if not self.anchor.execute(
+                "SELECT 1 FROM open_exposures_by_day LIMIT 1"
+            ).fetchone():
+                historical.rebuild_open_days(self.anchor)
         except BaseException:
             self.anchor.close()
             raise
@@ -412,6 +416,7 @@ class Store:
                         f"INSERT INTO {name} VALUES ({placeholders})", state[name]
                     )
                 rebuild_risk(db)
+                historical.rebuild_open_days(db)
         except (
             sqlite3.IntegrityError,
             sqlite3.ProgrammingError,
@@ -533,6 +538,7 @@ def decimal_day(value):
 
 def clear(db):
     db.execute("DELETE FROM risk_by_due_date")
+    db.execute("DELETE FROM open_exposures_by_day")
     for name in reversed(TABLES):
         db.execute(f"DELETE FROM {name}")
 
@@ -726,6 +732,7 @@ def publish_advisory(db, body, _resource):
             criticality_sum += criticality
     if exposures:
         insert_exposures(db, exposures)
+        historical.adjust_open_days(db, {opened_day: len(exposures)})
         adjust_risk(db, {fix_by: (len(exposures), 0, severity * criticality_sum)})
     advisory = {
         name: body[name]
@@ -868,7 +875,7 @@ def reconcile_exposures(db, deployment, changed, removed, day):
     placeholders = ",".join("(?, ?)" for _ in packages)
     candidates = db.execute(
         f"""WITH changed_packages (ecosystem, package) AS (VALUES {placeholders})
-        SELECT a.advisory_id, a.ecosystem, a.package, a.ranges, a.severity, a.exploited_day IS NOT NULL, e.fix_by
+        SELECT a.advisory_id, a.ecosystem, a.package, a.ranges, a.severity, a.exploited_day IS NOT NULL, e.fix_by, e.opened_day
         FROM changed_packages JOIN advisories AS a USING (ecosystem, package)
         LEFT JOIN open_exposures AS e ON e.advisory_id = a.advisory_id AND e.deployment_id = ?
     """,
@@ -877,6 +884,7 @@ def reconcile_exposures(db, deployment, changed, removed, day):
     opened, closed = [], []
     next_fix_by = {delay: str(day + delay) for delay in (7, 30, 90, 180)}
     deltas: defaultdict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
+    open_day_deltas: defaultdict[str, int] = defaultdict(int)
     day_text = str(day)
     for (
         advisory_id,
@@ -886,6 +894,7 @@ def reconcile_exposures(db, deployment, changed, removed, day):
         severity,
         exploited,
         fix_by,
+        opened_day,
     ) in candidates:
         version = changed.get((ecosystem, package))
         exposed = version is not None and affected(ecosystem, version, ranges)
@@ -894,8 +903,10 @@ def reconcile_exposures(db, deployment, changed, removed, day):
         if exposed:
             fix_by = next_fix_by[delivery_buffer(severity)]
             opened.append((deployment_id, advisory_id, day_text, fix_by, ecosystem))
+            open_day_deltas[day_text] += 1
         else:
             closed.append(advisory_id)
+            open_day_deltas[opened_day] -= 1
         sign = 1 if exposed else -1
         delta = deltas[fix_by]
         delta[0] += sign
@@ -914,6 +925,7 @@ def reconcile_exposures(db, deployment, changed, removed, day):
         )
         db.execute(f"DELETE FROM open_exposures {selector}", (deployment_id, *closed))
     adjust_risk(db, deltas)
+    historical.adjust_open_days(db, open_day_deltas)
 
 
 def change(db, body, deployment):
