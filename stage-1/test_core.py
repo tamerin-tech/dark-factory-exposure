@@ -3,11 +3,14 @@
 import http.client
 import json
 import secrets
+import sys
 import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from app import ExposureServer
 from store import Store
@@ -381,6 +384,38 @@ class CoreTest(unittest.TestCase):
         self.assertEqual(
             self.expect(200, None, "/_test/export")["sha256"], refused["sha256"]
         )
+
+    def test_planner_sees_committed_state_and_replay_skips_planning(self):
+        self.release("1.0.0")
+        self.release("1.10.0")
+        self.publish("A", 90, 1)
+        running = self.scan("d:a", "1.0.0", 1)["deployment"]
+        exposure = self.expect(200, "ops", "/exposures")["exposures"][0]
+        upgrade = {"deployment_id": "d:a", "package": "library", "version": "1.10.0"}
+        chooser = Mock(return_value=[upgrade])
+        body = {"day": 1, "slots": 1}
+        with patch.dict(
+            sys.modules, {"planner": SimpleNamespace(choose_upgrades=chooser)}
+        ):
+            plan = self.expect(201, "ops", "/plans", body, key="plan-one")
+            self.assertEqual(plan, {"plan": {**body, "upgrades": [upgrade]}})
+            self.assertEqual(
+                self.ask("ops", "/plans", body, key="plan-one"), (201, plan)
+            )
+            self.error(409, "already_planned", "ops", "/plans", body)
+        chooser.assert_called_once()
+        snapshot = chooser.call_args.kwargs
+        self.assertEqual(snapshot["policy"], "baseline")
+        self.assertEqual(snapshot["day"], body["day"])
+        self.assertEqual(snapshot["slots"], body["slots"])
+        self.assertIn(running, snapshot["deployments"])
+        self.assertEqual(snapshot["exposures"], [exposure])
+        self.assertEqual(
+            self.expect(200, "ops", "/deployments/d:a")["deployment"], running
+        )
+        self.assertEqual(self.expect(200, "ops", "/exposures")["exposures"], [exposure])
+        self.scan("d:a", "1.10.0", 1)
+        self.assertEqual(self.expect(200, "ops", "/exposures")["exposures"], [])
 
 
 if __name__ == "__main__":
