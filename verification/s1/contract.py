@@ -697,8 +697,12 @@ def rotations(http):
 
 def make_history(http):
     http.reset()
+    successful = []
     for index, (path, who, body, expected) in enumerate(write_examples(1)):
-        good(http.post(path, who, body, key=f"history-{index}"), expected, "create history")
+        key = f"history-{index}"
+        first = http.post(path, who, body, key=key)
+        good(first, expected, "create history")
+        successful.append((path, who, body, key, first.answer()))
     failures = (
         (RELEASE, "feed", release(day=1), "already_released"),
         (ADVISORY, "feed", advisory(day=1), "already_exists"),
@@ -720,10 +724,10 @@ def make_history(http):
         200,
         "rotate after using keys",
     )
-    return refuses
+    return successful, refuses
 
 
-def follow_history(http, refuses):
+def follow_history(http, history):
     read_summary(http, 5, 1, 0, 1, 2700)
     for path, who in (
         (DEPLOYMENT, "t1"),
@@ -732,13 +736,11 @@ def follow_history(http, refuses):
     ):
         good(http.get(path, who), 200, f"historical read {path}")
     error(http.get(DEPLOYMENT, "team1"), 401, "unauthenticated", "old team identity")
-    for index, (path, original, body, expected) in enumerate(write_examples(1)):
-        who = "renewed" if original == "feed" else original
-        good(http.post(path, who, body, key=f"history-{index}"), expected, f"historical {path} success")
-    for path, original, body, key, expected in refuses:
-        who = "renewed" if original == "feed" else original
-        result = http.post(path, who, body, key=key)
-        equal(result.answer(), expected, f"historical {path} refusal replay")
+    for replies in history:
+        for path, original, body, key, expected in replies:
+            who = "renewed" if original == "feed" else original
+            result = http.post(path, who, body, key=key)
+            equal(result.answer(), expected, f"historical {path} replay")
     error(
         http.post(SCAN, "scanner", {"day": 1, "packages": [installed("future", "0.0.0")]}),
         409,
@@ -749,8 +751,8 @@ def follow_history(http, refuses):
 
 
 def state_transfer(http, receiver=None):
-    refuses = make_history(http)
-    follow_history(http, refuses)
+    history = make_history(http)
+    follow_history(http, history)
     exported = good(http.get(EXPORT, None), 200, "state export")
     require(isinstance(exported, (dict, list)), "expected JSON export document")
     if receiver is None:
@@ -761,7 +763,7 @@ def state_transfer(http, receiver=None):
     for invalid in (None, 1, {"foreign": "format"}, b'{"invalid":'):
         reject(receiver.request("POST", IMPORT, body=invalid), "invalid import")
         read_summary(receiver, 5, 1, 0, 1, 2700)
-    follow_history(receiver, refuses)
+    follow_history(receiver, history)
     if http is not receiver:
         for path in (DEPLOYMENT, "/advisories/A1", EXPOSURES, SUMMARY):
             equal(
