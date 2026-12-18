@@ -287,6 +287,7 @@ def range_keys(ecosystem, encoded):
     )
 
 
+@lru_cache(maxsize=32_768)
 def affected(ecosystem, version, encoded_ranges):
     current = parsed_version(ecosystem, version)
     return any(

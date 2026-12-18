@@ -14,7 +14,7 @@ from functools import cache
 from itertools import chain
 from pathlib import Path
 from queue import Empty, Queue
-from threading import Lock, Semaphore, Thread
+from threading import Event, Lock, Semaphore, Thread
 from time import monotonic
 from typing import Any
 
@@ -223,6 +223,8 @@ class Store:
         self.pending: Queue[tuple[Callable, Future] | None] = Queue()
         self.export_lock = Lock()
         self.export_cache: tuple[int, bytes] | None = None
+        self.checkpoint_needed = Event()
+        self.checkpoint_stop = Event()
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         self.anchor = self.connect()
         try:
@@ -244,7 +246,9 @@ class Store:
             self.anchor.close()
             raise
         self.writer = Thread(target=self.run_writer, daemon=True)
+        self.checkpointer = Thread(target=self.run_checkpointer, daemon=True)
         self.writer.start()
+        self.checkpointer.start()
 
     def close(self):
         with self.submit_lock:
@@ -253,6 +257,8 @@ class Store:
             self.closed = True
             self.pending.put(None)
         self.writer.join()
+        self.checkpoint_stop.set()
+        self.checkpointer.join()
         self.anchor.close()
 
     def export_query(self, table):
@@ -272,9 +278,36 @@ class Store:
     def run_writer(self):
         db = self.connect()
         db.execute("PRAGMA cache_size = -32768")
-        db.execute("PRAGMA wal_autocheckpoint = 8000")
+        db.execute("PRAGMA wal_autocheckpoint = 0")
         try:
             self.drain_writes(db)
+        finally:
+            db.close()
+
+    def run_checkpointer(self):
+        # Full synchronous commits make replies durable. Move WAL copying off the writer.
+        db = self.connect()
+        try:
+            wal_limit = 8_000 * db.execute("PRAGMA page_size").fetchone()[0]
+            wal_path = Path(self.path + "-wal")
+            while not self.checkpoint_stop.wait(0.35):
+                if not self.checkpoint_needed.is_set():
+                    continue
+                try:
+                    if wal_path.stat().st_size < wal_limit:
+                        continue
+                except FileNotFoundError:
+                    continue
+                self.checkpoint_needed.clear()
+                try:
+                    _, frames, copied = db.execute(
+                        "PRAGMA wal_checkpoint(PASSIVE)"
+                    ).fetchone()
+                except sqlite3.OperationalError:
+                    self.checkpoint_needed.set()
+                else:
+                    if copied < frames:
+                        self.checkpoint_needed.set()
         finally:
             db.close()
 
@@ -337,14 +370,19 @@ class Store:
         with self.write_lock if write else self.read_slots:
             db = self.connect() if connection is None else connection
             try:
+                if write and connection is None:
+                    db.execute("PRAGMA wal_autocheckpoint = 0")
                 changes_before = db.total_changes
                 db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 yield db
-                if write and db.total_changes != changes_before:
+                changed = write and db.total_changes != changes_before
+                if changed:
                     db.execute(
                         "UPDATE state_generation SET generation = generation + 1 WHERE singleton = 1"
                     )
                 db.commit()
+                if changed:
+                    self.checkpoint_needed.set()
             except BaseException:
                 db.rollback()
                 raise
