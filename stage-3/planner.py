@@ -3,6 +3,7 @@
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
+from heapq import heapify, heappop, heappush
 
 from dependency_solver import Deployment, ReleaseCatalog, available_on
 from versioning import version_key
@@ -674,6 +675,9 @@ class _DeploymentPlans:
         self.installations: dict[str, Deployment] = {}
         self.planned: dict[str, dict[_Package, int]] = defaultdict(dict)
         self.paid: set[_Group] = set()
+        self.paid_packages: set[_Package] = set()
+        self.shared_targets: dict[_Package, tuple[int, ...]] | None = None
+        self.completions: dict[tuple, dict[_Package, int] | None] = {}
         self.choices: list[_Choice] = []
 
     def installation(self, deployment: str) -> Deployment:
@@ -690,28 +694,89 @@ class _DeploymentPlans:
         self.choices.append(pick)
         self.planned[pick.pair[0]][pick.pair[1:]] = pick.target
         self.paid.add(pick.group())
+        if pick.pair[1] != "plain":
+            self.paid_packages.add(pick.pair[1:])
 
-    def can_add(self, pick: _Choice) -> bool:
-        if pick.group() not in self.paid and len(self.paid) >= self.slots:
-            return False
-        deployment = pick.pair[0]
-        return self.installation(deployment).can_add(
-            self.planned[deployment], pick.pair[1:], pick.target
+    def covered_targets(self, key: _PairKey) -> tuple[int, ...] | None:
+        if len(self.paid) < self.slots:
+            return None
+        if self.shared_targets is None:
+            grouped: dict[_Package, list[int]] = defaultdict(list)
+            for ecosystem, package, target, deployment in self.paid:
+                if not deployment:
+                    grouped[ecosystem, package].append(target)
+            self.shared_targets = {
+                package: tuple(sorted(targets)) for package, targets in grouped.items()
+            }
+        return self.shared_targets.get(key[1:], ())
+
+    def single_targets(self, key: _PairKey, first: int):
+        covered = self.covered_targets(key)
+        if covered == ():
+            return ()
+        deployment = key[0]
+        eligible = self.installation(deployment).single_targets(
+            self.planned[deployment], key[1:], first
+        )
+        if covered is None:
+            return eligible
+        if isinstance(eligible, range):
+            return tuple(target for target in covered if target in eligible)
+        return tuple(
+            target
+            for target in covered
+            if (index := bisect_left(eligible, target)) < len(eligible)
+            and eligible[index] == target
         )
 
     def complete(self, key: _PairKey, targets) -> dict[_Package, int] | None:
+        if self.choice(key) is not None:
+            return None
         deployment = key[0]
+        package = key[1:]
+        remaining = self.slots - len(self.paid)
 
-        def price(package: _Package, target: int) -> int:
-            return int(_Choice((deployment, *package), target).group() not in self.paid)
+        def price(option: _Package, target: int) -> int:
+            ecosystem, name = option
+            scope = deployment if ecosystem == "plain" else ""
+            return int((ecosystem, name, target, scope) not in self.paid)
 
-        return self.installation(deployment).complete(
-            self.planned[deployment],
-            key[1:],
-            targets,
-            price,
-            self.slots - len(self.paid),
+        if package not in self.catalog.related:
+            target = next(
+                (target for target in targets if price(package, target) <= remaining),
+                None,
+            )
+            return None if target is None else {package: target}
+        installation = self.installation(deployment)
+        current = self.planned[deployment]
+        eligible = tuple(targets)
+        if not eligible:
+            return None
+        # Paid groups only grow. A given remaining budget has one pricing
+        # state throughout a walk, shared by equivalent deployments.
+        identity = (
+            installation,
+            package,
+            eligible,
+            remaining,
+            tuple(
+                sorted(
+                    (name, target)
+                    for name, target in current.items()
+                    if name in installation.installed
+                )
+            ),
         )
+        if identity not in self.completions:
+            self.completions[identity] = installation.complete(
+                current,
+                package,
+                eligible,
+                price,
+                remaining,
+                minimum_cost=lambda name: int(name not in self.paid_packages),
+            )
+        return self.completions[identity]
 
     def legal(self) -> bool:
         return all(
@@ -720,53 +785,172 @@ class _DeploymentPlans:
         )
 
 
-def _closing_targets(pair, advisory_id):
+def _closing_targets(pair, advisory_id, eligible=None):
     advisory = pair.catalog.advisories[advisory_id]
-    target = advisory.first_clear(pair.first)
-    while target < len(pair.catalog.versions):
+    if eligible is None:
+        eligible = range(pair.first, len(pair.catalog.versions))
+    index = bisect_left(eligible, pair.first)
+    while index < len(eligible):
+        target = eligible[index]
+        clear = advisory.first_clear(target)
+        if clear != target:
+            index = bisect_left(eligible, clear, index + 1)
+            continue
         yield target
-        target = advisory.first_clear(target + 1)
+        index += 1
 
 
 def _ranked_exposures(day, pairs):
-    ranked = []
+    ranked = {}
+    shared = {}
     for key, pair in pairs.items():
+        identity = id(pair.catalog), pair.first, pair.criticality
+        saved = shared.get(identity)
+        if saved is not None and saved[0] == pair.exposures:
+            ranked[key] = saved[1]
+            continue
         never_closes = pair.catalog.always_covered[pair.first]
+        ranks = []
         for advisory_id, fix_by in pair.exposures.items():
             advisory = pair.catalog.advisories[advisory_id]
             if not never_closes & advisory.bit:
                 weight = advisory.daily_weight * (5 if day > fix_by else 1)
-                ranked.append((-weight * pair.criticality, key, advisory_id))
-    ranked.sort(key=lambda row: (row[0], row[1][0], row[2]))
+                ranks.append((-weight * pair.criticality, advisory_id))
+        if ranks:
+            ranks.sort()
+            ranked[key] = ranks
+            shared.setdefault(identity, (pair.exposures, ranks))
     return ranked
+
+
+def _exposure_rank(deployment, pair_rank):
+    return pair_rank[0], deployment, pair_rank[1]
+
+
+def _single_pass(ranked, pairs, by_deployment, plan, active):
+    """Merge each pair's first successful exposure in the current walk."""
+    revision: dict[_PairKey, int] = defaultdict(int)
+    pending: list[tuple[tuple[int, str, str], _PairKey, int, int]] = []
+
+    def schedule(key, after=None):
+        revision[key] += 1
+        if plan.choice(key) is not None:
+            return
+        pair = pairs[key]
+        targets = plan.single_targets(key, pair.first)
+        if not targets:
+            return
+        ranks = ranked[key]
+        start = (
+            0
+            if after is None
+            else bisect_right(
+                ranks, after, key=lambda rank: _exposure_rank(key[0], rank)
+            )
+        )
+        for index in range(start, len(ranks)):
+            pair_rank = ranks[index]
+            target = next(_closing_targets(pair, pair_rank[1], targets), None)
+            if target is not None:
+                rank = _exposure_rank(key[0], pair_rank)
+                heappush(pending, (rank, key, revision[key], target))
+                return
+
+    for key in active:
+        schedule(key)
+    changed = False
+    while pending:
+        rank, key, generation, target = heappop(pending)
+        if generation != revision[key]:
+            continue
+        was_full = len(plan.paid) == plan.slots
+        plan.add(_Choice(key, target))
+        changed = True
+        if not was_full and len(plan.paid) == plan.slots:
+            # At capacity the only candidates left are already paid targets.
+            pending.clear()
+            for other in active:
+                schedule(other, rank)
+        elif key[1:] in plan.catalog.related:
+            for other in by_deployment[key[0]]:
+                if other != key:
+                    schedule(other, rank)
+    return changed
+
+
+def _bundles(ranked, pairs, by_deployment, plan):
+    """Retain failed root targets until their deployment's plan changes."""
+    revisions: dict[str, int] = defaultdict(int)
+    pending = [
+        (_exposure_rank(key[0], ranks[0]), key, 0, 0)
+        for key, ranks in ranked.items()
+        if plan.choice(key) is None and plan.covered_targets(key) != ()
+    ]
+    heapify(pending)
+    untested: dict[_PairKey, tuple[int, ...]] = {}
+    while pending:
+        rank, key, index, generation = heappop(pending)
+        deployment = key[0]
+        if generation != revisions[deployment] or plan.choice(key) is not None:
+            continue
+        pair = pairs[key]
+        paid = plan.covered_targets(key)
+        available: range | tuple[int, ...] | None = untested.get(key)
+        if available is None:
+            available = paid
+        elif paid is not None:
+            paid_set = set(paid)
+            available = tuple(target for target in available if target in paid_set)
+        targets = tuple(_closing_targets(pair, rank[2], available))
+        if targets:
+            bundle = plan.complete(key, targets)
+            if bundle is not None:
+                yield deployment, bundle
+                revisions[deployment] += 1
+                generation = revisions[deployment]
+                for other in by_deployment[deployment]:
+                    untested.pop(other, None)
+                    if plan.choice(other) is None and plan.covered_targets(other) != ():
+                        next_rank = _exposure_rank(deployment, ranked[other][0])
+                        heappush(pending, (next_rank, other, 0, generation))
+                continue
+
+            # This deployment's state is fixed until it receives an upgrade.
+            # A previously unaffordable bundle can only become less affordable
+            # as other deployments buy groups and reduce the slot budget.
+            failed = set(targets)
+            if available is None:
+                available = range(pair.first, len(pair.catalog.versions))
+            untested[key] = tuple(
+                target for target in available if target not in failed
+            )
+            if not untested[key]:
+                continue
+        next_index = index + 1
+        if next_index < len(ranked[key]) and available != ():
+            next_rank = _exposure_rank(deployment, ranked[key][next_index])
+            heappush(pending, (next_rank, key, next_index, generation))
 
 
 def _walk_dependencies(day, pairs, plan):
     """Walk singles in §14 order, then try the first legal minimum-size set."""
     ranked = _ranked_exposures(day, pairs)
-    while True:
-        changed = False
-        for _, key, advisory_id in ranked:
-            if plan.choice(key) is not None:
-                continue
-            for target in _closing_targets(pairs[key], advisory_id):
-                pick = _Choice(key, target)
-                if plan.can_add(pick):
-                    plan.add(pick)
-                    changed = True
-                    break
-        if changed:
-            continue
-        for _, key, advisory_id in ranked:
-            if plan.choice(key) is not None:
-                continue
-            bundle = plan.complete(key, _closing_targets(pairs[key], advisory_id))
-            if bundle is not None:
-                for package, target in bundle.items():
-                    plan.add(_Choice((key[0], *package), target))
-                break
-        else:
-            return plan.choices
+    by_deployment: dict[str, list[_PairKey]] = defaultdict(list)
+    for key in ranked:
+        by_deployment[key[0]].append(key)
+    while _single_pass(ranked, pairs, by_deployment, plan, ranked):
+        pass
+    for deployment, bundle in _bundles(ranked, pairs, by_deployment, plan):
+        for package, target in bundle.items():
+            plan.add(_Choice((deployment, *package), target))
+        # The previous walk found no single. A bundled change only alters
+        # requirements locally, and buying a group discounts another
+        # deployment's move by at most the slot just spent.
+        while _single_pass(
+            ranked, pairs, by_deployment, plan, by_deployment[deployment]
+        ):
+            pass
+    return plan.choices
 
 
 def _complete_dependencies(day, slots, deployments, catalog, pairs, inventory, picks):
@@ -826,7 +1010,8 @@ def choose_upgrades(
         _add_safe_members(choices, inventory)
         _add_spare_groups(choices, inventory, pairs, slots)
         choices.sort(key=lambda pick: pick.pair)
-    if catalog is not None and any(key[1:] in catalog.related for key in inventory):
+    relevant = inventory if optimized else pairs
+    if catalog is not None and any(key[1:] in catalog.related for key in relevant):
         choices = _complete_dependencies(
             day, slots, deployments, catalog, pairs, inventory, choices
         )

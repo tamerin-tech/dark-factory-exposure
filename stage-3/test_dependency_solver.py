@@ -82,6 +82,69 @@ class DependencySolverTest(unittest.TestCase):
                 self.assertEqual(None if found is None else len(found), minimum)
                 if found is not None:
                     self.assertTrue(deployment.legal(found))
+                self.assertEqual(
+                    tuple(deployment.single_targets({}, packages[0], 1)),
+                    tuple(
+                        index
+                        for index in (1, 2)
+                        if deployment.legal({packages[0]: index})
+                    ),
+                )
+
+    def test_many_independent_reverse_requirements_bound_the_search(self):
+        library = ("heron", "lib")
+        clients = [f"client-{index}" for index in range(12)]
+        releases = [
+            {"ecosystem": "heron", "package": "lib", "version": str(number), "day": 0}
+            for number in (1, 2, 3)
+        ]
+        for client in clients:
+            for number in range(1, 10):
+                bounds = (
+                    {"introduced": None, "fixed": "2"}
+                    if number == 1
+                    else {"introduced": "2", "fixed": None}
+                )
+                releases.append(
+                    {
+                        "ecosystem": "heron",
+                        "package": client,
+                        "version": str(number),
+                        "day": 0,
+                        "requires": [{"package": "lib", "range": bounds}],
+                    }
+                )
+        catalog = ReleaseCatalog(0, releases)
+        installation = catalog.deployment(
+            [
+                {"ecosystem": "heron", "package": name, "version": "1.0"}
+                for name in ("lib", *clients)
+            ]
+        )
+        calls = 0
+
+        def price(_package, _index):
+            nonlocal calls
+            calls += 1
+            if calls > 150:
+                self.fail("revisited combinations after finding the minimum")
+            return 1
+
+        found = installation.complete({}, library, (1, 2), price, 13)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(len(found), 13)
+        self.assertTrue(installation.legal(found))
+        self.assertIsNone(
+            installation.complete(
+                {},
+                library,
+                (1, 2),
+                price,
+                12,
+                minimum_cost=lambda _: 1,
+            )
+        )
 
     def test_fixed_targets_cannot_be_changed_to_resolve_a_conflict(self):
         packages = [("plain", package) for package in ("a", "b")]
