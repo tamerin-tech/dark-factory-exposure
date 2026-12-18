@@ -1600,9 +1600,9 @@ def planner_exposures(db, day, package_lists, advisories):
     accepted: defaultdict[str, dict[str, int]] = defaultdict(dict)
     for (deployment, advisory), until in timeline.current_acceptances(db, day).items():
         accepted[deployment][advisory] = until
-    # Reuse exact exposure facts within a plan when the intervals, installations,
-    # and active acceptances match. Each deployment still has its own records.
-    projections: dict[tuple, list[dict]] = {}
+    # Adjacent deployments can share projection work when their inputs match.
+    previous_inputs: tuple | None = None
+    previous_records: list[dict] = []
     cursor = db.cursor()
     cursor.row_factory = None
     rows = []
@@ -1616,21 +1616,16 @@ def planner_exposures(db, day, package_lists, advisories):
         advisory_ids, opened_days, due_days = columns
         if advisory_ids is None:
             continue
-        installations = tuple(
-            (row["ecosystem"], row["package"], row["version"]) for row in packages
-        )
         covering = accepted.get(deployment_id, {})
-        key = columns, installations, frozenset(covering.items())
-        prior = projections.get(key)
-        if prior is not None:
-            for detail in prior:
+        inputs = columns, packages, covering
+        if inputs == previous_inputs:
+            for detail in previous_records:
                 row = detail.copy()
                 row["deployment_id"] = deployment_id
                 rows.append(row)
             continue
         versions = {
-            (ecosystem, package): version
-            for ecosystem, package, version in installations
+            (row["ecosystem"], row["package"]): row["version"] for row in packages
         }
         exposure_records = []
         # IDs and decimal days contain no commas and the three columns are non-null.
@@ -1657,8 +1652,6 @@ def planner_exposures(db, day, package_lists, advisories):
                     "accepted_until": accepted_until,
                 }
             )
-        if len(projections) == 16:
-            del projections[next(iter(projections))]
-        projections[key] = exposure_records
+        previous_inputs, previous_records = inputs, exposure_records
         rows.extend(exposure_records)
     return rows
