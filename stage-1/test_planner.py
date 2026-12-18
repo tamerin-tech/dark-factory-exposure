@@ -133,6 +133,24 @@ class PlannerTest(unittest.TestCase):
             self.assertEqual(planner.choose_upgrades(**scenario, policy="optimized"),
                              [upgrade("d", "2.0.0")])
 
+    def test_optimized_schedule_accounts_for_a_less_frequent_window(self):
+        scenario = {
+            "day": 0,
+            "slots": 1,
+            "deployments": [
+                deployment("frequent", "1.0.0", windows=(0, 1), criticality=5),
+                deployment("infrequent", "1.0.0", windows=(0, 6), criticality=4),
+                deployment("bridge", "1.0.0", windows=(1, 6)),
+            ],
+            "releases": [release("1.0.0"), release("2.0.0")],
+            "advisories": [advisory("A", [(None, "2.0.0")], 90)],
+            "exposures": [exposure(name, "A") for name in ("frequent", "infrequent", "bridge")],
+        }
+        self.assertEqual(planner.choose_upgrades(**scenario, policy="baseline"),
+                         [upgrade("frequent", "2.0.0")])
+        self.assertEqual(planner.choose_upgrades(**scenario, policy="optimized"),
+                         [upgrade("infrequent", "2.0.0")])
+
     def test_randomized_baseline_and_optimized_fill(self):
         randomizer = random.Random(9476)
         versions = [f"1.{n}.0" for n in range(12)]
