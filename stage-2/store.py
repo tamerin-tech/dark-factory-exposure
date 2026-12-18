@@ -284,13 +284,14 @@ class Store:
 
     def write_batch(self, db, batch):
         outcomes: list[tuple[Any, Exception | None]] = []
+        responses: dict[tuple[str, str, str], tuple[str, str, int, bytes]] = {}
         try:
             # Savepoints isolate each request. No reply can leave before the shared commit.
             with self.transaction(write=True, connection=db):
                 for action, _ in batch:
                     db.execute("SAVEPOINT request")
                     try:
-                        result = action(db)
+                        result = action(db, responses)
                     except Exception as error:
                         db.execute("ROLLBACK TO request")
                         outcomes.append((None, error))

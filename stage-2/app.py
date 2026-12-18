@@ -265,12 +265,14 @@ class ExposureHandler(BaseHTTPRequestHandler):
             except ApiError as error:
                 body = error
             return state.write_request(
-                lambda db: self.invoke(db, route, path, query, identifiers, body)
+                lambda db, responses: self.invoke(
+                    db, route, path, query, identifiers, body, responses
+                )
             )
         with state.transaction() as db:
             return self.invoke(db, route, path, query, identifiers)
 
-    def invoke(self, db, route, path, query, identifiers, body=None):
+    def invoke(self, db, route, path, query, identifiers, body=None, responses=None):
         caller = self.authenticate(db)
         if caller["role"] not in route.roles:
             raise ApiError(
@@ -280,7 +282,7 @@ class ExposureHandler(BaseHTTPRequestHandler):
         if route.lookup is not None:
             resource = route.lookup(db, unquote(identifiers[0]), caller)
         if route.validator is not None:
-            return self.mutate(db, caller, route, path, resource, body)
+            return self.mutate(db, caller, route, path, resource, body, responses)
         return 200, route.action(
             db, parse_qs(query, keep_blank_values=True), resource, caller
         )
@@ -308,7 +310,7 @@ class ExposureHandler(BaseHTTPRequestHandler):
             invalid("The request body ended before its declared length.")
         return validation.parse_json(payload)
 
-    def mutate(self, db, caller, route, path, resource, body):
+    def mutate(self, db, caller, route, path, resource, body, responses):
         if isinstance(body, ApiError):
             raise body
         route.validator(body)
@@ -319,23 +321,31 @@ class ExposureHandler(BaseHTTPRequestHandler):
 
         identity = (caller["role"], caller["subject"], store.fingerprint(keys[0]))
         request_fingerprint = store.fingerprint(json_text(body))
-        completed = db.execute(
-            """
-            SELECT path, request_fingerprint, status, body FROM responses
-            WHERE role = ? AND subject = ? AND request_key = ?
-        """,
-            identity,
-        ).fetchone()
+        completed = responses.get(identity)
+        if completed is None:
+            row = db.execute(
+                """
+                SELECT path, request_fingerprint, status, body FROM responses
+                WHERE role = ? AND subject = ? AND request_key = ?
+            """,
+                identity,
+            ).fetchone()
+            if row is not None:
+                completed = (
+                    row["path"],
+                    row["request_fingerprint"],
+                    row["status"],
+                    row["body"].encode("utf-8"),
+                )
+                responses[identity] = completed
         if completed is not None:
-            if (
-                completed["path"] != path
-                or completed["request_fingerprint"] != request_fingerprint
-            ):
+            previous_path, previous_request, previous_status, previous_body = completed
+            if previous_path != path or previous_request != request_fingerprint:
                 conflict(
                     "idempotency_key_reuse",
                     "This key was already used with a different request.",
                 )
-            return completed["status"], completed["body"].encode("utf-8")
+            return previous_status, previous_body
 
         db.execute("SAVEPOINT operation")
         try:
@@ -361,7 +371,9 @@ class ExposureHandler(BaseHTTPRequestHandler):
             "INSERT INTO responses VALUES (?, ?, ?, ?, ?, ?, ?)",
             (*identity, path, request_fingerprint, status, response_json),
         )
-        return status, response_json.encode("utf-8")
+        payload = response_json.encode("utf-8")
+        responses[identity] = (path, request_fingerprint, status, payload)
+        return status, payload
 
 
 def main():
