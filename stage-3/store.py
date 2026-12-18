@@ -1,0 +1,1072 @@
+"""Durable exposure state, transaction boundaries and planner snapshots."""
+
+import base64
+import hashlib
+import hmac
+import json
+import sqlite3
+import zlib
+from collections import defaultdict
+from collections.abc import Callable
+from concurrent.futures import Future
+from contextlib import contextmanager
+from functools import cache
+from itertools import chain
+from pathlib import Path
+from queue import Empty, Queue
+from threading import Lock, Semaphore, Thread
+from time import monotonic
+from typing import Any
+
+from validation import (
+    affected,
+    canonical_version,
+    conflict,
+    invalid,
+    json_text,
+    not_found,
+    package_ecosystem,
+)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS clock (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    day TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS state_generation (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    generation INTEGER NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS teams (team_id TEXT PRIMARY KEY) STRICT;
+CREATE TABLE IF NOT EXISTS callers (
+    fingerprint TEXT PRIMARY KEY,
+    role TEXT NOT NULL CHECK (role IN ('feed', 'scanner', 'ops', 'team')),
+    subject TEXT NOT NULL,
+    issued_day TEXT NOT NULL,
+    retired_day TEXT
+) STRICT;
+CREATE UNIQUE INDEX IF NOT EXISTS active_caller ON callers (role, subject) WHERE retired_day IS NULL;
+CREATE TABLE IF NOT EXISTS deployments (
+    deployment_id TEXT PRIMARY KEY,
+    team_id TEXT NOT NULL REFERENCES teams,
+    criticality INTEGER NOT NULL CHECK (criticality BETWEEN 1 AND 5),
+    windows TEXT NOT NULL CHECK (json_valid(windows)),
+    last_scan_day TEXT,
+    initial_criticality INTEGER NOT NULL CHECK (initial_criticality BETWEEN 1 AND 5),
+    initial_windows TEXT NOT NULL CHECK (json_valid(initial_windows))
+) STRICT;
+CREATE INDEX IF NOT EXISTS deployments_by_team ON deployments (team_id, deployment_id);
+CREATE TABLE IF NOT EXISTS releases (
+    ecosystem TEXT NOT NULL CHECK (ecosystem IN ('plain', 'wren', 'heron', 'crane')),
+    package TEXT NOT NULL,
+    version_identity TEXT NOT NULL,
+    version TEXT NOT NULL,
+    day TEXT NOT NULL,
+    yanked_day TEXT,
+    PRIMARY KEY (ecosystem, package, version_identity)
+) STRICT, WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS running (
+    deployment_id TEXT NOT NULL REFERENCES deployments,
+    ecosystem TEXT NOT NULL,
+    package TEXT NOT NULL,
+    version_identity TEXT NOT NULL,
+    version TEXT NOT NULL,
+    PRIMARY KEY (deployment_id, ecosystem, package),
+    FOREIGN KEY (ecosystem, package, version_identity) REFERENCES releases
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS running_by_package ON running (ecosystem, package, deployment_id);
+CREATE TABLE IF NOT EXISTS advisories (
+    advisory_id TEXT PRIMARY KEY,
+    ecosystem TEXT NOT NULL CHECK (ecosystem IN ('plain', 'wren', 'heron', 'crane')),
+    package TEXT NOT NULL,
+    ranges TEXT NOT NULL CHECK (json_valid(ranges)),
+    severity INTEGER NOT NULL CHECK (severity BETWEEN 0 AND 100),
+    likelihood INTEGER NOT NULL CHECK (likelihood BETWEEN 0 AND 1000),
+    published_day TEXT NOT NULL,
+    exploited_day TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS advisories_by_package ON advisories (ecosystem, package);
+CREATE TABLE IF NOT EXISTS open_exposures (
+    deployment_id TEXT NOT NULL REFERENCES deployments,
+    advisory_id TEXT NOT NULL REFERENCES advisories,
+    opened_day TEXT NOT NULL,
+    fix_by TEXT NOT NULL,
+    ecosystem TEXT NOT NULL CHECK (ecosystem IN ('plain', 'wren', 'heron', 'crane')),
+    PRIMARY KEY (deployment_id, advisory_id)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS open_by_advisory ON open_exposures (advisory_id, deployment_id);
+CREATE INDEX IF NOT EXISTS open_by_ecosystem ON open_exposures (ecosystem, deployment_id, advisory_id);
+CREATE TABLE IF NOT EXISTS risk_by_due_date (
+    fix_by TEXT PRIMARY KEY,
+    open_count INTEGER NOT NULL,
+    exploited_count INTEGER NOT NULL,
+    weighted_risk INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+DROP TRIGGER IF EXISTS risk_add_open;
+DROP TRIGGER IF EXISTS risk_remove_open;
+CREATE TRIGGER IF NOT EXISTS risk_mark_exploited AFTER UPDATE OF exploited_day ON advisories
+WHEN OLD.exploited_day IS NULL AND NEW.exploited_day IS NOT NULL BEGIN
+    UPDATE risk_by_due_date
+    SET exploited_count = exploited_count + changes.count, weighted_risk = weighted_risk + changes.bonus
+    FROM (
+        SELECT e.fix_by, COUNT(*) AS count, 9 * NEW.severity * SUM(d.criticality) AS bonus
+        FROM open_exposures AS e JOIN deployments AS d USING (deployment_id)
+        WHERE e.advisory_id = NEW.advisory_id GROUP BY e.fix_by
+    ) AS changes
+    WHERE risk_by_due_date.fix_by = changes.fix_by;
+END;
+CREATE TRIGGER IF NOT EXISTS risk_change_criticality AFTER UPDATE OF criticality ON deployments
+WHEN NEW.criticality <> OLD.criticality BEGIN
+    UPDATE risk_by_due_date SET weighted_risk = weighted_risk + changes.delta
+    FROM (
+        SELECT e.fix_by, (NEW.criticality - OLD.criticality) *
+               SUM(a.severity * (1 + 9 * (a.exploited_day IS NOT NULL))) AS delta
+        FROM open_exposures AS e JOIN advisories AS a USING (advisory_id)
+        WHERE e.deployment_id = NEW.deployment_id GROUP BY e.fix_by
+    ) AS changes
+    WHERE risk_by_due_date.fix_by = changes.fix_by;
+END;
+CREATE TABLE IF NOT EXISTS closed_exposures (
+    sequence INTEGER PRIMARY KEY,
+    deployment_id TEXT NOT NULL REFERENCES deployments,
+    advisory_id TEXT NOT NULL REFERENCES advisories,
+    opened_day TEXT NOT NULL,
+    fix_by TEXT NOT NULL,
+    closed_day TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS history (
+    sequence INTEGER PRIMARY KEY,
+    deployment_id TEXT NOT NULL REFERENCES deployments,
+    operation TEXT NOT NULL CHECK (operation IN ('scan', 'change')),
+    request TEXT NOT NULL CHECK (json_valid(request))
+) STRICT;
+CREATE TABLE IF NOT EXISTS freezes (
+    sequence INTEGER PRIMARY KEY,
+    deployment_id TEXT NOT NULL REFERENCES deployments,
+    from_day TEXT NOT NULL,
+    until_day TEXT NOT NULL,
+    day TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS plans (
+    day TEXT PRIMARY KEY,
+    slots INTEGER NOT NULL CHECK (slots BETWEEN 0 AND 1000),
+    upgrades TEXT NOT NULL CHECK (json_valid(upgrades))
+) STRICT;
+CREATE TABLE IF NOT EXISTS responses (
+    role TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    request_key TEXT NOT NULL,
+    path TEXT NOT NULL,
+    request_fingerprint TEXT NOT NULL,
+    status INTEGER NOT NULL CHECK (status BETWEEN 200 AND 499),
+    body TEXT NOT NULL CHECK (json_valid(body)),
+    PRIMARY KEY (role, subject, request_key)
+) STRICT, WITHOUT ROWID;
+"""
+
+
+TABLES = {
+    "clock": 2,
+    "teams": 1,
+    "callers": 5,
+    "deployments": 7,
+    "releases": 6,
+    "running": 5,
+    "advisories": 8,
+    "open_exposures": 5,
+    "closed_exposures": 6,
+    "history": 4,
+    "freezes": 5,
+    "plans": 3,
+    "responses": 7,
+}
+STATE_FORMAT = "exposure-stage-2-v1"
+LEGACY_FORMAT = "exposure-stage-1-v1"
+LEGACY_TABLES = {
+    name: {"releases": 3, "running": 3, "advisories": 7, "open_exposures": 4}.get(
+        name, width
+    )
+    for name, width in TABLES.items()
+    if name != "freezes"
+}
+
+EXPOSURE_QUERY = """
+SELECT e.deployment_id, e.advisory_id, a.ecosystem, a.package, r.version, e.opened_day, e.fix_by,
+       a.exploited_day IS NOT NULL AS exploited
+FROM open_exposures AS e
+JOIN advisories AS a ON a.advisory_id = e.advisory_id
+JOIN running AS r ON r.deployment_id = e.deployment_id AND r.ecosystem = a.ecosystem AND r.package = a.package
+"""
+
+
+def fingerprint(value):
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+class Store:
+    def __init__(self, path):
+        self.path = str(path)
+        self.write_lock = Lock()
+        self.read_slots = Semaphore(2)
+        self.submit_lock = Lock()
+        self.closed = False
+        self.pending: Queue[tuple[Callable, Future] | None] = Queue()
+        self.export_lock = Lock()
+        self.export_cache: tuple[int, bytes] | None = None
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.anchor = self.connect()
+        try:
+            self.anchor.execute("PRAGMA journal_mode = WAL")
+            self.anchor.executescript(SCHEMA)
+            self.anchor.execute("INSERT OR IGNORE INTO clock VALUES (1, '0')")
+            self.anchor.execute("INSERT OR IGNORE INTO state_generation VALUES (1, 0)")
+            self.export_queries = {name: self.export_query(name) for name in TABLES}
+            if not self.anchor.execute(
+                "SELECT 1 FROM risk_by_due_date LIMIT 1"
+            ).fetchone():
+                rebuild_risk(self.anchor)
+        except BaseException:
+            self.anchor.close()
+            raise
+        self.writer = Thread(target=self.run_writer, daemon=True)
+        self.writer.start()
+
+    def close(self):
+        with self.submit_lock:
+            if self.closed:
+                return
+            self.closed = True
+            self.pending.put(None)
+        self.writer.join()
+        self.anchor.close()
+
+    def export_query(self, table):
+        columns = ", ".join(
+            row["name"] for row in self.anchor.execute(f"PRAGMA table_info({table})")
+        )
+        return f"SELECT json_group_array(json_array({columns})) FROM {table}"
+
+    def write_request(self, action):
+        completed: Future = Future()
+        with self.submit_lock:
+            if self.closed:
+                raise RuntimeError("The state store is closing.")
+            self.pending.put((action, completed))
+        return completed.result()
+
+    def run_writer(self):
+        db = self.connect()
+        db.execute("PRAGMA cache_size = -32768")
+        db.execute("PRAGMA wal_autocheckpoint = 8000")
+        try:
+            self.drain_writes(db)
+        finally:
+            db.close()
+
+    def drain_writes(self, db):
+        stopping = False
+        while not stopping:
+            first = self.pending.get()
+            if first is None:
+                break
+            batch = [first]
+            # Requests arriving alone can begin immediately.
+            deadline = monotonic() + (0.008 if not self.pending.empty() else 0)
+            for _ in range(49):
+                try:
+                    entry = self.pending.get(timeout=max(0.0, deadline - monotonic()))
+                except Empty:
+                    break
+                if entry is None:
+                    stopping = True
+                    break
+                batch.append(entry)
+            self.write_batch(db, batch)
+
+    def write_batch(self, db, batch):
+        outcomes: list[tuple[Any, Exception | None]] = []
+        responses: dict[tuple[str, str, str], tuple[str, str, int, bytes]] = {}
+        try:
+            # Savepoints isolate each request. No reply can leave before the shared commit.
+            with self.transaction(write=True, connection=db):
+                for action, _ in batch:
+                    db.execute("SAVEPOINT request")
+                    try:
+                        result = action(db, responses)
+                    except Exception as error:
+                        db.execute("ROLLBACK TO request")
+                        outcomes.append((None, error))
+                    else:
+                        outcomes.append((result, None))
+                    db.execute("RELEASE request")
+        except Exception as error:
+            for _, completed in batch:
+                completed.set_exception(error)
+        else:
+            for (_, completed), (result, failure) in zip(batch, outcomes, strict=True):
+                if failure is None:
+                    completed.set_result(result)
+                else:
+                    completed.set_exception(failure)
+
+    def connect(self):
+        db = sqlite3.connect(self.path, isolation_level=None, timeout=5)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys = ON")
+        db.execute("PRAGMA synchronous = FULL")
+        return db
+
+    @contextmanager
+    def transaction(self, write=False, connection=None):
+        # Queue local writers instead of sending them through SQLite's busy backoff.
+        with self.write_lock if write else self.read_slots:
+            db = self.connect() if connection is None else connection
+            try:
+                changes_before = db.total_changes
+                db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+                yield db
+                if write and db.total_changes != changes_before:
+                    db.execute(
+                        "UPDATE state_generation SET generation = generation + 1 WHERE singleton = 1"
+                    )
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+            finally:
+                if connection is None:
+                    db.close()
+
+    def reset(self, body):
+        with self.transaction(write=True) as db:
+            clear(db)
+            db.execute("INSERT INTO clock VALUES (1, '0')")
+            db.executemany(
+                "INSERT INTO teams VALUES (?)",
+                [(team["team_id"],) for team in body["teams"]],
+            )
+            callers = [
+                (fingerprint(body[f"{role}_token"]), role, "")
+                for role in ("feed", "scanner", "ops")
+            ]
+            callers.extend(
+                (fingerprint(team["token"]), "team", team["team_id"])
+                for team in body["teams"]
+            )
+            db.executemany("INSERT INTO callers VALUES (?, ?, ?, '0', NULL)", callers)
+            deployments = [
+                {
+                    "id": entry["deployment_id"],
+                    "team": entry["team_id"],
+                    "criticality": entry["criticality"],
+                    "windows": json_text(entry["windows"]),
+                }
+                for entry in body["deployments"]
+            ]
+            db.executemany(
+                """INSERT INTO deployments VALUES (:id, :team, :criticality, :windows, NULL, :criticality, :windows)""",
+                deployments,
+            )
+
+    def export_state(self):
+        with self.export_lock:
+            with self.transaction() as db:
+                generation = db.execute(
+                    "SELECT generation FROM state_generation WHERE singleton = 1"
+                ).fetchone()[0]
+                if self.export_cache is not None and self.export_cache[0] == generation:
+                    return self.export_cache[1]
+                tables = [
+                    f"{json_text(name)}:{db.execute(query).fetchone()[0]}"
+                    for name, query in self.export_queries.items()
+                ]
+            encoded = ("{" + ",".join(tables) + "}").encode("utf-8")
+            checksum = hashlib.sha256(encoded).hexdigest()
+            packed = base64.b64encode(zlib.compress(encoded, level=1)).decode("ascii")
+            snapshot = json_text(
+                {"format": STATE_FORMAT, "sha256": checksum, "state": packed}
+            ).encode("utf-8")
+            self.export_cache = (generation, snapshot)
+            return snapshot
+
+    def import_state(self, body):
+        try:
+            state = validated_snapshot(body)
+            with self.transaction(write=True) as db:
+                clear(db)
+                for name, columns in TABLES.items():
+                    placeholders = ",".join("?" for _ in range(columns))
+                    db.executemany(
+                        f"INSERT INTO {name} VALUES ({placeholders})", state[name]
+                    )
+                rebuild_risk(db)
+        except (
+            sqlite3.IntegrityError,
+            sqlite3.ProgrammingError,
+            OverflowError,
+            UnicodeError,
+            ValueError,
+            TypeError,
+            RecursionError,
+            zlib.error,
+        ):
+            invalid("The import document is invalid.")
+
+
+def validated_snapshot(body):
+    if (
+        type(body) is not dict
+        or body.keys() != {"format", "sha256", "state"}
+        or body["format"] not in (STATE_FORMAT, LEGACY_FORMAT)
+    ):
+        invalid("The import document has an unsupported format.")
+    state, checksum = body["state"], body["sha256"]
+    legacy = body["format"] == LEGACY_FORMAT
+    tables = LEGACY_TABLES if legacy else TABLES
+    if type(state) is str:
+        unpacked = zlib.decompress(base64.b64decode(state, validate=True))
+        digest = hashlib.sha256(unpacked).hexdigest()
+        state = json.loads(unpacked)
+    else:
+        digest = fingerprint(json_text(state))
+    if type(state) is not dict or state.keys() != tables.keys():
+        invalid("The import document is missing state.")
+    if (
+        type(checksum) is not str
+        or not checksum.isascii()
+        or not hmac.compare_digest(checksum, digest)
+    ):
+        invalid("The import document checksum is invalid.")
+    for name, columns in tables.items():
+        rows = state[name]
+        if type(rows) is not list or any(
+            type(row) is not list
+            or len(row) != columns
+            or any(type(value) not in (str, int, type(None)) for value in row)
+            for row in rows
+        ):
+            invalid("The import document contains invalid state rows.")
+    if (
+        len(state["clock"]) != 1
+        or state["clock"][0][0] != 1
+        or not decimal_day(state["clock"][0][1])
+    ):
+        invalid("The import document contains an invalid day.")
+    return migrate_legacy_state(state) if legacy else state
+
+
+def migrate_legacy_state(state):
+    # Completed HTTP bodies retain their original bytes in the responses table.
+    return {
+        **state,
+        "releases": [
+            ("plain", package, canonical_version("plain", version), version, day, None)
+            for package, version, day in state["releases"]
+        ],
+        "running": [
+            (deployment, "plain", package, canonical_version("plain", version), version)
+            for deployment, package, version in state["running"]
+        ],
+        "advisories": [
+            (advisory_id, "plain", *values)
+            for advisory_id, *values in state["advisories"]
+        ],
+        "open_exposures": [(*row, "plain") for row in state["open_exposures"]],
+        "freezes": [],
+        "plans": [
+            (
+                day,
+                slots,
+                json_text(
+                    [
+                        {**upgrade, "ecosystem": "plain"}
+                        for upgrade in json.loads(upgrades)
+                    ]
+                ),
+            )
+            for day, slots, upgrades in state["plans"]
+        ],
+    }
+
+
+def decimal_day(value):
+    return (
+        type(value) is str
+        and value.isascii()
+        and value.isdecimal()
+        and (value == "0" or not value.startswith("0"))
+    )
+
+
+def clear(db):
+    db.execute("DELETE FROM risk_by_due_date")
+    for name in reversed(TABLES):
+        db.execute(f"DELETE FROM {name}")
+
+
+def rebuild_risk(db):
+    db.execute("""
+        INSERT INTO risk_by_due_date
+        SELECT e.fix_by, COUNT(*), SUM(a.exploited_day IS NOT NULL),
+               SUM(d.criticality * a.severity * (1 + 9 * (a.exploited_day IS NOT NULL)))
+        FROM open_exposures AS e
+        JOIN deployments AS d USING (deployment_id)
+        JOIN advisories AS a USING (advisory_id)
+        GROUP BY e.fix_by
+    """)
+
+
+def adjust_risk(db, deltas):
+    if not deltas:
+        return
+    placeholders = ",".join(["(?, ?, ?, ?)"] * len(deltas))
+    rows = ((fix_by, *delta) for fix_by, delta in deltas.items())
+    db.execute(
+        f"""
+        INSERT INTO risk_by_due_date VALUES {placeholders}
+        ON CONFLICT (fix_by) DO UPDATE SET
+            open_count = open_count + excluded.open_count,
+            exploited_count = exploited_count + excluded.exploited_count,
+            weighted_risk = weighted_risk + excluded.weighted_risk
+    """,
+        tuple(chain.from_iterable(rows)),
+    )
+    db.execute("DELETE FROM risk_by_due_date WHERE open_count = 0")
+
+
+def insert_exposures(db, rows):
+    if rows:
+        placeholders = ",".join(["(?, ?, ?, ?, ?)"] * len(rows))
+        db.execute(
+            f"INSERT INTO open_exposures VALUES {placeholders}",
+            tuple(chain.from_iterable(rows)),
+        )
+
+
+def current_day(db):
+    return int(db.execute("SELECT day FROM clock WHERE singleton = 1").fetchone()[0])
+
+
+def active_caller(db, token):
+    return db.execute(
+        "SELECT role, subject FROM callers WHERE fingerprint = ? AND retired_day IS NULL",
+        (fingerprint(token),),
+    ).fetchone()
+
+
+def rotate(db, body, _resource):
+    day = str(body["day"])
+    if "team_id" in body:
+        subject = body["team_id"]
+        if (
+            db.execute("SELECT 1 FROM teams WHERE team_id = ?", (subject,)).fetchone()
+            is None
+        ):
+            not_found()
+        role = "team"
+        target = {"team_id": subject}
+    else:
+        role, subject = body["role"], ""
+        target = {"role": role}
+    new_fingerprint = fingerprint(body["token"])
+    if db.execute(
+        "SELECT 1 FROM callers WHERE fingerprint = ?", (new_fingerprint,)
+    ).fetchone():
+        conflict("token_taken", "That token is already in use or has been used before.")
+    db.execute(
+        "UPDATE callers SET retired_day = ? WHERE role = ? AND subject = ? AND retired_day IS NULL",
+        (day, role, subject),
+    )
+    db.execute(
+        "INSERT INTO callers VALUES (?, ?, ?, ?, NULL)",
+        (new_fingerprint, role, subject, day),
+    )
+    return 200, {"token": {**target, "day": body["day"]}}
+
+
+def publish_release(db, body, _resource):
+    ecosystem, package, identity = release_identity(body)
+    if db.execute(
+        "SELECT 1 FROM releases WHERE ecosystem = ? AND package = ? AND version_identity = ?",
+        (ecosystem, package, identity),
+    ).fetchone():
+        conflict("already_released", "That package version has already been released.")
+    db.execute(
+        "INSERT INTO releases VALUES (?, ?, ?, ?, ?, NULL)",
+        (ecosystem, package, identity, body["version"], str(body["day"])),
+    )
+    return 201, {"release": {**body, "ecosystem": ecosystem}}
+
+
+def release_identity(body):
+    ecosystem = package_ecosystem(body)
+    return ecosystem, body["package"], canonical_version(ecosystem, body["version"])
+
+
+def yank(db, body, _resource):
+    key = release_identity(body)
+    selector = "WHERE ecosystem = ? AND package = ? AND version_identity = ?"
+    row = db.execute(
+        f"SELECT version, yanked_day FROM releases {selector}", key
+    ).fetchone()
+    if row is None:
+        conflict("unknown_release", "That package version has not been released.")
+    if row["yanked_day"] is not None:
+        conflict("already_yanked", "That release has already been yanked.")
+    db.execute(
+        f"UPDATE releases SET yanked_day = ? {selector}", (str(body["day"]), *key)
+    )
+    return 200, {"yank": {**body, "ecosystem": key[0], "version": row["version"]}}
+
+
+def advisory_response(row):
+    return {
+        "advisory_id": row["advisory_id"],
+        "ecosystem": row["ecosystem"],
+        "package": row["package"],
+        "ranges": json.loads(row["ranges"]),
+        "severity": row["severity"],
+        "likelihood": row["likelihood"],
+        "published_day": int(row["published_day"]),
+        "exploited_day": day_or_none(row["exploited_day"]),
+    }
+
+
+def day_or_none(value):
+    return int(value) if value is not None else None
+
+
+def advisory_by_id(db, advisory_id, _caller):
+    row = db.execute(
+        "SELECT * FROM advisories WHERE advisory_id = ?", (advisory_id,)
+    ).fetchone()
+    if row is None:
+        not_found()
+    return row
+
+
+def delivery_buffer(severity):
+    if severity >= 90:
+        return 7
+    if severity >= 70:
+        return 30
+    if severity >= 40:
+        return 90
+    return 180
+
+
+def publish_advisory(db, body, _resource):
+    advisory_id, package, day = body["advisory_id"], body["package"], body["day"]
+    ecosystem = package_ecosystem(body)
+    if db.execute(
+        "SELECT 1 FROM advisories WHERE advisory_id = ?", (advisory_id,)
+    ).fetchone():
+        conflict("already_exists", "That advisory id is already in use.")
+    ranges = json_text(body["ranges"])
+    severity, likelihood = body["severity"], body["likelihood"]
+    db.execute(
+        "INSERT INTO advisories VALUES (?, ?, ?, ?, ?, ?, ?, NULL)",
+        (advisory_id, ecosystem, package, ranges, severity, likelihood, str(day)),
+    )
+    versions = db.execute(
+        """
+        SELECT deployment_id, version, criticality
+        FROM running JOIN deployments USING (deployment_id) WHERE ecosystem = ? AND package = ?
+    """,
+        (ecosystem, package),
+    )
+    fix_by, opened_day = str(day + delivery_buffer(severity)), str(day)
+    exposures, criticality_sum = [], 0
+    for deployment_id, version, criticality in versions:
+        if affected(ecosystem, version, ranges):
+            exposures.append(
+                (deployment_id, advisory_id, opened_day, fix_by, ecosystem)
+            )
+            criticality_sum += criticality
+    if exposures:
+        insert_exposures(db, exposures)
+        adjust_risk(db, {fix_by: (len(exposures), 0, severity * criticality_sum)})
+    advisory = {
+        name: body[name]
+        for name in ("advisory_id", "package", "ranges", "severity", "likelihood")
+    }
+    return 201, {
+        "advisory": {
+            **advisory,
+            "ecosystem": ecosystem,
+            "published_day": day,
+            "exploited_day": None,
+        }
+    }
+
+
+def mark_exploited(db, body, advisory):
+    if advisory["exploited_day"] is not None:
+        conflict("already_exploited", "That advisory has already been flagged.")
+    db.execute(
+        "UPDATE advisories SET exploited_day = ? WHERE advisory_id = ?",
+        (str(body["day"]), advisory["advisory_id"]),
+    )
+    return 200, {
+        "advisory": {**advisory_response(advisory), "exploited_day": body["day"]}
+    }
+
+
+def deployment_by_id(db, deployment_id, caller):
+    row = db.execute(
+        "SELECT * FROM deployments WHERE deployment_id = ?", (deployment_id,)
+    ).fetchone()
+    if row is None or (
+        caller["role"] == "team" and row["team_id"] != caller["subject"]
+    ):
+        not_found()
+    return row
+
+
+def freeze(db, body, caller):
+    deployment_id = body["deployment_id"]
+    deployment_by_id(db, deployment_id, caller)
+    db.execute(
+        "INSERT INTO freezes (deployment_id, from_day, until_day, day) VALUES (?, ?, ?, ?)",
+        (deployment_id, str(body["from"]), str(body["until"]), str(body["day"])),
+    )
+    return 201, {"freeze": body}
+
+
+def deployment_response(row, packages):
+    return {
+        "deployment_id": row["deployment_id"],
+        "team_id": row["team_id"],
+        "criticality": row["criticality"],
+        "windows": json.loads(row["windows"]),
+        "packages": packages,
+        "last_scan_day": day_or_none(row["last_scan_day"]),
+    }
+
+
+def deployment_packages(db, deployment_id):
+    return [
+        dict(row)
+        for row in db.execute(
+            "SELECT ecosystem, package, version FROM running WHERE deployment_id = ? ORDER BY ecosystem, package",
+            (deployment_id,),
+        )
+    ]
+
+
+def scan(db, body, deployment):
+    deployment_id = deployment["deployment_id"]
+    day = body["day"]
+    packages = [
+        {**entry, "ecosystem": package_ecosystem(entry)} for entry in body["packages"]
+    ]
+    packages.sort(key=lambda row: (row["ecosystem"], row["package"]))
+    new_versions = {
+        (entry["ecosystem"], entry["package"]): entry["version"] for entry in packages
+    }
+    old_versions = {
+        (ecosystem, package): version
+        for ecosystem, package, version in db.execute(
+            "SELECT ecosystem, package, version FROM running WHERE deployment_id = ?",
+            (deployment_id,),
+        )
+    }
+    changed = {
+        name: version
+        for name, version in new_versions.items()
+        if old_versions.get(name) != version
+    }
+    removed = old_versions.keys() - new_versions.keys()
+    installations = []
+    for (ecosystem, package), version in changed.items():
+        identity = canonical_version(ecosystem, version)
+        if (
+            db.execute(
+                "SELECT 1 FROM releases WHERE ecosystem = ? AND package = ? AND version_identity = ?",
+                (ecosystem, package, identity),
+            ).fetchone()
+            is None
+        ):
+            conflict(
+                "unknown_release",
+                "The scan refers to a package version that has not been released.",
+            )
+        installations.append((deployment_id, ecosystem, package, identity, version))
+    db.executemany(
+        "DELETE FROM running WHERE deployment_id = ? AND ecosystem = ? AND package = ?",
+        [(deployment_id, *key) for key in removed],
+    )
+    db.executemany(
+        """INSERT INTO running VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT (deployment_id, ecosystem, package) DO UPDATE SET
+                version_identity = excluded.version_identity, version = excluded.version""",
+        installations,
+    )
+    reconcile_exposures(db, deployment, changed, removed, day)
+    db.execute(
+        "UPDATE deployments SET last_scan_day = ? WHERE deployment_id = ?",
+        (str(day), deployment_id),
+    )
+    db.execute(
+        "INSERT INTO history (deployment_id, operation, request) VALUES (?, 'scan', ?)",
+        (deployment_id, json_text(body)),
+    )
+    return 200, {
+        "deployment": {
+            **deployment_response(deployment, packages),
+            "last_scan_day": day,
+        }
+    }
+
+
+def reconcile_exposures(db, deployment, changed, removed, day):
+    packages = changed.keys() | removed
+    if not packages:
+        return
+    deployment_id, criticality = deployment["deployment_id"], deployment["criticality"]
+    placeholders = ",".join("(?, ?)" for _ in packages)
+    candidates = db.execute(
+        f"""WITH changed_packages (ecosystem, package) AS (VALUES {placeholders})
+        SELECT a.advisory_id, a.ecosystem, a.package, a.ranges, a.severity, a.exploited_day IS NOT NULL, e.fix_by
+        FROM changed_packages JOIN advisories AS a USING (ecosystem, package)
+        LEFT JOIN open_exposures AS e ON e.advisory_id = a.advisory_id AND e.deployment_id = ?
+    """,
+        (*chain.from_iterable(packages), deployment_id),
+    )
+    opened, closed = [], []
+    next_fix_by = {delay: str(day + delay) for delay in (7, 30, 90, 180)}
+    deltas: defaultdict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
+    day_text = str(day)
+    for (
+        advisory_id,
+        ecosystem,
+        package,
+        ranges,
+        severity,
+        exploited,
+        fix_by,
+    ) in candidates:
+        version = changed.get((ecosystem, package))
+        exposed = version is not None and affected(ecosystem, version, ranges)
+        if exposed == (fix_by is not None):
+            continue
+        if exposed:
+            fix_by = next_fix_by[delivery_buffer(severity)]
+            opened.append((deployment_id, advisory_id, day_text, fix_by, ecosystem))
+        else:
+            closed.append(advisory_id)
+        sign = 1 if exposed else -1
+        delta = deltas[fix_by]
+        delta[0] += sign
+        delta[1] += sign * exploited
+        delta[2] += sign * criticality * severity * (1 + 9 * exploited)
+    insert_exposures(db, opened)
+    if closed:
+        placeholders = ",".join("?" for _ in closed)
+        selector = f"WHERE deployment_id = ? AND advisory_id IN ({placeholders})"
+        db.execute(
+            f"""
+            INSERT INTO closed_exposures (deployment_id, advisory_id, opened_day, fix_by, closed_day)
+            SELECT deployment_id, advisory_id, opened_day, fix_by, ? FROM open_exposures {selector}
+        """,
+            (day_text, deployment_id, *closed),
+        )
+        db.execute(f"DELETE FROM open_exposures {selector}", (deployment_id, *closed))
+    adjust_risk(db, deltas)
+
+
+def change(db, body, deployment):
+    deployment_id = deployment["deployment_id"]
+    criticality = body.get("criticality", deployment["criticality"])
+    windows = json_text(body["windows"]) if "windows" in body else deployment["windows"]
+    db.execute(
+        "UPDATE deployments SET criticality = ?, windows = ? WHERE deployment_id = ?",
+        (criticality, windows, deployment_id),
+    )
+    db.execute(
+        "INSERT INTO history (deployment_id, operation, request) VALUES (?, 'change', ?)",
+        (deployment_id, json_text(body)),
+    )
+    current = {**dict(deployment), "criticality": criticality, "windows": windows}
+    return 200, {
+        "deployment": deployment_response(
+            current, deployment_packages(db, deployment_id)
+        )
+    }
+
+
+def exposure_response(row, day):
+    (
+        deployment_id,
+        advisory_id,
+        ecosystem,
+        package,
+        version,
+        opened_day,
+        fix_by,
+        exploited,
+    ) = row
+    fix_by = int(fix_by)
+    return {
+        "deployment_id": deployment_id,
+        "advisory_id": advisory_id,
+        "ecosystem": ecosystem,
+        "package": package,
+        "version": version,
+        "opened_day": int(opened_day),
+        "fix_by": fix_by,
+        "exploited": bool(exploited),
+        "overdue": day > fix_by,
+    }
+
+
+def exposure_page(db, deployment_id, team_id, limit, after, ecosystem):
+    conditions, params = [], []
+    if deployment_id is not None:
+        conditions.append("e.deployment_id = ?")
+        params.append(deployment_id)
+    if team_id is not None:
+        conditions.append(
+            "e.deployment_id IN (SELECT deployment_id FROM deployments WHERE team_id = ?)"
+        )
+        params.append(team_id)
+    if after is not None:
+        conditions.append("(e.deployment_id, e.advisory_id) > (?, ?)")
+        params.extend(after)
+    if ecosystem is not None:
+        conditions.append("e.ecosystem = ?")
+        params.append(ecosystem)
+    where = "WHERE " + " AND ".join(conditions) if conditions else ""
+    params.append(limit + 1)
+    rows = db.execute(
+        f"{EXPOSURE_QUERY} {where} ORDER BY e.deployment_id, e.advisory_id LIMIT ?",
+        params,
+    ).fetchall()
+    day = current_day(db)
+    return {
+        "exposures": [exposure_response(row, day) for row in rows[:limit]],
+        "has_more": len(rows) > limit,
+    }
+
+
+def summary(db):
+    day = str(current_day(db))
+    row = db.execute(
+        """
+        SELECT COALESCE(SUM(open_count), 0) AS open_exposures, COALESCE(SUM(overdue * open_count), 0) AS overdue,
+               COALESCE(SUM(exploited_count), 0) AS exploited_open,
+               COALESCE(SUM(weighted_risk * (1 + 4 * overdue)), 0) AS risk
+        FROM (
+            SELECT open_count, exploited_count, weighted_risk,
+                   (length(fix_by) < length(:day) OR (length(fix_by) = length(:day) AND fix_by < :day)) AS overdue
+            FROM risk_by_due_date
+        )
+    """,
+        {"day": day},
+    ).fetchone()
+    return {"day": int(day), **dict(row)}
+
+
+def plan(db, body, _resource, policy):
+    from planner import choose_upgrades
+
+    day, slots = body["day"], body["slots"]
+    if db.execute("SELECT 1 FROM plans WHERE day = ?", (str(day),)).fetchone():
+        conflict("already_planned", "A plan already exists for that day.")
+    package_lists: dict[str, list[dict[str, str]]] = {
+        row[0]: [] for row in db.execute("SELECT deployment_id FROM deployments")
+    }
+    for deployment_id, ecosystem, package, version in db.execute(
+        "SELECT deployment_id, ecosystem, package, version FROM running ORDER BY deployment_id, ecosystem, package"
+    ):
+        package_lists[deployment_id].append(
+            {"ecosystem": ecosystem, "package": package, "version": version}
+        )
+    deployments = [
+        deployment_response(row, package_lists[row["deployment_id"]])
+        for row in db.execute("SELECT * FROM deployments ORDER BY deployment_id")
+    ]
+    releases = [
+        {
+            "ecosystem": ecosystem,
+            "package": package,
+            "version": version,
+            "day": int(released),
+        }
+        for ecosystem, package, version, released in db.execute(
+            "SELECT ecosystem, package, version, day FROM releases WHERE yanked_day IS NULL ORDER BY ecosystem, package, version"
+        )
+    ]
+    advisories = [
+        advisory_response(row)
+        for row in db.execute("SELECT * FROM advisories ORDER BY advisory_id")
+    ]
+    exposures = planner_exposures(db, day, package_lists, advisories)
+    freezes = [
+        {
+            "deployment_id": deployment,
+            "from": int(first),
+            "until": int(last),
+            "day": int(placed),
+        }
+        for deployment, first, last, placed in db.execute(
+            "SELECT deployment_id, from_day, until_day, day FROM freezes ORDER BY sequence"
+        )
+    ]
+    upgrades = choose_upgrades(
+        day=day,
+        slots=slots,
+        deployments=deployments,
+        releases=releases,
+        advisories=advisories,
+        exposures=exposures,
+        freezes=freezes,
+        policy=policy,
+    )
+    encoded_upgrades = json_text(upgrades)
+    db.execute(
+        "INSERT INTO plans VALUES (?, ?, ?)", (str(day), slots, encoded_upgrades)
+    )
+    plan_header = json_text({"day": day, "slots": slots})
+    # Persist and return the same serialized upgrade array.
+    return 201, '{"plan":' + plan_header[:-1] + ',"upgrades":' + encoded_upgrades + "}}"
+
+
+def planner_exposures(db, day, package_lists, advisories):
+    advisory_facts = {
+        row["advisory_id"]: (
+            (row["ecosystem"], row["package"]),
+            row["exploited_day"] is not None,
+        )
+        for row in advisories
+    }
+    parse_day = cache(int)
+    cursor = db.cursor()
+    cursor.row_factory = None
+    rows = []
+    for deployment_id, packages in package_lists.items():
+        versions = {
+            (row["ecosystem"], row["package"]): row["version"] for row in packages
+        }
+        cursor.execute(
+            """SELECT json_group_array(json_array(advisory_id, opened_day, fix_by))
+               FROM open_exposures WHERE deployment_id = ?""",
+            (deployment_id,),
+        )
+        for advisory_id, opened_day, fix_by in json.loads(cursor.fetchone()[0]):
+            package_key, exploited = advisory_facts[advisory_id]
+            due = parse_day(fix_by)
+            rows.append(
+                {
+                    "deployment_id": deployment_id,
+                    "advisory_id": advisory_id,
+                    "ecosystem": package_key[0],
+                    "package": package_key[1],
+                    "version": versions[package_key],
+                    "opened_day": parse_day(opened_day),
+                    "fix_by": due,
+                    "exploited": exploited,
+                    "overdue": day > due,
+                }
+            )
+    return rows
