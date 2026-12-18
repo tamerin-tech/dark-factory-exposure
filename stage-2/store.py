@@ -270,7 +270,8 @@ class Store:
             if first is None:
                 break
             batch = [first]
-            deadline = monotonic() + 0.008
+            # Requests arriving alone can begin immediately.
+            deadline = monotonic() + (0.008 if not self.pending.empty() else 0)
             for _ in range(49):
                 try:
                     entry = self.pending.get(timeout=max(0.0, deadline - monotonic()))
@@ -1031,8 +1032,7 @@ def plan(db, body, _resource, policy):
 def planner_exposures(db, day, package_lists, advisories):
     advisory_facts = {
         row["advisory_id"]: (
-            row["ecosystem"],
-            row["package"],
+            (row["ecosystem"], row["package"]),
             row["exploited_day"] is not None,
         )
         for row in advisories
@@ -1046,19 +1046,20 @@ def planner_exposures(db, day, package_lists, advisories):
             (row["ecosystem"], row["package"]): row["version"] for row in packages
         }
         cursor.execute(
-            "SELECT advisory_id, opened_day, fix_by FROM open_exposures WHERE deployment_id = ?",
+            """SELECT json_group_array(json_array(advisory_id, opened_day, fix_by))
+               FROM open_exposures WHERE deployment_id = ?""",
             (deployment_id,),
         )
-        for advisory_id, opened_day, fix_by in cursor:
-            ecosystem, package, exploited = advisory_facts[advisory_id]
+        for advisory_id, opened_day, fix_by in json.loads(cursor.fetchone()[0]):
+            package_key, exploited = advisory_facts[advisory_id]
             due = parse_day(fix_by)
             rows.append(
                 {
                     "deployment_id": deployment_id,
                     "advisory_id": advisory_id,
-                    "ecosystem": ecosystem,
-                    "package": package,
-                    "version": versions[(ecosystem, package)],
+                    "ecosystem": package_key[0],
+                    "package": package_key[1],
+                    "version": versions[package_key],
                     "opened_day": parse_day(opened_day),
                     "fix_by": due,
                     "exploited": exploited,
