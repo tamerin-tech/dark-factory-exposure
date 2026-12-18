@@ -308,7 +308,7 @@ class Deployment:
                 return False
             repairs = self._repairs(plan, *first)
             if target_loss is not None:
-                repairs = sorted(repairs, key=lambda row: target_loss(*row))
+                repairs = sorted(repairs, key=lambda row: (target_loss(*row), -row[1]))
             for repaired, target in repairs:
                 plan[repaired] = added[repaired] = target
                 stop = search(cost + price(repaired, target))

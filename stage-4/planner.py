@@ -3,7 +3,7 @@
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
 from itertools import accumulate
 
@@ -72,7 +72,6 @@ class _Pair:
     open_mask: int = 0
     next_window: int = 1
     available: int = 1
-    accepted: dict[str, tuple[int, int]] = field(default_factory=dict)
     accepted_mask: int = 0
 
 
@@ -241,7 +240,9 @@ def _pairs(
         if forecast or include_support or package in advisory_rows
     }
     pairs: dict[_PairKey, _Pair] = {}
+    installations: dict[_Package, dict[str, _Pair]] = defaultdict(dict)
     for deployment, available, wait in eligible:
+        deployment_id = deployment["deployment_id"]
         for item in deployment["packages"]:
             package = _package(item)
             catalog = catalogs.get(package)
@@ -249,8 +250,7 @@ def _pairs(
                 continue
             first = bisect_right(catalog.keys, version_key(package[0], item["version"]))
             if first < len(catalog.versions):
-                key = deployment["deployment_id"], *package
-                pairs[key] = _Pair(
+                installed_pair = _Pair(
                     deployment["criticality"],
                     catalog,
                     first,
@@ -258,21 +258,28 @@ def _pairs(
                     next_window=wait,
                     available=available,
                 )
+                pairs[deployment_id, *package] = installed_pair
+                installations[package][deployment_id] = installed_pair
+    # Each advisory ID identifies its package throughout an accepted snapshot.
+    exposure_packages = {
+        advisory_id: (installations[package], advisory.bit)
+        for package, catalog in catalogs.items()
+        if package in installations
+        for advisory_id, advisory in catalog.advisories.items()
+    }
     for row in exposures:
-        key = row["deployment_id"], row.get("ecosystem", "plain"), row["package"]
-        pair = pairs.get(key)
-        if pair is not None:
-            advisory_id = row["advisory_id"]
-            advisory = pair.catalog.advisories.get(advisory_id)
-            if advisory is None:
-                continue
-            until = row.get("accepted_until")
-            if until is not None and day <= until:
-                pair.accepted[advisory_id] = until, row["fix_by"]
-                pair.accepted_mask |= advisory.bit
-            else:
-                pair.exposures[advisory_id] = row["fix_by"]
-                pair.open_mask |= advisory.bit
+        advisory_id = row["advisory_id"]
+        if (location := exposure_packages.get(advisory_id)) is None:
+            continue
+        targets, bit = location
+        if (pair := targets.get(row["deployment_id"])) is None:
+            continue
+        until = row.get("accepted_until")
+        if until is not None and day <= until:
+            pair.accepted_mask |= bit
+        else:
+            pair.exposures[advisory_id] = row["fix_by"]
+            pair.open_mask |= bit
     repairable = {
         key: pair
         for key, pair in pairs.items()
@@ -365,33 +372,30 @@ def _fix_by(day, severity):
     return day + 180
 
 
-def _projected_loss(day, daily_weight, fix_by, duration, delay):
-    horizon = max(duration, delay)
+def _projected_loss(day, daily_weight, fix_by, duration, delay, *, price_delay=False):
+    horizon = delay if price_delay else max(duration, delay)
     late = max(0, day + horizon - max(day, fix_by + 1))
+    total = daily_weight * (horizon + 4 * late)
+    if price_delay:
+        return total
     # Put each deployment's forecast on the same scale before grouping.
-    projected = daily_weight * duration * (horizon + 4 * late) // horizon
+    projected = total * duration // horizon
     today = daily_weight * (5 if day > fix_by else 1)
     return projected + today * duration if duration > 1 else projected
 
 
-def _options(day, key, pair, duration, delay, incidence):
+def _options(day, key, pair, duration, delay, incidence, *, price_delay=False):
     catalog = pair.catalog
     events = [0] * (len(catalog.versions) + 1)
     current_risk = 0
     for advisory_id, advisory in catalog.advisories.items():
-        if advisory_id in pair.accepted:
+        if pair.accepted_mask & advisory.bit:
             continue
         fix_by = pair.exposures.get(advisory_id)
-        if fix_by is None:
-            loss = _projected_loss(
-                day,
-                advisory.daily_weight,
-                _fix_by(day, advisory.severity),
-                duration,
-                delay,
-            )
-        else:
-            loss = _projected_loss(day, advisory.daily_weight, fix_by, duration, delay)
+        due = _fix_by(day, advisory.severity) if fix_by is None else fix_by
+        loss = _projected_loss(
+            day, advisory.daily_weight, due, duration, delay, price_delay=price_delay
+        )
         if incidence is not None:
             scale = incidence.scale
             if advisory.daily_weight == advisory.severity:
@@ -460,14 +464,17 @@ def _candidate_groups(
     day, pairs, duration, forecasts=None, incidence=None, relation=None
 ):
     groups: dict[_Group, list[_Choice]] = defaultdict(list)
+    price_delay = forecasts is not None
     for key, pair in pairs.items():
-        multiplier = 1
-        if forecasts is not None:
-            delay = forecasts.get(key, _WEEK) if forecasts else pair.next_window
-            multiplier = min(_WEEK, delay) + duration - 1
+        delay = 1
+        if price_delay:
+            scheduled = forecasts.get(key, _WEEK) if forecasts else 1
+            delay = max(pair.next_window, scheduled)
         options = (
-            _Choice(pick.pair, pick.target, pick.benefit * multiplier)
-            for pick in _options(day, key, pair, duration, multiplier, incidence)
+            pick
+            for pick in _options(
+                day, key, pair, duration, delay, incidence, price_delay=price_delay
+            )
             if pick.benefit > 0
         )
         if relation is not None and key[1:] in relation.catalog.related:
@@ -1025,13 +1032,14 @@ def _walk_dependencies(day, pairs, plan):
 
 def _support_losses(day, pair):
     events = [0] * (len(pair.catalog.versions) + 1)
-    for advisory in pair.catalog.advisories.values():
-        if (pair.open_mask | pair.accepted_mask) & advisory.bit:
+    for advisory_id, advisory in pair.catalog.advisories.items():
+        if pair.accepted_mask & advisory.bit:
             continue
+        due = pair.exposures.get(advisory_id)
         weight = _projected_loss(
             day,
             advisory.daily_weight,
-            _fix_by(day, advisory.severity),
+            _fix_by(day, advisory.severity) if due is None else due,
             1,
             pair.next_window,
         )

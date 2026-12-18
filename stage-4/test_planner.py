@@ -409,6 +409,23 @@ class PlannerTest(unittest.TestCase):
         self.assertEqual(planner._projected_loss(10, 100, 10, 2, 2), 800)
         self.assertEqual(planner._projected_loss(10, 100, 10, 2, 4), 1000)
 
+    def test_repair_cost_counts_owed_days_until_the_next_feasible_window(self):
+        deployments = [deployment("d", "1.0.0", windows=(0,))]
+        releases = [release("1.0.0"), release("2.0.0")]
+        advisories = [advisory("a", [(None, "2.0.0")])]
+        pairs, _, _ = planner._pairs(
+            0,
+            deployments,
+            releases,
+            advisories,
+            [exposure("d", "a", fix_by=2)],
+            (),
+            True,
+        )
+        key = "d", "plain", "libz"
+        groups = planner._candidate_groups(0, pairs, 3, forecasts={key: 1})
+        self.assertEqual(groups["plain", "libz", 1, "d"][0].benefit, 70 * (3 + 4 * 5))
+
     def test_exploit_incidence_uses_time_at_risk_in_each_age_band(self):
         observations = [
             {"published_day": 0, "exploited_day": 2},
@@ -569,6 +586,25 @@ def inventory_row(name, packages, ecosystem="plain"):
 
 
 class DependencyPlannerTest(unittest.TestCase):
+    def test_support_target_keeps_the_cost_of_owed_exposures(self):
+        deployments = [deployment("d", "1.0.0")]
+        releases = [release(version) for version in ("1.0.0", "2.0.0", "3.0.0")]
+        advisories = [advisory("a", [(None, "3.0.0")])]
+        row = exposure("d", "a", fix_by=10)
+        _, inventory, _ = planner._pairs(
+            14, deployments, releases, advisories, [row], (), True
+        )
+        pair = inventory["d", "plain", "libz"]
+        losses = planner._support_losses(14, pair)
+        self.assertEqual(losses[1:3], (350, 0))
+
+        row["accepted_until"] = 14
+        _, inventory, _ = planner._pairs(
+            14, deployments, releases, advisories, [row], (), True
+        )
+        pair = inventory["d", "plain", "libz"]
+        self.assertEqual(planner._support_losses(14, pair)[1:3], (0, 0))
+
     def test_rank_cache_shares_matches_after_a_distinct_accepted_exposure(self):
         deployments = [deployment(dep, "1.0.0") for dep in ("a", "b", "c")]
         advisories = [advisory(name, [(None, "2.0.0")]) for name in ("a1", "a2")]
