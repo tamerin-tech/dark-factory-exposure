@@ -105,7 +105,6 @@ CREATE TABLE IF NOT EXISTS open_exposures (
     ecosystem TEXT NOT NULL CHECK (ecosystem IN ('plain', 'wren', 'heron', 'crane')),
     PRIMARY KEY (deployment_id, advisory_id)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS open_by_advisory ON open_exposures (advisory_id, deployment_id);
 CREATE INDEX IF NOT EXISTS open_by_ecosystem ON open_exposures (ecosystem, deployment_id, advisory_id);
 CREATE TABLE IF NOT EXISTS risk_by_due_date (
     fix_by TEXT PRIMARY KEY,
@@ -121,8 +120,9 @@ WHEN OLD.exploited_day IS NULL AND NEW.exploited_day IS NOT NULL BEGIN
     SET exploited_count = exploited_count + changes.count, weighted_risk = weighted_risk + changes.bonus
     FROM (
         SELECT e.fix_by, COUNT(*) AS count, 9 * NEW.severity * SUM(d.criticality) AS bonus
-        FROM open_exposures AS e JOIN deployments AS d USING (deployment_id)
-        WHERE e.advisory_id = NEW.advisory_id GROUP BY e.fix_by
+        FROM deployments AS d CROSS JOIN open_exposures AS e
+             ON e.deployment_id = d.deployment_id AND e.advisory_id = NEW.advisory_id
+        GROUP BY e.fix_by
     ) AS changes
     WHERE risk_by_due_date.fix_by = changes.fix_by;
 END;
@@ -993,8 +993,9 @@ def update_advisory_exposures(db, advisory, day, ranges, severity):
     previous = {
         deployment: (opened, due, criticality)
         for deployment, opened, due, criticality in db.execute(
-            """SELECT deployment_id, opened_day, fix_by, criticality FROM open_exposures
-               JOIN deployments USING (deployment_id) WHERE advisory_id = ?""",
+            """SELECT e.deployment_id, e.opened_day, e.fix_by, d.criticality
+               FROM deployments AS d CROSS JOIN open_exposures AS e
+               ON e.deployment_id = d.deployment_id AND e.advisory_id = ?""",
             (advisory_id,),
         )
     }
@@ -1269,7 +1270,9 @@ def reconcile_exposures(db, deployment, changed, removed, day, accepted):
         return
     deployment_id, criticality = deployment["deployment_id"], deployment["criticality"]
     placeholders = ",".join("(?, ?)" for _ in packages)
-    candidates = db.execute(
+    cursor = db.cursor()
+    cursor.row_factory = None
+    candidates = cursor.execute(
         f"""WITH changed_packages (ecosystem, package) AS (VALUES {placeholders})
         SELECT a.advisory_id, a.ecosystem, a.package, a.ranges, a.severity, a.exploited_day IS NOT NULL, e.fix_by
         FROM changed_packages JOIN advisories AS a USING (ecosystem, package)
@@ -1314,6 +1317,7 @@ def reconcile_exposures(db, deployment, changed, removed, day, accepted):
             close_parameters.extend(closed)
         timeline.end_periods(db, selector, close_parameters, day_text)
         db.execute(f"DELETE FROM open_exposures {selector}", close_parameters)
+    opened.sort()
     insert_exposures(db, opened)
     timeline.start_periods(db, opened, accepted)
     adjust_risk(db, deltas)

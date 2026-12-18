@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS advisory_revisions (
     severity INTEGER NOT NULL CHECK (severity BETWEEN 0 AND 100),
     PRIMARY KEY (advisory_id, sequence)
 ) STRICT, WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS advisory_revisions_by_day ON advisory_revisions (length(day), day);
 CREATE TABLE IF NOT EXISTS exposure_periods (
     deployment_id TEXT NOT NULL,
     advisory_id TEXT NOT NULL,
@@ -257,14 +258,21 @@ def replace_periods(db, deployment, day, transitions, accepted):
     cursor = db.cursor()
     cursor.row_factory = None
     candidates = cursor.execute(
-        f"""WITH packages (ecosystem, package) AS (VALUES {filters})
+        f"""WITH boundary (width, value) AS (VALUES (?, ?)),
+                  packages (ecosystem, package) AS (VALUES {filters})
             SELECT a.advisory_id, a.ecosystem, a.package, a.severity, a.exploited_day IS NOT NULL,
-              (SELECT ranges FROM advisory_revisions AS revision
-               WHERE revision.advisory_id = a.advisory_id
-                 AND (length(revision.day), revision.day) <= (length(?), ?)
-               ORDER BY revision.sequence DESC LIMIT 1)
-            FROM packages JOIN advisories AS a USING (ecosystem, package)""",
-        (*chain.from_iterable(transitions), day_text, day_text),
+              CASE
+                WHEN (length(a.published_day), a.published_day) > (b.width, b.value) THEN NULL
+                WHEN (length(a.withdrawn_day), a.withdrawn_day) <= (b.width, b.value) THEN '[]'
+                WHEN a.amended_day IS NULL OR (length(a.amended_day), a.amended_day) <= (b.width, b.value)
+                    THEN a.ranges
+                ELSE (SELECT ranges FROM advisory_revisions AS revision
+                      WHERE revision.advisory_id = a.advisory_id
+                        AND (length(revision.day), revision.day) <= (b.width, b.value)
+                      ORDER BY revision.sequence DESC LIMIT 1)
+              END
+            FROM packages JOIN advisories AS a USING (ecosystem, package) CROSS JOIN boundary AS b""",
+        (len(day_text), day_text, *chain.from_iterable(transitions)),
     ).fetchall()
     if not candidates:
         return current, False
@@ -275,6 +283,7 @@ def replace_periods(db, deployment, day, transitions, accepted):
     )
     for advisory, sequence, revised, ranges in cursor.execute(
         f"""SELECT advisory_id, sequence, day, ranges FROM advisory_revisions
+            INDEXED BY advisory_revisions_by_day
             WHERE advisory_id IN ({placeholders}) AND (length(day), day) > (length(?), ?)
             ORDER BY advisory_id, sequence""",
         (*ids, day_text, day_text),
