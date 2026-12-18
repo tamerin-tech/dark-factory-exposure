@@ -1597,22 +1597,42 @@ def planner_exposures(db, day, package_lists, advisories):
         for row in advisories
     }
     parse_day = cache(int)
-    accepted = timeline.current_acceptances(db, day)
+    accepted: defaultdict[str, dict[str, int]] = defaultdict(dict)
+    for (deployment, advisory), until in timeline.current_acceptances(db, day).items():
+        accepted[deployment][advisory] = until
+    # Reuse exact exposure facts within a plan when the intervals, installations,
+    # and active acceptances match. Each deployment still has its own records.
+    projections: dict[tuple, list[dict]] = {}
     cursor = db.cursor()
     cursor.row_factory = None
     rows = []
     for deployment_id, packages in package_lists.items():
-        versions = {
-            (row["ecosystem"], row["package"]): row["version"] for row in packages
-        }
         cursor.execute(
             """SELECT group_concat(advisory_id), group_concat(opened_day), group_concat(fix_by)
                FROM open_exposures WHERE deployment_id = ?""",
             (deployment_id,),
         )
-        advisory_ids, opened_days, due_days = cursor.fetchone()
+        columns = cursor.fetchone()
+        advisory_ids, opened_days, due_days = columns
         if advisory_ids is None:
             continue
+        installations = tuple(
+            (row["ecosystem"], row["package"], row["version"]) for row in packages
+        )
+        covering = accepted.get(deployment_id, {})
+        key = columns, installations, frozenset(covering.items())
+        prior = projections.get(key)
+        if prior is not None:
+            for detail in prior:
+                row = detail.copy()
+                row["deployment_id"] = deployment_id
+                rows.append(row)
+            continue
+        versions = {
+            (ecosystem, package): version
+            for ecosystem, package, version in installations
+        }
+        exposure_records = []
         # IDs and decimal days contain no commas and the three columns are non-null.
         for advisory_id, opened_day, fix_by in zip(
             advisory_ids.split(","),
@@ -1622,8 +1642,8 @@ def planner_exposures(db, day, package_lists, advisories):
         ):
             package_key, exploited = advisory_facts[advisory_id]
             due = parse_day(fix_by)
-            accepted_until = accepted.get((deployment_id, advisory_id))
-            rows.append(
+            accepted_until = covering.get(advisory_id)
+            exposure_records.append(
                 {
                     "deployment_id": deployment_id,
                     "advisory_id": advisory_id,
@@ -1637,4 +1657,8 @@ def planner_exposures(db, day, package_lists, advisories):
                     "accepted_until": accepted_until,
                 }
             )
+        if len(projections) == 16:
+            del projections[next(iter(projections))]
+        projections[key] = exposure_records
+        rows.extend(exposure_records)
     return rows
