@@ -11,6 +11,8 @@ Build each image from its complete stage directory. Use the task Python environm
 
 Use `verify.py sample --cwd STAGE4_DIRECTORY --container SERVICE_NAME -- DOCUMENTED_COMMAND` with the running container and the literal sample command. It captures the demonstration credential in memory, checks accepted exposure rows and compares a past day across knowledge windows.
 
+Run the isolated supplied suites from a fresh clone checked out at the delivered full SHA. Use `exact_checks.py ABSOLUTE_CLONE FULL_CANDIDATE_SHA --materials ABSOLUTE_MATERIALS_ROOT --reports ABSOLUTE_CHECK_ROOT --run-id UNIQUE_RUN` under the heavy lock. The reports keep the required prior build for each suite partition. Use `--offline-only` for the final fresh main clone.
+
 After the policy pin, draw fresh seeds and run the matching candidate image with both policies. The manifest contains two defaults and one largest quarter per profile. The largest interrupted quarter uses the shared bundle dimensions. The standard run covers every pair. `--profile PROFILE` selects one profile when diagnosing a failure.
 
 ```sh
