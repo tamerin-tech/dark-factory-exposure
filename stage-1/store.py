@@ -6,9 +6,11 @@ import hmac
 import json
 import sqlite3
 import zlib
+from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import contextmanager
+from itertools import chain
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Lock, Semaphore, Thread
@@ -83,28 +85,8 @@ CREATE TABLE IF NOT EXISTS risk_by_due_date (
     exploited_count INTEGER NOT NULL,
     weighted_risk INTEGER NOT NULL
 ) STRICT, WITHOUT ROWID;
-CREATE TRIGGER IF NOT EXISTS risk_add_open AFTER INSERT ON open_exposures BEGIN
-    INSERT INTO risk_by_due_date
-    SELECT NEW.fix_by, 1, a.exploited_day IS NOT NULL,
-           d.criticality * a.severity * (1 + 9 * (a.exploited_day IS NOT NULL))
-    FROM deployments AS d, advisories AS a
-    WHERE d.deployment_id = NEW.deployment_id AND a.advisory_id = NEW.advisory_id
-    ON CONFLICT (fix_by) DO UPDATE SET
-        open_count = open_count + 1,
-        exploited_count = exploited_count + excluded.exploited_count,
-        weighted_risk = weighted_risk + excluded.weighted_risk;
-END;
-CREATE TRIGGER IF NOT EXISTS risk_remove_open AFTER DELETE ON open_exposures BEGIN
-    UPDATE risk_by_due_date SET open_count = open_count - 1,
-        (exploited_count, weighted_risk) = (
-            SELECT exploited_count - (a.exploited_day IS NOT NULL),
-                   weighted_risk - d.criticality * a.severity * (1 + 9 * (a.exploited_day IS NOT NULL))
-            FROM deployments AS d, advisories AS a
-            WHERE d.deployment_id = OLD.deployment_id AND a.advisory_id = OLD.advisory_id
-        )
-    WHERE fix_by = OLD.fix_by;
-    DELETE FROM risk_by_due_date WHERE fix_by = OLD.fix_by AND open_count = 0;
-END;
+DROP TRIGGER IF EXISTS risk_add_open;
+DROP TRIGGER IF EXISTS risk_remove_open;
 CREATE TRIGGER IF NOT EXISTS risk_mark_exploited AFTER UPDATE OF exploited_day ON advisories
 WHEN OLD.exploited_day IS NULL AND NEW.exploited_day IS NOT NULL BEGIN
     UPDATE risk_by_due_date
@@ -205,16 +187,10 @@ class Store:
             self.anchor.executescript(SCHEMA)
             self.anchor.execute("INSERT OR IGNORE INTO clock VALUES (1, '0')")
             self.anchor.execute("INSERT OR IGNORE INTO state_generation VALUES (1, 0)")
-            self.anchor.execute("""
-                INSERT INTO risk_by_due_date
-                SELECT e.fix_by, COUNT(*), SUM(a.exploited_day IS NOT NULL),
-                       SUM(d.criticality * a.severity * (1 + 9 * (a.exploited_day IS NOT NULL)))
-                FROM open_exposures AS e
-                JOIN deployments AS d USING (deployment_id)
-                JOIN advisories AS a USING (advisory_id)
-                WHERE NOT EXISTS (SELECT 1 FROM risk_by_due_date)
-                GROUP BY e.fix_by
-            """)
+            if not self.anchor.execute(
+                "SELECT 1 FROM risk_by_due_date LIMIT 1"
+            ).fetchone():
+                rebuild_risk(self.anchor)
         except BaseException:
             self.anchor.close()
             raise
@@ -371,6 +347,7 @@ class Store:
                     db.executemany(
                         f"INSERT INTO {name} VALUES ({placeholders})", state[name]
                     )
+                rebuild_risk(db)
         except (
             sqlite3.IntegrityError,
             sqlite3.ProgrammingError,
@@ -430,8 +407,47 @@ def decimal_day(value):
 
 
 def clear(db):
+    db.execute("DELETE FROM risk_by_due_date")
     for name in reversed(TABLES):
         db.execute(f"DELETE FROM {name}")
+
+
+def rebuild_risk(db):
+    db.execute("""
+        INSERT INTO risk_by_due_date
+        SELECT e.fix_by, COUNT(*), SUM(a.exploited_day IS NOT NULL),
+               SUM(d.criticality * a.severity * (1 + 9 * (a.exploited_day IS NOT NULL)))
+        FROM open_exposures AS e
+        JOIN deployments AS d USING (deployment_id)
+        JOIN advisories AS a USING (advisory_id)
+        GROUP BY e.fix_by
+    """)
+
+
+def adjust_risk(db, deltas):
+    db.executemany(
+        """
+        INSERT INTO risk_by_due_date VALUES (?, ?, ?, ?)
+        ON CONFLICT (fix_by) DO UPDATE SET
+            open_count = open_count + excluded.open_count,
+            exploited_count = exploited_count + excluded.exploited_count,
+            weighted_risk = weighted_risk + excluded.weighted_risk
+    """,
+        [(fix_by, *delta) for fix_by, delta in deltas.items()],
+    )
+    db.executemany(
+        "DELETE FROM risk_by_due_date WHERE fix_by = ? AND open_count = 0",
+        [(fix_by,) for fix_by in deltas],
+    )
+
+
+def insert_exposures(db, rows):
+    if rows:
+        placeholders = ",".join(["(?, ?, ?, ?)"] * len(rows))
+        db.execute(
+            f"INSERT INTO open_exposures VALUES {placeholders}",
+            tuple(chain.from_iterable(rows)),
+        )
 
 
 def current_day(db):
@@ -533,15 +549,21 @@ def publish_advisory(db, body, _resource):
         (advisory_id, package, ranges, severity, likelihood, str(day)),
     )
     versions = db.execute(
-        "SELECT deployment_id, version FROM running WHERE package = ?", (package,)
+        """
+        SELECT deployment_id, version, criticality
+        FROM running JOIN deployments USING (deployment_id) WHERE package = ?
+    """,
+        (package,),
     )
-    fix_by = str(day + delivery_buffer(severity))
-    exposures = [
-        (deployment_id, advisory_id, str(day), fix_by)
-        for deployment_id, version in versions
-        if affected(version, ranges)
-    ]
-    db.executemany("INSERT INTO open_exposures VALUES (?, ?, ?, ?)", exposures)
+    fix_by, opened_day = str(day + delivery_buffer(severity)), str(day)
+    exposures, criticality_sum = [], 0
+    for deployment_id, version, criticality in versions:
+        if affected(version, ranges):
+            exposures.append((deployment_id, advisory_id, opened_day, fix_by))
+            criticality_sum += criticality
+    if exposures:
+        insert_exposures(db, exposures)
+        adjust_risk(db, {fix_by: (len(exposures), 0, severity * criticality_sum)})
     advisory = {
         name: body[name]
         for name in ("advisory_id", "package", "ranges", "severity", "likelihood")
@@ -598,10 +620,12 @@ def scan(db, body, deployment):
     day = body["day"]
     packages = sorted(body["packages"], key=lambda package: package["package"])
     new_versions = {entry["package"]: entry["version"] for entry in packages}
-    old_versions = {
-        entry["package"]: entry["version"]
-        for entry in deployment_packages(db, deployment_id)
-    }
+    old_versions = dict(
+        db.execute(
+            "SELECT package, version FROM running WHERE deployment_id = ?",
+            (deployment_id,),
+        )
+    )
     changed = {
         name: version
         for name, version in new_versions.items()
@@ -629,7 +653,7 @@ def scan(db, body, deployment):
                       ON CONFLICT (deployment_id, package) DO UPDATE SET version = excluded.version""",
         [(deployment_id, name, version) for name, version in changed.items()],
     )
-    reconcile_exposures(db, deployment_id, changed, removed, day)
+    reconcile_exposures(db, deployment, changed, removed, day)
     db.execute(
         "UPDATE deployments SET last_scan_day = ? WHERE deployment_id = ?",
         (str(day), deployment_id),
@@ -646,14 +670,15 @@ def scan(db, body, deployment):
     }
 
 
-def reconcile_exposures(db, deployment_id, changed, removed, day):
+def reconcile_exposures(db, deployment, changed, removed, day):
     packages = changed.keys() | removed
     if not packages:
         return
+    deployment_id, criticality = deployment["deployment_id"], deployment["criticality"]
     placeholders = ",".join("?" for _ in packages)
     candidates = db.execute(
         f"""
-        SELECT a.advisory_id, a.package, a.ranges, a.severity, e.opened_day, e.fix_by
+        SELECT a.advisory_id, a.package, a.ranges, a.severity, a.exploited_day IS NOT NULL, e.fix_by
         FROM advisories AS a
         LEFT JOIN open_exposures AS e ON e.advisory_id = a.advisory_id AND e.deployment_id = ?
         WHERE a.package IN ({placeholders})
@@ -661,29 +686,36 @@ def reconcile_exposures(db, deployment_id, changed, removed, day):
         (deployment_id, *packages),
     )
     opened, closed = [], []
-    for advisory_id, package, ranges, severity, opened_day, fix_by in candidates:
+    next_fix_by = {delay: str(day + delay) for delay in (7, 30, 90, 180)}
+    deltas: defaultdict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
+    day_text = str(day)
+    for advisory_id, package, ranges, severity, exploited, fix_by in candidates:
         exposed = package in changed and affected(changed[package], ranges)
-        if exposed and opened_day is None:
-            opened.append(
-                (
-                    deployment_id,
-                    advisory_id,
-                    str(day),
-                    str(day + delivery_buffer(severity)),
-                )
-            )
-        elif not exposed and opened_day is not None:
-            closed.append((deployment_id, advisory_id, opened_day, fix_by, str(day)))
-    db.executemany("INSERT INTO open_exposures VALUES (?, ?, ?, ?)", opened)
-    db.executemany(
-        """INSERT INTO closed_exposures
-                      (deployment_id, advisory_id, opened_day, fix_by, closed_day) VALUES (?, ?, ?, ?, ?)""",
-        closed,
-    )
-    db.executemany(
-        "DELETE FROM open_exposures WHERE deployment_id = ? AND advisory_id = ?",
-        [entry[:2] for entry in closed],
-    )
+        if exposed == (fix_by is not None):
+            continue
+        if exposed:
+            fix_by = next_fix_by[delivery_buffer(severity)]
+            opened.append((deployment_id, advisory_id, day_text, fix_by))
+        else:
+            closed.append(advisory_id)
+        sign = 1 if exposed else -1
+        delta = deltas[fix_by]
+        delta[0] += sign
+        delta[1] += sign * exploited
+        delta[2] += sign * criticality * severity * (1 + 9 * exploited)
+    insert_exposures(db, opened)
+    if closed:
+        placeholders = ",".join("?" for _ in closed)
+        selector = f"WHERE deployment_id = ? AND advisory_id IN ({placeholders})"
+        db.execute(
+            f"""
+            INSERT INTO closed_exposures (deployment_id, advisory_id, opened_day, fix_by, closed_day)
+            SELECT deployment_id, advisory_id, opened_day, fix_by, ? FROM open_exposures {selector}
+        """,
+            (day_text, deployment_id, *closed),
+        )
+        db.execute(f"DELETE FROM open_exposures {selector}", (deployment_id, *closed))
+    adjust_risk(db, deltas)
 
 
 def change(db, body, deployment):
