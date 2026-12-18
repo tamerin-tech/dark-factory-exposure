@@ -458,11 +458,14 @@ class Store:
                 ).fetchone()[0]
                 if self.export_cache is not None and self.export_cache[0] == generation:
                     return self.export_cache[1]
-                tables = [
-                    f"{json_text(name)}:{db.execute(query).fetchone()[0]}"
-                    for name, query in self.export_queries.items()
-                ]
-            encoded = ("{" + ",".join(tables) + "}").encode("utf-8")
+                encoded = bytearray(b"{")
+                for index, (name, query) in enumerate(self.export_queries.items()):
+                    if index:
+                        encoded.extend(b",")
+                    encoded.extend(json_text(name).encode("ascii"))
+                    encoded.extend(b":")
+                    encoded.extend(db.execute(query).fetchone()[0].encode("utf-8"))
+                encoded.extend(b"}")
             checksum = hashlib.sha256(encoded).hexdigest()
             packed = base64.b64encode(zlib.compress(encoded, level=1)).decode("ascii")
             snapshot = json_text(
@@ -1207,28 +1210,20 @@ def repair_late_scan(db, deployment, day, accepted, versions):
 def update_after_late_scan(db, deployment, criticality, active):
     if not active:
         return
-    placeholders = ",".join("?" for _ in active)
-    previous = {
-        advisory: (opened, due)
-        for advisory, opened, due in db.execute(
-            f"""SELECT advisory_id, opened_day, fix_by FROM open_exposures
-                WHERE deployment_id = ? AND advisory_id IN ({placeholders})""",
-            (deployment, *active),
-        )
-    }
     rows, remove = [], []
     retime: defaultdict[tuple[str, str], list[str]] = defaultdict(list)
     risk: defaultdict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
-    for advisory, (ecosystem, opened, severity, exploited) in active.items():
-        old = previous.get(advisory)
+    due_day = cache(lambda opened, days: str(int(opened) + days))
+    for advisory, (ecosystem, old, opened, severity, exploited) in active.items():
+        buffer = delivery_buffer(severity)
         if old is not None:
-            if old[0] == opened:
-                continue
             if opened is None:
                 remove.append((deployment, advisory))
-            weight_delta(risk[old[1]], -1, criticality, severity, exploited)
+            weight_delta(
+                risk[due_day(old, buffer)], -1, criticality, severity, exploited
+            )
         if opened is not None:
-            due = str(int(opened) + delivery_buffer(severity))
+            due = due_day(opened, buffer)
             if old is None:
                 rows.append((deployment, advisory, opened, due, ecosystem))
             else:

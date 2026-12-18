@@ -251,10 +251,12 @@ def effective_intervals(ecosystem, versions, revisions, opened, ranges):
 
 
 def replace_periods(db, deployment, day, transitions, accepted):
-    current: dict[str, tuple[str, str | None, int, bool]] = {}
+    current: dict[str, tuple[str, str | None, str | None, int, bool]] = {}
     filters = ",".join("(?, ?)" for _ in transitions)
     day_text = str(day)
-    candidates = db.execute(
+    cursor = db.cursor()
+    cursor.row_factory = None
+    candidates = cursor.execute(
         f"""WITH packages (ecosystem, package) AS (VALUES {filters})
             SELECT a.advisory_id, a.ecosystem, a.package, a.severity, a.exploited_day IS NOT NULL,
               (SELECT ranges FROM advisory_revisions AS revision
@@ -271,7 +273,7 @@ def replace_periods(db, deployment, day, transitions, accepted):
     revisions_by_advisory: defaultdict[str, list[tuple[Moment, str]]] = defaultdict(
         list
     )
-    for advisory, sequence, revised, ranges in db.execute(
+    for advisory, sequence, revised, ranges in cursor.execute(
         f"""SELECT advisory_id, sequence, day, ranges FROM advisory_revisions
             WHERE advisory_id IN ({placeholders}) AND (length(day), day) > (length(?), ?)
             ORDER BY advisory_id, sequence""",
@@ -280,7 +282,7 @@ def replace_periods(db, deployment, day, transitions, accepted):
         revisions_by_advisory[advisory].append(((int(revised), sequence, 0), ranges))
 
     existing: defaultdict[str, dict[Interval, int]] = defaultdict(dict)
-    for advisory, opened, closed, recorded in db.execute(
+    for advisory, opened, closed, recorded in cursor.execute(
         """SELECT advisory_id, opened_day, closed_day, seen_from FROM exposure_periods
            WHERE deployment_id = :deployment AND seen_until IS NULL
              AND (closed_day IS NULL OR (length(closed_day), closed_day) > (length(:day), :day))
@@ -290,7 +292,7 @@ def replace_periods(db, deployment, day, transitions, accepted):
         if advisory in ids:
             existing[advisory][opened, closed] = recorded
 
-    new_rows: list[tuple[str, str, str, str, str | None, int]] = []
+    new_periods: defaultdict[Interval, list[str]] = defaultdict(list)
     superseded: defaultdict[tuple[int, str], list[str]] = defaultdict(list)
     closures: defaultdict[tuple[str, int, str], list[str]] = defaultdict(list)
     shared_intervals: dict[tuple[Package, str | None, str | None], list[Interval]] = {}
@@ -314,12 +316,10 @@ def replace_periods(db, deployment, day, transitions, accepted):
             )
             if not revisions:
                 shared_intervals[cache_key] = intervals
-        current[advisory] = (
-            ecosystem,
-            next((start for start, end in intervals if end is None), None),
-            severity,
-            exploited,
-        )
+        before = next((start for start, end in previous if end is None), None)
+        after = intervals[-1][0] if intervals and intervals[-1][1] is None else None
+        if before != after:
+            current[advisory] = ecosystem, before, after, severity, exploited
         for interval in intervals:
             start, end = interval
             if interval in previous:
@@ -328,18 +328,18 @@ def replace_periods(db, deployment, day, transitions, accepted):
                 recorded = previous.pop((start, None))
                 closures[end, recorded, start].append(advisory)
             else:
-                new_rows.append((deployment, advisory, ecosystem, *interval, accepted))
+                new_periods[interval].append(advisory)
         for (opened, _), recorded in previous.items():
             superseded[recorded, opened].append(advisory)
 
-    if new_rows:
-        for offset in range(0, len(new_rows), 600):
-            group = new_rows[offset : offset + 600]
-            placeholders = ",".join(["(?, ?, ?, ?, ?, ?, NULL, NULL)"] * len(group))
-            db.execute(
-                f"INSERT INTO exposure_periods VALUES {placeholders}",
-                tuple(chain.from_iterable(group)),
-            )
+    for (opened, closed), advisories in new_periods.items():
+        filters = ",".join("?" for _ in advisories)
+        db.execute(
+            f"""INSERT INTO exposure_periods
+                SELECT ?, advisory_id, ecosystem, ?, ?, ?, NULL, NULL
+                FROM advisories WHERE advisory_id IN ({filters})""",
+            (deployment, opened, closed, accepted, *advisories),
+        )
     # An existing interval can gain a closing day while remaining open in earlier knowledge.
     for (day_closed, recorded, opened), advisories in closures.items():
         filters = ",".join("?" for _ in advisories)
@@ -355,4 +355,4 @@ def replace_periods(db, deployment, day, transitions, accepted):
                 WHERE deployment_id = ? AND seen_from = ? AND opened_day = ? AND advisory_id IN ({filters})""",
             (accepted, deployment, recorded, opened, *advisories),
         )
-    return current, bool(new_rows or closures or superseded)
+    return current, bool(new_periods or closures or superseded)
