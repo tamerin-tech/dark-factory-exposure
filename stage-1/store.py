@@ -215,13 +215,22 @@ class Store:
         return completed.result()
 
     def run_writer(self):
+        db = self.connect()
+        db.execute("PRAGMA cache_size = -32768")
+        db.execute("PRAGMA wal_autocheckpoint = 8000")
+        try:
+            self.drain_writes(db)
+        finally:
+            db.close()
+
+    def drain_writes(self, db):
         stopping = False
         while not stopping:
             first = self.pending.get()
             if first is None:
                 break
             batch = [first]
-            deadline = monotonic() + 0.003
+            deadline = monotonic() + 0.008
             for _ in range(49):
                 try:
                     entry = self.pending.get(timeout=max(0.0, deadline - monotonic()))
@@ -231,13 +240,13 @@ class Store:
                     stopping = True
                     break
                 batch.append(entry)
-            self.write_batch(batch)
+            self.write_batch(db, batch)
 
-    def write_batch(self, batch):
+    def write_batch(self, db, batch):
         outcomes: list[tuple[Any, Exception | None]] = []
         try:
             # Savepoints isolate each request. No reply can leave before the shared commit.
-            with self.transaction(write=True) as db:
+            with self.transaction(write=True, connection=db):
                 for action, _ in batch:
                     db.execute("SAVEPOINT request")
                     try:
@@ -266,14 +275,15 @@ class Store:
         return db
 
     @contextmanager
-    def transaction(self, write=False):
+    def transaction(self, write=False, connection=None):
         # Queue local writers instead of sending them through SQLite's busy backoff.
         with self.write_lock if write else self.read_slots:
-            db = self.connect()
+            db = self.connect() if connection is None else connection
             try:
+                changes_before = db.total_changes
                 db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 yield db
-                if write and db.total_changes:
+                if write and db.total_changes != changes_before:
                     db.execute(
                         "UPDATE state_generation SET generation = generation + 1 WHERE singleton = 1"
                     )
@@ -282,7 +292,8 @@ class Store:
                 db.rollback()
                 raise
             finally:
-                db.close()
+                if connection is None:
+                    db.close()
 
     def reset(self, body):
         with self.transaction(write=True) as db:
@@ -425,20 +436,21 @@ def rebuild_risk(db):
 
 
 def adjust_risk(db, deltas):
-    db.executemany(
-        """
-        INSERT INTO risk_by_due_date VALUES (?, ?, ?, ?)
+    if not deltas:
+        return
+    placeholders = ",".join(["(?, ?, ?, ?)"] * len(deltas))
+    rows = ((fix_by, *delta) for fix_by, delta in deltas.items())
+    db.execute(
+        f"""
+        INSERT INTO risk_by_due_date VALUES {placeholders}
         ON CONFLICT (fix_by) DO UPDATE SET
             open_count = open_count + excluded.open_count,
             exploited_count = exploited_count + excluded.exploited_count,
             weighted_risk = weighted_risk + excluded.weighted_risk
     """,
-        [(fix_by, *delta) for fix_by, delta in deltas.items()],
+        tuple(chain.from_iterable(rows)),
     )
-    db.executemany(
-        "DELETE FROM risk_by_due_date WHERE fix_by = ? AND open_count = 0",
-        [(fix_by,) for fix_by in deltas],
-    )
+    db.execute("DELETE FROM risk_by_due_date WHERE open_count = 0")
 
 
 def insert_exposures(db, rows):
