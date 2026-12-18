@@ -307,6 +307,75 @@ class PlannerTest(unittest.TestCase):
             ],
         )
 
+    def test_repair_priority_accounts_for_future_freezes(self):
+        scenario = {
+            "day": 0,
+            "slots": 1,
+            "deployments": [
+                deployment("a", "1.0.0", windows=(0, 1)),
+                deployment("b", "1.0.0", windows=(0,)),
+            ],
+            "releases": [release("1.0.0"), release("2.0.0")],
+            "advisories": [advisory("fix", [(None, "2.0.0")])],
+            "exposures": [exposure(name, "fix") for name in ("a", "b")],
+        }
+        self.assertEqual(planner.choose_upgrades(**scenario), [upgrade("b", "2.0.0")])
+        scenario["freezes"] = [
+            {"deployment_id": "a", "from": 1, "until": 6, "day": 0},
+        ]
+        self.assertEqual(planner.choose_upgrades(**scenario), [upgrade("a", "2.0.0")])
+
+    def test_observed_exploitation_informs_the_waiting_cost(self):
+        scenario = {
+            "day": 7,
+            "slots": 1,
+            "deployments": [
+                deployment("a", "1.0.0", package="unflagged"),
+                deployment("b", "1.0.0", package="flagged"),
+            ],
+            "releases": [
+                release(version, package)
+                for package in ("unflagged", "flagged")
+                for version in ("1.0.0", "2.0.0")
+            ],
+            "advisories": [
+                advisory("A", [(None, "2.0.0")], 100, package="unflagged"),
+                advisory("B", [(None, "2.0.0")], 11, 6, package="flagged"),
+            ],
+            "exposures": [
+                exposure("a", "A", package="unflagged"),
+                exposure("b", "B", package="flagged"),
+            ],
+        }
+        self.assertEqual(
+            planner.choose_upgrades(**scenario, policy="baseline"),
+            [upgrade("b", "2.0.0", package="flagged")],
+        )
+        # With no swap budget the earlier estimate still uses the observed flag.
+        with patch.object(planner, "_ROLLOUT_BUDGET", 0):
+            self.assertEqual(
+                planner.choose_upgrades(**scenario),
+                [upgrade("a", "2.0.0", package="unflagged")],
+            )
+
+    def test_weekly_swap_prices_the_day_a_second_repair_can_move_to(self):
+        scenario = {
+            "day": 0,
+            "slots": 1,
+            "deployments": [
+                deployment("a", "1.0.0", windows=(0, 1), criticality=2),
+                deployment("b", "1.0.0", windows=(0, 1)),
+            ],
+            "releases": [release("1.0.0"), release("2.0.0")],
+            "advisories": [advisory("fix", [(None, "2.0.0")])],
+            "exposures": [exposure(name, "fix") for name in ("a", "b")],
+        }
+        self.assertEqual(planner.choose_upgrades(**scenario), [upgrade("a", "2.0.0")])
+        with patch.object(planner, "_ROLLOUT_BUDGET", 0):
+            self.assertEqual(
+                planner.choose_upgrades(**scenario), [upgrade("b", "2.0.0")]
+            )
+
     def test_randomized_baseline_and_optimized_fill(self):
         randomizer = random.Random(9476)
         versions = [f"1.{n}.0" for n in range(12)]

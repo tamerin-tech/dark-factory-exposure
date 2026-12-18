@@ -9,6 +9,9 @@ from versioning import version_key
 
 _WORK_BUDGET = 400_000
 _GREEDY_BUDGET = 240_000
+_LOOKAHEAD_BUDGET = 160_000
+_ROLLOUT_BUDGET = 150_000
+_WEEK = 7
 _PairKey = tuple[str, str, str]
 _Package = tuple[str, str]
 _Group = tuple[str, str, int, str]
@@ -47,6 +50,8 @@ class _Pair:
     first: int
     exposures: dict[str, int]
     open_mask: int = 0
+    next_window: int = 1
+    available: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,16 +146,45 @@ def _suffix_intersection(masks: list[int]) -> list[int]:
     return suffix
 
 
-def _pairs(day, deployments, releases, advisories, exposures, freezes, include_safe):
-    frozen = {
-        row["deployment_id"] for row in freezes if row["from"] <= day <= row["until"]
-    }
-    eligible = [
-        row
-        for row in deployments
-        if day % 7 in row["windows"] and row["deployment_id"] not in frozen
-    ]
-    packages = {_package(item) for row in eligible for item in row["packages"]}
+def _next_window(day, windows, freezes):
+    next_day = day + min((window - day) % _WEEK or _WEEK for window in windows)
+    for start, until in sorted(freezes):
+        if next_day < start:
+            break
+        if next_day <= until:
+            next_day = (
+                until + 1 + min((window - until - 1) % _WEEK for window in windows)
+            )
+    return next_day - day
+
+
+def _availability(day, deployment, freezes, forecast):
+    windows = deployment["windows"]
+    mask = 0
+    for offset in range(_WEEK + 1 if forecast else 1):
+        date = day + offset
+        if date % _WEEK in windows and not any(
+            start <= date <= end for start, end in freezes
+        ):
+            mask |= 1 << offset
+    return mask
+
+
+def _pairs(day, deployments, releases, advisories, exposures, freezes, forecast):
+    freeze_dates: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    for row in freezes:
+        if row["until"] >= day and row["from"] <= day + _WEEK:
+            freeze_dates[row["deployment_id"]].append((row["from"], row["until"]))
+    eligible = []
+    for row in deployments:
+        name = row["deployment_id"]
+        dates = freeze_dates[name]
+        available = _availability(day, row, dates, forecast)
+        if not available:
+            continue
+        wait = _next_window(day, row["windows"], dates) if forecast else 1
+        eligible.append((row, available, wait))
+    packages = {_package(item) for row, _, _ in eligible for item in row["packages"]}
     release_rows: dict[_Package, list[str]] = defaultdict(list)
     advisory_rows: dict[_Package, list[dict]] = defaultdict(list)
     for row in releases:
@@ -164,10 +198,10 @@ def _pairs(day, deployments, releases, advisories, exposures, freezes, include_s
     catalogs = {
         package: _catalog(day, package[0], versions, advisory_rows[package])
         for package, versions in release_rows.items()
-        if include_safe or package in advisory_rows
+        if forecast or package in advisory_rows
     }
     pairs: dict[_PairKey, _Pair] = {}
-    for deployment in eligible:
+    for deployment, available, wait in eligible:
         for item in deployment["packages"]:
             package = _package(item)
             catalog = catalogs.get(package)
@@ -176,7 +210,14 @@ def _pairs(day, deployments, releases, advisories, exposures, freezes, include_s
             first = bisect_right(catalog.keys, version_key(package[0], item["version"]))
             if first < len(catalog.versions):
                 key = deployment["deployment_id"], *package
-                pairs[key] = _Pair(deployment["criticality"], catalog, first, {})
+                pairs[key] = _Pair(
+                    deployment["criticality"],
+                    catalog,
+                    first,
+                    {},
+                    next_window=wait,
+                    available=available,
+                )
     for row in exposures:
         key = row["deployment_id"], row.get("ecosystem", "plain"), row["package"]
         pair = pairs.get(key)
@@ -189,7 +230,9 @@ def _pairs(day, deployments, releases, advisories, exposures, freezes, include_s
         for key, pair in pairs.items()
         if pair.open_mask & ~pair.catalog.always_covered[pair.first]
     }
-    return repairable, pairs
+    current = {key: pair for key, pair in repairable.items() if pair.available & 1}
+    inventory = {key: pair for key, pair in pairs.items() if pair.available & 1}
+    return current, inventory, repairable
 
 
 def _baseline_rank(pick: _Choice):
@@ -282,7 +325,7 @@ def _projected_loss(day, daily_weight, fix_by, duration):
     return daily_weight * (duration + 4 * late) + today * duration
 
 
-def _options(day, key, pair, duration):
+def _options(day, key, pair, duration, risk_scale=1, unflagged_scale=1):
     catalog = pair.catalog
     events = [0] * (len(catalog.versions) + 1)
     current_risk = 0
@@ -294,6 +337,13 @@ def _options(day, key, pair, duration):
             )
         else:
             loss = _projected_loss(day, advisory.daily_weight, fix_by, duration)
+        scale = (
+            unflagged_scale
+            if advisory.daily_weight == advisory.severity
+            else risk_scale
+        )
+        loss *= scale
+        if fix_by is not None:
             current_risk += loss
         for start, end in zip(advisory.starts, advisory.ends):
             events[start] += loss
@@ -342,23 +392,34 @@ def _select_groups(slots, groups):
     return list(selected.values())
 
 
-def _optimized_choices(day, slots, pairs):
-    work = sum(
+def _work_for(pairs):
+    return sum(
         len(pair.catalog.versions)
         - pair.first
         + len(pair.catalog.advisories)
         + pair.catalog.events
         for pair in pairs.values()
     )
-    if work > _WORK_BUDGET:
-        return None
-    package_stock = {key[1:] for key in pairs if key[1] != "plain"}
-    demand = len(package_stock) + sum(key[1] == "plain" for key in pairs)
-    duration = max(1, (demand - 1) // slots + 1)
+
+
+def _candidate_groups(day, pairs, duration, forecasts=None, incidence=(0, 0)):
+    flagged, advisory_days = incidence
+    risk_scale = 2 * advisory_days if flagged else 1
     groups: dict[_Group, list[_Choice]] = defaultdict(list)
     for key, pair in pairs.items():
+        multiplier = 1
+        if forecasts is not None:
+            delay = forecasts.get(key, _WEEK) if forecasts else pair.next_window
+            multiplier = min(_WEEK, delay) + duration - 1
+        # Expected escalation is proportional to the observed daily flag rate.
+        # The (delay - 1) / 2 term averages elapsed time before the repair.
+        extra = 9 * min(risk_scale, flagged * (multiplier - 1))
         options = (
-            pick for pick in _options(day, key, pair, duration) if pick.benefit > 0
+            _Choice(pick.pair, pick.target, pick.benefit * multiplier)
+            for pick in _options(
+                day, key, pair, duration, risk_scale, risk_scale + extra
+            )
+            if pick.benefit > 0
         )
         if key[1] == "plain":
             pick = max(
@@ -371,7 +432,129 @@ def _optimized_choices(day, slots, pairs):
         else:
             for pick in options:
                 groups[pick.group()].append(pick)
+    return groups
+
+
+def _schedule_future(slots, future, groups, selected=()):
+    scheduled = set(selected)
+    departures: dict[_PairKey, tuple[int, _Choice]] = {}
+    for offset in range(1, _WEEK + 1):
+        active = {}
+        for group, picks in groups.items():
+            available = [
+                pick
+                for pick in picks
+                if pick.pair not in scheduled
+                and future[pick.pair].available & (1 << offset)
+            ]
+            if available:
+                active[group] = available
+        for pick in _select_groups(slots, active):
+            scheduled.add(pick.pair)
+            departures[pick.pair] = offset, pick
+    return departures
+
+
+def _repack_groups(groups, paid):
+    selected: dict[_PairKey, _Choice] = {}
+    for group in sorted(paid, key=_group_order):
+        for pick in groups[group]:
+            current = selected.get(pick.pair)
+            if current is None or pick.benefit > current.benefit:
+                selected[pick.pair] = pick
+    return selected
+
+
+def _marginal(picks, selected):
+    gain = 0
+    for pick in picks:
+        current = selected.get(pick.pair)
+        gain += max(0, pick.benefit - (current.benefit if current else 0))
+    return gain
+
+
+def _rollout_swap(slots, future, future_groups, groups, choices):
+    """Price a current group swap against the resulting one-week schedule."""
+    paid = {pick.group() for pick in choices}
+    if len(paid) != slots:
+        return choices
+    schedule_work = max(
+        1, sum(len(picks) + 1 for picks in future_groups.values()) * _WEEK
+    )
+    trial_limit = _ROLLOUT_BUDGET // schedule_work - 1
+    if trial_limit <= 0:
+        return choices
+
+    # Use one loss scale for all dates rather than comparing current
+    # urgency-weighted choices to the forecast's unweighted choices.
+    gains = {
+        (pick.pair, pick.target): pick.benefit
+        for picks in future_groups.values()
+        for pick in picks
+    }
+
+    def weekly_gain(today):
+        today_gain = sum(
+            (_WEEK + 1) * gains.get((pick.pair, pick.target), 0)
+            for pick in today.values()
+        )
+        departure_gain = sum(
+            (_WEEK + 1 - offset) * pick.benefit
+            for offset, pick in _schedule_future(
+                slots, future, future_groups, today
+            ).values()
+        )
+        return today_gain + departure_gain
+
+    selected = {pick.pair: pick for pick in choices}
+    merit: dict[_Group, int] = defaultdict(int)
+    for pick in choices:
+        merit[pick.group()] += pick.benefit
+    removals = sorted(paid, key=lambda group: (merit[group], _group_order(group)))[:2]
+    additions = sorted(
+        groups.keys() - paid,
+        key=lambda group: (-_marginal(groups[group], selected), _group_order(group)),
+    )[:4]
+    best, score = selected, weekly_gain(selected)
+    swaps = [(remove, add) for add in additions for remove in removals]
+    for remove, add in swaps[:trial_limit]:
+        trial = _repack_groups(groups, (paid - {remove}) | {add})
+        value = weekly_gain(trial)
+        if value > score:
+            best, score = trial, value
+    return list(best.values())
+
+
+def _observed_exploits(day, advisories):
+    flagged = 0
+    advisory_days = 0
+    for row in advisories:
+        exploited = row["exploited_day"]
+        flagged += exploited is not None
+        last_day = day if exploited is None else exploited
+        advisory_days += max(1, last_day - row["published_day"])
+    return flagged, advisory_days
+
+
+def _optimized_choices(day, slots, pairs, future, advisories):
+    if _work_for(pairs) > _WORK_BUDGET:
+        return None
+    package_stock = {key[1:] for key in pairs if key[1] != "plain"}
+    demand = len(package_stock) + sum(key[1] == "plain" for key in pairs)
+    duration = max(1, (demand - 1) // slots + 1)
+    forecast_work = _work_for(future) * _WEEK
+    future_groups = {}
+    if forecast_work <= _LOOKAHEAD_BUDGET:
+        future_groups = _candidate_groups(day, future, duration)
+    forecasts = {
+        key: offset
+        for key, (offset, _) in _schedule_future(slots, future, future_groups).items()
+    }
+    incidence = _observed_exploits(day, advisories)
+    groups = _candidate_groups(day, pairs, duration, forecasts, incidence)
     choices = _select_groups(slots, groups)
+    if future_groups and forecast_work <= _ROLLOUT_BUDGET:
+        choices = _rollout_swap(slots, future, future_groups, groups, choices)
     if len({pick.group() for pick in choices}) < slots and len(choices) < len(pairs):
         choices = _baseline(day, slots, pairs, choices, reuse_at_capacity=False)
     return choices
@@ -451,10 +634,12 @@ def choose_upgrades(
     optimized = policy == "optimized"
     if not slots or (not exposures and not optimized):
         return []
-    pairs, inventory = _pairs(
+    pairs, inventory, future = _pairs(
         day, deployments, releases, advisories, exposures, freezes, optimized
     )
-    choices = _optimized_choices(day, slots, pairs) if optimized else None
+    choices = (
+        _optimized_choices(day, slots, pairs, future, advisories) if optimized else None
+    )
     if choices is not None:
         _add_safe_members(choices, inventory)
         _add_spare_groups(choices, inventory, pairs, slots)
