@@ -2,8 +2,10 @@
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from heapq import heapify, heappop, heappush
+from itertools import accumulate
 
 from dependency_solver import Deployment, ReleaseCatalog, available_on
 from versioning import version_key
@@ -733,7 +735,12 @@ class _DeploymentPlans:
         )
 
     def complete(
-        self, key: _PairKey, targets, *, cheapest=False
+        self,
+        key: _PairKey,
+        targets,
+        *,
+        cheapest=False,
+        target_loss: Callable[[_Package, int], int] | None = None,
     ) -> dict[_Package, int] | None:
         if self.choice(key) is not None:
             return None
@@ -770,6 +777,7 @@ class _DeploymentPlans:
             eligible,
             remaining,
             cheapest,
+            deployment if target_loss is not None else None,
             tuple(
                 sorted(
                     (name, target)
@@ -788,6 +796,7 @@ class _DeploymentPlans:
                 cheapest=cheapest,
                 minimum_cost=lambda name: int(name not in self.paid_packages),
                 visit=visit if cheapest else None,
+                target_loss=target_loss,
             )
         return self.completions[identity]
 
@@ -966,8 +975,43 @@ def _walk_dependencies(day, pairs, plan):
     return plan.choices
 
 
-def _propose_bundle(day, pick, plan, pairs):
-    bundle = plan.complete(pick.pair, (pick.target,), cheapest=True)
+def _support_losses(day, pair):
+    events = [0] * (len(pair.catalog.versions) + 1)
+    for advisory in pair.catalog.advisories.values():
+        if pair.open_mask & advisory.bit:
+            continue
+        weight = _projected_loss(
+            day,
+            advisory.daily_weight,
+            _fix_by(day, advisory.severity),
+            1,
+            pair.next_window,
+        )
+        for start, end in zip(advisory.starts, advisory.ends):
+            events[start] += weight
+            events[end] -= weight
+    return tuple(accumulate(events))
+
+
+def _propose_bundle(day, pick, plan, pairs, inventory, support_losses):
+    def target_loss(package, target):
+        key = pick.pair[0], *package
+        if key not in support_losses:
+            pair = inventory[key]
+            projection_work = (
+                len(pair.catalog.versions)
+                + len(pair.catalog.advisories)
+                + pair.catalog.events
+            )
+            if projection_work > plan.proposal_work:
+                return 0
+            plan.proposal_work -= projection_work
+            support_losses[key] = _support_losses(day, pair)
+        return support_losses[key][target]
+
+    bundle = plan.complete(
+        pick.pair, (pick.target,), cheapest=True, target_loss=target_loss
+    )
     if (
         bundle is not None
         or pick.pair not in pairs
@@ -985,7 +1029,9 @@ def _propose_bundle(day, pick, plan, pairs):
         key=lambda option: (-option.benefit, -option.target),
     )
     for option in options[:_ALTERNATE_TARGETS]:
-        bundle = plan.complete(pick.pair, (option.target,), cheapest=True)
+        bundle = plan.complete(
+            pick.pair, (option.target,), cheapest=True, target_loss=target_loss
+        )
         if bundle is not None:
             return bundle
     return None
@@ -998,10 +1044,13 @@ def _complete_dependencies(day, slots, deployments, catalog, pairs, inventory, p
             plan.add(pick)
         if not plan.legal():
             plan = _DeploymentPlans(slots, deployments, catalog)
+            support_losses = {}
             for pick in sorted(picks, key=lambda row: (-row.benefit, row.pair)):
                 if plan.choice(pick.pair) is not None:
                     continue
-                bundle = _propose_bundle(day, pick, plan, pairs)
+                bundle = _propose_bundle(
+                    day, pick, plan, pairs, inventory, support_losses
+                )
                 if bundle is not None:
                     for package, target in bundle.items():
                         plan.add(_Choice((pick.pair[0], *package), target))

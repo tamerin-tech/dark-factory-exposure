@@ -245,12 +245,15 @@ class Deployment:
         cheapest: bool = False,
         minimum_cost: Callable[[Package], int] | None = None,
         visit: Callable[[], bool] | None = None,
+        target_loss: Callable[[Package, int], int] | None = None,
     ) -> Plan | None:
         """Return a legal addition that upgrades the specified root package.
 
         Every violated requirement has a fixed upgraded endpoint. Any legal
         extension must modify the other endpoint, so only those targets need
         to be searched. Previously chosen upgrades are fixed across the search.
+        Proposal checks can stop through ``visit`` and keep the best legal
+        candidate found so far. ``target_loss`` orders otherwise viable repairs.
         """
         if package in existing:
             return None
@@ -303,7 +306,10 @@ class Deployment:
                 best_rank is not None and lower_bound >= best_rank
             ):
                 return False
-            for repaired, target in self._repairs(plan, *first):
+            repairs = self._repairs(plan, *first)
+            if target_loss is not None:
+                repairs = sorted(repairs, key=lambda row: target_loss(*row))
+            for repaired, target in repairs:
                 plan[repaired] = added[repaired] = target
                 stop = search(cost + price(repaired, target))
                 del plan[repaired], added[repaired]
