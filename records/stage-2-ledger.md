@@ -115,7 +115,7 @@ All O1 rows outside the table are **unchanged**. The closed Stage 1 service and 
 | H2.12 | H1.12 | Lead + Examiner | verification/s1/ to s4/: Examiner's. records/: Lead's. Leave README.md, FACTORY.md, LICENSE and mandates/ unchanged. | Verify change boundaries and preserve the Stage 1 service tree hash. |
 | H2.13 | H1.13 | Specialist + Lead | objective rounds run to two thirds of each timebox, no earlier stop | Keep preregistrations, score/loss breakdown, per-input diagnoses, parity and real HTTP confirmation. Apply legal/timely, no-below-baseline, strict majority and lower total loss criteria. Preserve the timed pin. |
 | H2.14 | H1.14 | Lead + Examiner | A stage closes when Examiner has ACCEPTED one revision on a fresh clone and you post STAGE CLOSED rev <full sha> with its record in records/. | Use the exact gate, score report, ledger coverage, gaps and tree IDs. |
-| H2.15 | New dashboard | Specialist + Examiner | visible focus, a visible sign while data loads, a way back from every error | Exercise keyboard-only flow, loading, retained stale data with retry, superseded responses, filter counts, contextual number labels and due dates, responsive appearance, dark mode and reduced motion. |
+| H2.15 | New dashboard | Specialist + Examiner | visible focus, a visible sign while data loads, a way back from every error | Exercise keyboard-only flow and visible focus, loading with retained data, responses superseded by new inputs, and stale data marked with a retry. Check the note before data, individual figure explanations, period and read time, filter counts, due-day timing, and a hidden-by-default token with a show control. Review screenshots for responsiveness, contrast and overflow, and check dark mode and reduced motion. |
 
 ## Work split
 
@@ -127,3 +127,7 @@ All O1 rows outside the table are **unchanged**. The closed Stage 1 service and 
 - W2.6 Lead owns `records/`, the ledger, verdicts and closure.
 
 After the pure opening copy, producers work on disjoint paths. Builder merges the Specialist branch into Builder, runs the integrated checks and merges that revision into `main`. Verification and records merge separately under the task's lock.
+
+## Audit
+
+Examiner reviewed all Stage 2 and carry-forward rows in `verification/s2/ledger-audit.md` at `b5e517ef01564449cbd7c8b4f02e3ec01165a6cf`. Under O2.039 and O2.064 the baseline continues its exposure walk after slot cost reaches capacity, because later upgrades can share an existing slot. For O2.047, prove byte-exact status and body replay of legacy successes and refusals after rotation and accepted-day advance. Fresh operations on the imported state use Stage 2 schemas. Apply the O1.073–O1.076 replay and durability checks to the keyed yanks and freezes in O2.042 and O2.045. Compare quality using Ruff 0.15.7 and mypy 1.19.1 and retain observations from newer tools.
