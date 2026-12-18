@@ -48,6 +48,59 @@ def probe(label, check):
     return 0
 
 
+def full_service_checks(image):
+    def isolated(label, check):
+        def run():
+            with service(image, "optimized") as (name, port, http):
+                check(http, lambda: hard_restart(name, port, http))
+                check_logs(name)
+
+        return probe(label, run)
+
+    failures = isolated(
+        "Stage 1 plain maximum capacity", lambda http, _: s1.capacity(http)
+    )
+    failures += isolated(
+        "Stage 2 grouped maximum capacity",
+        lambda http, _: s2.max_grouped_concurrency(http),
+    )
+    failures += isolated("revised knowledge and byte-exact native recovery", native)
+
+    with service(image, "optimized") as (name, port, http):
+        try:
+            active = populate(http)
+            archive = snapshot(http)
+        except Exception as exc:
+            print(s1.redacted(f"FAIL populate full Stage 4 fleet: {exc}"), flush=True)
+            return failures + 1
+
+        def check_policy(policy, client, identity, service_port):
+            result = probe(
+                f"{policy} 50-way dense plans",
+                lambda: dependency_waves(client, active, policy),
+            )
+            result += probe(
+                f"{policy} full-fleet revised history",
+                lambda: mature_revision(
+                    client, active, lambda: hard_restart(identity, service_port, client)
+                ),
+            )
+            result += probe(
+                f"{policy} full-fleet log hygiene", lambda: check_logs(identity)
+            )
+            return result
+
+        with service(image, "baseline") as (base, base_port, target):
+            import_failure = probe(
+                "full-fleet baseline snapshot import", lambda: restore(target, archive)
+            )
+            failures += import_failure or check_policy(
+                "baseline", target, base, base_port
+            )
+        failures += check_policy("optimized", http, name, port)
+    return failures
+
+
 def carried(stage1, stage2, stage3, image, full, screenshots=None):
     failures = 0
     with service(image, "optimized") as (name, port, http):
@@ -58,7 +111,7 @@ def carried(stage1, stage2, stage3, image, full, screenshots=None):
         inherited = tuple(
             group
             for group in (s1.FULL if full else s1.SMOKE)
-            if group is not s1.state_transfer
+            if group not in (s1.state_transfer, s1.capacity)
         )
         failures += s1.run_groups(http, inherited)
         failures += s1.run_groups(http, (*s2.GROUPS, *STAGE3_GROUPS, *plans.GROUPS))
@@ -77,34 +130,6 @@ def carried(stage1, stage2, stage3, image, full, screenshots=None):
 
             failures += probe(label, transfer)
 
-        if full:
-            failures += probe(
-                "Stage 2 grouped maximum capacity",
-                lambda: s2.max_grouped_concurrency(http),
-            )
-            failures += probe(
-                "revised knowledge and byte-exact native recovery",
-                lambda: native(http, restart),
-            )
-
-            def full_capacity():
-                active = populate(http)
-                archive = snapshot(http)
-                with service(image, "baseline") as (base, base_port, baseline):
-                    restore(baseline, archive)
-                    dependency_waves(baseline, active, "baseline")
-                    mature_revision(
-                        baseline,
-                        active,
-                        lambda: hard_restart(base, base_port, baseline),
-                    )
-                    check_logs(base)
-                dependency_waves(http, active, "optimized")
-                mature_revision(http, active, restart)
-
-            failures += probe(
-                "both policies at full fleet and 50-way capacity", full_capacity
-            )
         if screenshots is not None:
             endpoint = f"http://{http.hostname}:{http.port}"
             for key, browser in (
@@ -126,6 +151,8 @@ def carried(stage1, stage2, stage3, image, full, screenshots=None):
             lambda: s2.grouped_baseline(http, check_baseline=True),
         )
         failures += probe("baseline runtime log hygiene", lambda: check_logs(name))
+    if full:
+        failures += full_service_checks(image)
     return int(bool(failures))
 
 

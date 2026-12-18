@@ -8,15 +8,27 @@ from probes import ACCEPT, s1, s2, release, requirement
 from recovery import restore, snapshot
 
 
-def simultaneous_requests(http, method, path, who, body=s1.MISSING, *, key=None):
+def parallel_wave(call):
     barrier = Barrier(50)
 
-    def request(_index):
+    def request(index):
         barrier.wait(timeout=5)
-        return s2.raw(http, method, path, who, body, key=key, with_timing=True)
+        return call(index)
 
     with ThreadPoolExecutor(max_workers=50) as pool:
-        responses = list(pool.map(request, range(50)))
+        return list(pool.map(request, range(50)))
+
+
+def simultaneous_requests(http, method, path, who, body=s1.MISSING, *, key=None):
+    def request(_):
+        try:
+            return s2.raw(http, method, path, who, body, key=key, with_timing=True)
+        except TimeoutError as exc:
+            raise AssertionError(
+                f"{method} {path}: timed out at the 0.5 s margin"
+            ) from exc
+
+    responses = parallel_wave(request)
     first = responses[0][:2]
     s1.require(
         all(reply[:2] == first for reply in responses),
@@ -78,7 +90,8 @@ def mature_revision(http, active, restart):
     )
     s1.equal(copies[0], 201, "concurrent acceptances all replay one commit")
     old = [s2.installed(package, "0!1.0", "heron") for package in active]
-    s2.scan(http, "D1", old, 170)
+    for index in range(1, 52):
+        s2.scan(http, f"D{index}", old, 170)
     s2.plan(http, 178, 0)
     corrected = {
         "day": 164,
@@ -178,3 +191,56 @@ def mature_revision(http, active, restart):
             s2.raw(http, "POST", target, who, body, key=key) == expected,
             "full-fleet response changed after hard restart",
         )
+
+    def distinct(index):
+        deployment = f"D{index + 2}"
+        path = f"/deployments/{deployment}/scans"
+        try:
+            reply = s2.raw(
+                http,
+                "POST",
+                path,
+                "scanner",
+                corrected,
+                key=f"late-{deployment}",
+                with_timing=True,
+            )
+        except TimeoutError as exc:
+            raise AssertionError(
+                f"{path}: distinct late scan timed out at the 0.5 s margin"
+            ) from exc
+        s1.equal(reply[0], 200, "distinct late scan")
+        s1.named(
+            json.loads(reply[1]),
+            {
+                "deployment": {
+                    "deployment_id": deployment,
+                    "last_scan_day": 170,
+                    "packages": old,
+                }
+            },
+            "late scan retains last inventory",
+        )
+        return reply[2]
+
+    peak = max(parallel_wave(distinct))
+    print(
+        f"PASS 50 distinct late scans affecting 600 exposures each; peak {peak:.3f}s",
+        flush=True,
+    )
+    s1.require(
+        s2.raw(http, "GET", stale_view, "ops") == earlier,
+        "distinct late scans changed the original knowledge window",
+    )
+    count = coverage - 51 * one_deployment
+    url = s1.query(s1.SUMMARY, as_of=165, known=178)
+    s1.good(
+        http.get(url, "ops"),
+        200,
+        "all distinct late scans revise the past",
+        {
+            "open_exposures": count,
+            "overdue": count,
+            "risk": 249 * old_deploy_risk,
+        },
+    )
