@@ -1032,13 +1032,14 @@ def _walk_dependencies(day, pairs, plan):
 
 def _support_losses(day, pair):
     events = [0] * (len(pair.catalog.versions) + 1)
-    for advisory in pair.catalog.advisories.values():
-        if (pair.open_mask | pair.accepted_mask) & advisory.bit:
+    for advisory_id, advisory in pair.catalog.advisories.items():
+        if pair.accepted_mask & advisory.bit:
             continue
+        due = pair.exposures.get(advisory_id)
         weight = _projected_loss(
             day,
             advisory.daily_weight,
-            _fix_by(day, advisory.severity),
+            _fix_by(day, advisory.severity) if due is None else due,
             1,
             pair.next_window,
         )

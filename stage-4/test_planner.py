@@ -586,6 +586,25 @@ def inventory_row(name, packages, ecosystem="plain"):
 
 
 class DependencyPlannerTest(unittest.TestCase):
+    def test_support_target_keeps_the_cost_of_owed_exposures(self):
+        deployments = [deployment("d", "1.0.0")]
+        releases = [release(version) for version in ("1.0.0", "2.0.0", "3.0.0")]
+        advisories = [advisory("a", [(None, "3.0.0")])]
+        row = exposure("d", "a", fix_by=10)
+        _, inventory, _ = planner._pairs(
+            14, deployments, releases, advisories, [row], (), True
+        )
+        pair = inventory["d", "plain", "libz"]
+        losses = planner._support_losses(14, pair)
+        self.assertEqual(losses[1:3], (350, 0))
+
+        row["accepted_until"] = 14
+        _, inventory, _ = planner._pairs(
+            14, deployments, releases, advisories, [row], (), True
+        )
+        pair = inventory["d", "plain", "libz"]
+        self.assertEqual(planner._support_losses(14, pair)[1:3], (0, 0))
+
     def test_rank_cache_shares_matches_after_a_distinct_accepted_exposure(self):
         deployments = [deployment(dep, "1.0.0") for dep in ("a", "b", "c")]
         advisories = [advisory(name, [(None, "2.0.0")]) for name in ("a1", "a2")]
