@@ -409,6 +409,23 @@ class PlannerTest(unittest.TestCase):
         self.assertEqual(planner._projected_loss(10, 100, 10, 2, 2), 800)
         self.assertEqual(planner._projected_loss(10, 100, 10, 2, 4), 1000)
 
+    def test_repair_cost_counts_owed_days_until_the_next_feasible_window(self):
+        deployments = [deployment("d", "1.0.0", windows=(0,))]
+        releases = [release("1.0.0"), release("2.0.0")]
+        advisories = [advisory("a", [(None, "2.0.0")])]
+        pairs, _, _ = planner._pairs(
+            0,
+            deployments,
+            releases,
+            advisories,
+            [exposure("d", "a", fix_by=2)],
+            (),
+            True,
+        )
+        key = "d", "plain", "libz"
+        groups = planner._candidate_groups(0, pairs, 3, forecasts={key: 1})
+        self.assertEqual(groups["plain", "libz", 1, "d"][0].benefit, 70 * (3 + 4 * 5))
+
     def test_exploit_incidence_uses_time_at_risk_in_each_age_band(self):
         observations = [
             {"published_day": 0, "exploited_day": 2},
