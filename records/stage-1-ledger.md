@@ -121,3 +121,7 @@ Lead merges the ledger. Specialist delivers a component commit to Builder. Build
 ## Audit
 
 Examiner reviewed all 80 spec rows and 15 house rows in `verification/s1/ledger-audit.md` at `f6ee94080aa43bc7b2de581e499a83e3d367711d`. H1.13 now specifies the promotion evidence. For O1.028, the exact `404 not_found` applies to unknown IDs; unserved methods and paths need a client error in the contract envelope. For O1.029 and O1.073, use a failure after token, permission, path, body and key validation to prove replay of a refusal. Test validation precedence independently.
+
+### Spare-slot upgrades
+
+Under O1.006–007 and O1.064, §1 rule 3 sets the conditions for an individual upgrade and rule 4 checks whether an underfilled plan can add a closing upgrade. Once all currently closable pairs are covered, a remaining slot may be used for a preventive upgrade that satisfies rule 3. This reading agrees with the independent oracle and the supplied simulator's `World.plan`. O1.079 keeps the selectable baseline faithful to §14. Any preventive candidate goes through H1.13 and H1.15 before promotion.
