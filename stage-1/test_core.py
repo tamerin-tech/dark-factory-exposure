@@ -1,5 +1,6 @@
 """Tests for Stage 1 HTTP behavior and durable state transfer."""
 
+import base64
 import http.client
 import json
 import secrets
@@ -7,6 +8,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
@@ -316,8 +318,9 @@ class CoreTest(unittest.TestCase):
             {"day": 7, "role": "scanner", "token": old_bearer},
         )
         _, snapshot = self.service.ask("/_test/export")
+        snapshot_state = zlib.decompress(base64.b64decode(snapshot["state"]))
         self.assertFalse(
-            self.bearers["feed"] in json.dumps(snapshot),
+            self.bearers["feed"].encode() in snapshot_state,
             "The export contains a raw bearer token.",
         )
         self.service.close()

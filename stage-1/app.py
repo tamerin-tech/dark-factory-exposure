@@ -1,6 +1,5 @@
 """HTTP entry point for the Stage 1 exposure API."""
 
-import json
 import os
 import re
 import sys
@@ -301,7 +300,7 @@ class ExposureHandler(BaseHTTPRequestHandler):
                     "idempotency_key_reuse",
                     "This key was already used with a different request.",
                 )
-            return completed["status"], json.loads(completed["body"])
+            return completed["status"], completed["body"].encode("utf-8")
 
         db.execute("SAVEPOINT operation")
         try:
@@ -320,11 +319,12 @@ class ExposureHandler(BaseHTTPRequestHandler):
             db.execute("ROLLBACK TO operation")
             status, response = error.status, error.body
         db.execute("RELEASE operation")
+        response_json = json_text(response)
         db.execute(
             "INSERT INTO responses VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (*identity, path, request_fingerprint, status, json_text(response)),
+            (*identity, path, request_fingerprint, status, response_json),
         )
-        return status, response
+        return status, response_json.encode("utf-8")
 
 
 def main():

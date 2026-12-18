@@ -854,33 +854,33 @@ def plan(db, body, _resource, policy):
 
 
 def planner_exposures(db, day, package_lists, advisories):
-    versions = {
-        deployment_id: {row["package"]: row["version"] for row in packages}
-        for deployment_id, packages in package_lists.items()
-    }
     advisory_facts = {
         row["advisory_id"]: (row["package"], row["exploited_day"] is not None)
         for row in advisories
     }
     parse_day = cache(int)
-    cursor = db.execute(
-        "SELECT deployment_id, advisory_id, opened_day, fix_by FROM open_exposures"
-    )
+    cursor = db.cursor()
     cursor.row_factory = None
     rows = []
-    for deployment_id, advisory_id, opened_day, fix_by in cursor:
-        package, exploited = advisory_facts[advisory_id]
-        due = parse_day(fix_by)
-        rows.append(
-            {
-                "deployment_id": deployment_id,
-                "advisory_id": advisory_id,
-                "package": package,
-                "version": versions[deployment_id][package],
-                "opened_day": parse_day(opened_day),
-                "fix_by": due,
-                "exploited": exploited,
-                "overdue": day > due,
-            }
+    for deployment_id, packages in package_lists.items():
+        versions = {row["package"]: row["version"] for row in packages}
+        cursor.execute(
+            "SELECT advisory_id, opened_day, fix_by FROM open_exposures WHERE deployment_id = ?",
+            (deployment_id,),
         )
+        for advisory_id, opened_day, fix_by in cursor:
+            package, exploited = advisory_facts[advisory_id]
+            due = parse_day(fix_by)
+            rows.append(
+                {
+                    "deployment_id": deployment_id,
+                    "advisory_id": advisory_id,
+                    "package": package,
+                    "version": versions[package],
+                    "opened_day": parse_day(opened_day),
+                    "fix_by": due,
+                    "exploited": exploited,
+                    "overdue": day > due,
+                }
+            )
     return rows
