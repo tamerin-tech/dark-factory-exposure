@@ -76,4 +76,4 @@ Each fault ran after acceptance in a separate copy of the exact Stage 2 tree. Th
 | Make the freeze's final day exclusive | The plan upgraded D3 on its final frozen day. | 8/8 | 12/12 |
 | Render 49 exposure rows rather than 50 | The visible exposure list failed the exact row count. | 8/8 | 12/12 |
 
-The independent checks caught 4/4. The supplied checks caught 1/4, with both misses for the caught mutation in suite 2. [Fault evidence](/srv/df/c/band-work/scratch/examiner/s2-fault-afb5aeb.log)
+The independent checks caught 4/4. The supplied checks caught 1/4. Two suite 2 tests detected the heron comparison fault. [Fault evidence](/srv/df/c/band-work/scratch/examiner/s2-fault-afb5aeb.log)
