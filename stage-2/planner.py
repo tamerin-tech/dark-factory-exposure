@@ -24,12 +24,26 @@ class _Advisory:
     bit: int
     starts: tuple[int, ...]
     ends: tuple[int, ...]
+    published: int
 
     def first_clear(self, first: int) -> int:
         interval = bisect_right(self.starts, first) - 1
         if interval >= 0 and first < self.ends[interval]:
             return self.ends[interval]
         return first
+
+
+@dataclass(frozen=True, slots=True)
+class _Incidence:
+    scale: int
+    early_flags: int
+    late_flags: int
+    boundary: int = 0
+
+    def risk_scale(self, age, delay):
+        midpoint = age + (delay - 1) // 2
+        observed = self.early_flags if midpoint < self.boundary else self.late_flags
+        return self.scale + 9 * min(self.scale, observed * (delay - 1))
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,7 +128,9 @@ def _catalog(day, ecosystem, releases, advisories):
             10 if exploited_day is not None and exploited_day <= day else 1
         )
         bit = 1 << index
-        entries[row["advisory_id"]] = _Advisory(severity, weight, bit, starts, ends)
+        entries[row["advisory_id"]] = _Advisory(
+            severity, weight, bit, starts, ends, row["published_day"]
+        )
         for start, end in zip(starts, ends):
             toggles[start] ^= bit
             toggles[end] ^= bit
@@ -325,7 +341,7 @@ def _projected_loss(day, daily_weight, fix_by, duration):
     return daily_weight * (duration + 4 * late) + today * duration
 
 
-def _options(day, key, pair, duration, risk_scale=1, unflagged_scale=1):
+def _options(day, key, pair, duration, delay, incidence):
     catalog = pair.catalog
     events = [0] * (len(catalog.versions) + 1)
     current_risk = 0
@@ -337,12 +353,11 @@ def _options(day, key, pair, duration, risk_scale=1, unflagged_scale=1):
             )
         else:
             loss = _projected_loss(day, advisory.daily_weight, fix_by, duration)
-        scale = (
-            unflagged_scale
-            if advisory.daily_weight == advisory.severity
-            else risk_scale
-        )
-        loss *= scale
+        if incidence is not None:
+            scale = incidence.scale
+            if advisory.daily_weight == advisory.severity:
+                scale = incidence.risk_scale(day - advisory.published, delay)
+            loss *= scale
         if fix_by is not None:
             current_risk += loss
         for start, end in zip(advisory.starts, advisory.ends):
@@ -402,23 +417,16 @@ def _work_for(pairs):
     )
 
 
-def _candidate_groups(day, pairs, duration, forecasts=None, incidence=(0, 0)):
-    flagged, advisory_days = incidence
-    risk_scale = 2 * advisory_days if flagged else 1
+def _candidate_groups(day, pairs, duration, forecasts=None, incidence=None):
     groups: dict[_Group, list[_Choice]] = defaultdict(list)
     for key, pair in pairs.items():
         multiplier = 1
         if forecasts is not None:
             delay = forecasts.get(key, _WEEK) if forecasts else pair.next_window
             multiplier = min(_WEEK, delay) + duration - 1
-        # Expected escalation is proportional to the observed daily flag rate.
-        # The (delay - 1) / 2 term averages elapsed time before the repair.
-        extra = 9 * min(risk_scale, flagged * (multiplier - 1))
         options = (
             _Choice(pick.pair, pick.target, pick.benefit * multiplier)
-            for pick in _options(
-                day, key, pair, duration, risk_scale, risk_scale + extra
-            )
+            for pick in _options(day, key, pair, duration, multiplier, incidence)
             if pick.benefit > 0
         )
         if key[1] == "plain":
@@ -526,14 +534,33 @@ def _rollout_swap(slots, future, future_groups, groups, choices):
 
 
 def _observed_exploits(day, advisories):
-    flagged = 0
-    advisory_days = 0
+    observed = []
+    flagged_ages = []
     for row in advisories:
         exploited = row["exploited_day"]
-        flagged += exploited is not None
         last_day = day if exploited is None else exploited
-        advisory_days += max(1, last_day - row["published_day"])
-    return flagged, advisory_days
+        days = max(1, last_day - row["published_day"])
+        observed.append(days)
+        if exploited is not None:
+            flagged_ages.append(days)
+    if not flagged_ages:
+        return None
+
+    # Estimate flags per advisory-day within age bands, using exposed time
+    # from flagged and unflagged advisories as the denominator.
+    boundary = sorted(flagged_ages)[len(flagged_ages) // 2]
+    early_days = sum(min(days, boundary - 1) for days in observed)
+    late_days = sum(max(0, days - boundary + 1) for days in observed)
+    if not early_days or not late_days:
+        return _Incidence(2 * sum(observed), 0, len(flagged_ages))
+    early_flags = sum(age < boundary for age in flagged_ages)
+    late_flags = len(flagged_ages) - early_flags
+    return _Incidence(
+        2 * early_days * late_days,
+        early_flags * late_days,
+        late_flags * early_days,
+        boundary,
+    )
 
 
 def _optimized_choices(day, slots, pairs, future, advisories):
@@ -568,13 +595,14 @@ def _add_safe_members(choices, inventory):
             paid[ecosystem, package].append(target)
     for key, pair in inventory.items():
         package = key[1], key[2]
-        if key in selected or pair.open_mask or package not in paid:
+        if key in selected or package not in paid:
             continue
         target = max(
             (
                 index
                 for index in paid[package]
-                if index >= pair.first and not pair.catalog.covered[index]
+                if index >= pair.first
+                and not pair.catalog.covered[index] & ~pair.open_mask
             ),
             default=None,
         )

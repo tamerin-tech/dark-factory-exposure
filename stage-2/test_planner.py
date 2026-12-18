@@ -270,6 +270,36 @@ class PlannerTest(unittest.TestCase):
             [upgrade("repair", "2.0", ecosystem="heron")],
         )
 
+    def test_paid_group_can_preserve_an_existing_exposure(self):
+        advisories = [
+            advisory("fix", [(None, "2")], 90, ecosystem="heron"),
+            advisory("keep", [("2", None)], 10, ecosystem="heron"),
+            advisory("avoid-2", [("2", "2.5")], 40, ecosystem="heron"),
+        ]
+        scenario = {
+            "day": 0,
+            "slots": 1,
+            "deployments": [
+                deployment("repair", "1", ecosystem="heron"),
+                deployment("share", "2.5", ecosystem="heron"),
+            ],
+            "releases": [
+                release(version, ecosystem="heron") for version in ("1", "2", "3")
+            ],
+            "advisories": advisories,
+            "exposures": [
+                exposure("repair", "fix", "1", ecosystem="heron"),
+                exposure("share", "keep", "2.5", ecosystem="heron"),
+            ],
+        }
+        repaired = upgrade("repair", "3", ecosystem="heron")
+        self.assertEqual(
+            planner.choose_upgrades(**scenario),
+            [repaired, upgrade("share", "3", ecosystem="heron")],
+        )
+        advisories.append(advisory("avoid-3", [("3", None)], 5, ecosystem="heron"))
+        self.assertEqual(planner.choose_upgrades(**scenario), [repaired])
+
     def test_baseline_at_capacity_skips_exposures_without_paid_targets(self):
         deployments = [
             deployment("a", "1.0.0", ecosystem="heron"),
@@ -357,6 +387,17 @@ class PlannerTest(unittest.TestCase):
                 planner.choose_upgrades(**scenario),
                 [upgrade("a", "2.0.0", package="unflagged")],
             )
+
+    def test_exploit_incidence_uses_time_at_risk_in_each_age_band(self):
+        observations = [
+            {"published_day": 0, "exploited_day": 2},
+            {"published_day": 0, "exploited_day": 4},
+            {"published_day": 0, "exploited_day": None},
+            {"published_day": 8, "exploited_day": None},
+        ]
+        incidence = planner._observed_exploits(10, observations)
+        self.assertEqual(incidence.risk_scale(0, 3), 304)
+        self.assertEqual(incidence.risk_scale(5, 3), 340)
 
     def test_weekly_swap_prices_the_day_a_second_repair_can_move_to(self):
         scenario = {
