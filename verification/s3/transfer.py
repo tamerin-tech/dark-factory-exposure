@@ -5,6 +5,12 @@ from cases import requirement, s1, s2
 
 def import_stage1(original, current, *, restart=None):
     s2.migrate(original, current)
+    s1.good(
+        current.get(s1.query(s1.SUMMARY, as_of=0), "ops"),
+        200,
+        "Stage 1 reconstructs the pre-scan day",
+        {"day": 0, "open_exposures": 0, "risk": 0},
+    )
     # The Stage 1 format lacks ecosystem; its releases have no dependency edges.
     s1.named(
         s2.exposures(current, as_of=2),

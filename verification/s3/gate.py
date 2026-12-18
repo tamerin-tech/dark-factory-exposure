@@ -8,7 +8,7 @@ from time import monotonic
 
 from cases import GROUPS, historical_read, seed_history, s1, s2
 from browser_history import run_history_browser, sample
-from capacity import dense
+from capacity import dense, dependency_waves
 import dashboard as stage2_browser
 import plans
 from run_gate import check_logs, docker, service, sim_bearers, startup
@@ -38,12 +38,37 @@ def run_contract(image, image1, image2, full, screenshots=None):
         def restart():
             hard_restart(name, port, http)
 
+        def baseline_at_capacity(snapshot, active):
+            with service(image, "baseline") as (base_name, base_port, target):
+                s1.good(
+                    target.request("POST", s1.IMPORT, body=snapshot),
+                    204,
+                    "full-volume starting-policy import",
+                )
+                original = dependency_waves(target, active, "baseline")
+                hard_restart(base_name, base_port, target)
+                after = s2.raw(
+                    target,
+                    "POST",
+                    s1.PLAN,
+                    "ops",
+                    {"day": 2, "slots": 30},
+                    key="dense-dependency-plan",
+                )
+                s1.require(
+                    original == after,
+                    "baseline exact 9,000-upgrade response changed after restart",
+                )
+                check_logs(base_name)
+
         if full:
             for label, check in (
                 ("Stage 2 grouped full-volume regression", s2.max_grouped_concurrency),
                 (
                     "Stage 3 dense dependency and history capacity",
-                    lambda target: dense(target, restart=restart),
+                    lambda target: dense(
+                        target, restart=restart, compare_baseline=baseline_at_capacity
+                    ),
                 ),
                 (
                     "native historical recovery",
