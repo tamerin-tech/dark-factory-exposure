@@ -63,3 +63,16 @@ The first tier-2 wrapper exited nonzero on its lint step with Ruff 0.17.8. That 
 | H1.13–H1.15 | Lead's pin and round evidence, exact revision and fresh clone, validity guard and fallback in `planner.py`, component tests and HTTP parity evidence. |
 
 Stage 1 has no prior data version or UI. Its transfer check covers independent current-version instances. No runtime timing check used a larger CPU or memory allowance than the spec.
+
+## Post-acceptance faults
+
+The same accepted service tree was copied into four disposable locations after the verdict. Each copy got one mutation and was removed after both checks. The accepted source tree was unmodified.
+
+| Seeded fault | Independent assertion | Supplied isolated suite |
+|---|---|---|
+| Count an exposure overdue on its fix-by day | Summary showed 2 overdue where 0 were due to be counted. | 8/8 passed |
+| Shorten the idempotency key maximum to 199 characters | The valid 200-character release key returned 422 instead of 201. | 8/8 passed |
+| Reject a zero-slot plan | The valid zero-slot plan returned 422 instead of 201. | 8/8 passed |
+| Include the current cursor row in the next page | The old cursor occupied the first slot and shifted the expected page. | 8/8 passed |
+
+The independent battery caught 4/4. The supplied isolated suite caught 0/4. The fault comparison exited 0. [Fault log](/srv/df/c/band-work/scratch/examiner/s1-fault-83e514f.log)
