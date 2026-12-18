@@ -1014,6 +1014,7 @@ class CoreTest(unittest.TestCase):
 
     def test_late_flag_and_risk_acceptance_cover_the_read_day(self):
         self.release("1.0.0")
+        self.release("1.10.0")
         self.scan("d:a", "1.0.0", 1)
         self.publish("A", 95, 2)
         flag = "/advisories/A/exploited"
@@ -1048,7 +1049,7 @@ class CoreTest(unittest.TestCase):
                     "deployment_id": "d:a",
                     "ecosystem": "plain",
                     "package": "library",
-                    "version": "1.1.0",
+                    "version": "1.10.0",
                 }
             ]
         )
