@@ -1,0 +1,99 @@
+[
+ {
+  "stage": 4,
+  "variant": "shipped",
+  "cpus": "2",
+  "size": "largest",
+  "profiles": [
+   "standard",
+   "shared",
+   "staggered",
+   "interrupted"
+  ],
+  "seeds": [
+   1216011
+  ]
+ },
+ {
+  "stage": 4,
+  "variant": "shipped",
+  "cpus": "0.5",
+  "size": "largest",
+  "profiles": [
+   "standard",
+   "shared",
+   "staggered",
+   "interrupted"
+  ],
+  "seeds": [
+   1216011
+  ]
+ },
+ {
+  "stage": 3,
+  "variant": "shipped",
+  "cpus": "0.5",
+  "size": "largest",
+  "profiles": [
+   "standard",
+   "shared",
+   "staggered"
+  ],
+  "seeds": [
+   1216011
+  ]
+ },
+ {
+  "stage": 2,
+  "variant": "shipped",
+  "cpus": "0.5",
+  "size": "largest",
+  "profiles": [
+   "standard"
+  ],
+  "seeds": [
+   1216011
+  ]
+ },
+ {
+  "stage": 1,
+  "variant": "shipped",
+  "cpus": "0.5",
+  "size": "largest",
+  "profiles": [
+   "standard"
+  ],
+  "seeds": [
+   1216011
+  ]
+ },
+ {
+  "stage": 4,
+  "variant": "shipped",
+  "cpus": "1",
+  "size": "largest",
+  "profiles": [
+   "standard",
+   "shared",
+   "staggered",
+   "interrupted"
+  ],
+  "seeds": [
+   1216011
+  ]
+ },
+ {
+  "stage": 3,
+  "variant": "shipped",
+  "cpus": "2",
+  "size": "largest",
+  "profiles": [
+   "standard",
+   "shared",
+   "staggered"
+  ],
+  "seeds": [
+   1216011
+  ]
+ }
+]

@@ -1,0 +1,15 @@
+{
+  "workspace": "/srv/df/c/band-work",
+  "sessions": 4,
+  "models": {
+    "gpt-6.2-sol": {
+      "input": 6270553,
+      "cache_write": 6256583,
+      "cache_read": 921440391,
+      "output": 1850496,
+      "first": "2026-12-18T07:40:35.827Z",
+      "last": "2026-12-18T14:54:54.448Z",
+      "sessions": 4
+    }
+  }
+}
