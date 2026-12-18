@@ -19,3 +19,5 @@ After the policy pin, draw fresh seeds and run the matching candidate image with
 python verification/s4/verify.py draw-seeds ABSOLUTE_MANIFEST --pin FULL_PIN_SHA
 python verification/s4/verify.py score STAGE4_IMAGE --simulator-dir ABSOLUTE_TEST_DIRECTORY --manifest ABSOLUTE_MANIFEST
 ```
+
+After an accepted verdict, use `faults.py EXACT_CLONE ABSOLUTE_SCRATCH ABSOLUTE_MATERIALS_ROOT ABSOLUTE_CHECK_ROOT --run-id UNIQUE_RUN` under the heavy lock. Each of the four comparisons uses its own throwaway copy and runs all four supplied suites.
