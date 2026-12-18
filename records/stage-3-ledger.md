@@ -84,3 +84,9 @@ Previous O1 and O2 rows outside this table are unchanged as carried by Stage 2. 
 - W3.6 Lead owns `records/`, audit, findings, objective pin and close.
 
 After the pure copy, producers branch from it and work on disjoint paths. Builder merges Specialist into Builder, reruns checks and merges the integrated revision into main. Examiner and Lead merge their records under the same merge lock.
+
+## Audit
+
+Examiner reviewed all 28 O3 and 15 H3 rows and the carry-forward changes in `verification/s3/ledger-audit.md` at `2357b44974751be43185e94bfedb3be255fdbbff`. O3.010–011 follow installed dependency edges even if the installed target version fails the declared range. O3.013 checks requirements involving upgraded endpoints after all upgrades take effect. An unrelated pre-existing failure does not invalidate the plan. O3.014 prices a residual set on one deployment against the groups already paid for. O3.028 then minimizes added upgrade count for the selected exposure, which can differ from slot cost.
+
+For O3.025, use the Stage 2 export's highest accepted day as the floor, even if a freeze or due date extends later. Check direct Stage 1 transfer separately for exact replay and continuity at the first provable state. For O3.017, paired failures prove validation order where response messages differ; use source review if their status, code and message are identical. H3.15 includes a visible historical date, correct `via`, the unchanged ecosystem filter and stale-date recovery.
