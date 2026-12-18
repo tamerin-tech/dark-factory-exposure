@@ -41,8 +41,6 @@ CREATE TABLE IF NOT EXISTS exposure_periods (
     close_seen_from INTEGER,
     PRIMARY KEY (deployment_id, advisory_id, seen_from, opened_day)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS active_periods_by_advisory ON exposure_periods (advisory_id)
-    WHERE closed_day IS NULL AND seen_until IS NULL;
 CREATE TABLE IF NOT EXISTS acceptances (
     sequence INTEGER PRIMARY KEY,
     deployment_id TEXT NOT NULL REFERENCES deployments,
@@ -262,7 +260,7 @@ def replace_periods(db, deployment, day, transitions, accepted):
         tuple(part for key in transitions for part in key),
     ).fetchall()
     if not candidates:
-        return current
+        return current, False
     ids = {row[0] for row in candidates}
     placeholders = ",".join("?" for _ in ids)
     revisions_by_advisory: defaultdict[str, list[tuple[Moment, str]]] = defaultdict(
@@ -343,4 +341,4 @@ def replace_periods(db, deployment, day, transitions, accepted):
            WHERE deployment_id = ? AND advisory_id = ? AND seen_from = ? AND opened_day = ?""",
         superseded_rows,
     )
-    return current
+    return current, bool(new_rows or closed_rows or superseded_rows)

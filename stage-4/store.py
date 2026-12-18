@@ -719,11 +719,17 @@ def adjust_risk(db, deltas):
     db.execute("DELETE FROM risk_by_due_date WHERE open_count = 0")
 
 
-def insert_exposures(db, rows):
+def insert_exposures(db, rows, *, update=False):
     if rows:
         placeholders = ",".join(["(?, ?, ?, ?, ?)"] * len(rows))
+        on_conflict = (
+            """ON CONFLICT (deployment_id, advisory_id) DO UPDATE SET
+               opened_day = excluded.opened_day, fix_by = excluded.fix_by"""
+            if update
+            else ""
+        )
         db.execute(
-            f"INSERT INTO open_exposures VALUES {placeholders}",
+            f"INSERT INTO open_exposures VALUES {placeholders} {on_conflict}",
             tuple(chain.from_iterable(rows)),
         )
 
@@ -937,7 +943,8 @@ def amend_advisory(db, body, advisory):
     advisory_id, day = advisory["advisory_id"], body["day"]
     ranges = json_text(body["ranges"]) if "ranges" in body else advisory["ranges"]
     severity = body.get("severity", advisory["severity"])
-    update_advisory_exposures(db, advisory, day, ranges, severity)
+    if (ranges, severity) != (advisory["ranges"], advisory["severity"]):
+        update_advisory_exposures(db, advisory, day, ranges, severity)
     db.execute(
         "UPDATE advisories SET ranges = ?, severity = ?, amended_day = ? WHERE advisory_id = ?",
         (ranges, severity, str(day), advisory_id),
@@ -993,13 +1000,17 @@ def update_advisory_exposures(db, advisory, day, ranges, severity):
     if closed:
         conditions = "WHERE advisory_id = ?"
         parameters = [advisory_id]
-        if len(closed) != len(previous):
+        if len(closed) == len(previous):
+            conditions += (
+                " AND deployment_id IN (SELECT deployment_id FROM deployments)"
+            )
+        else:
             conditions += (
                 " AND deployment_id IN (" + ",".join("?" for _ in closed) + ")"
             )
             parameters.extend(closed)
         timeline.end_periods(db, conditions, parameters, str(day))
-    db.execute("DELETE FROM open_exposures WHERE advisory_id = ?", (advisory_id,))
+        db.execute(f"DELETE FROM open_exposures {conditions}", parameters)
     rows, opened_rows = [], []
     risk: defaultdict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
     for opened, due, criticality in previous.values():
@@ -1008,11 +1019,13 @@ def update_advisory_exposures(db, advisory, day, ranges, severity):
         opened = previous[deployment][0] if deployment in previous else str(day)
         due = str(int(opened) + delivery_buffer(severity))
         row = deployment, advisory_id, opened, due, ecosystem
-        rows.append(row)
         if deployment not in previous:
             opened_rows.append(row)
+            rows.append(row)
+        elif previous[deployment][1] != due:
+            rows.append(row)
         weight_delta(risk[due], 1, criticality, severity, exploited)
-    insert_exposures(db, rows)
+    insert_exposures(db, rows, update=True)
     timeline.start_periods(db, opened_rows, timeline.sequence(db))
     adjust_risk(db, risk)
 
@@ -1173,12 +1186,15 @@ def repair_late_scan(db, deployment, day, accepted, versions):
         day, accepted, previous, versions, timeline.future_scans(db, deployment_id, day)
     )
     if transitions:
-        db.execute(
-            "INSERT INTO late_scans VALUES (?, ?, ?)",
-            (accepted, str(day), deployment_id),
+        active, changed = timeline.replace_periods(
+            db, deployment_id, day, transitions, accepted
         )
-        active = timeline.replace_periods(db, deployment_id, day, transitions, accepted)
-        update_after_late_scan(db, deployment_id, deployment["criticality"], active)
+        if changed:
+            db.execute(
+                "INSERT INTO late_scans VALUES (?, ?, ?)",
+                (accepted, str(day), deployment_id),
+            )
+            update_after_late_scan(db, deployment_id, deployment["criticality"], active)
     latest = day_or_none(deployment["last_scan_day"])
     if latest is None or day >= latest:
         replace_inventory(db, deployment_id, versions)
@@ -1205,7 +1221,8 @@ def update_after_late_scan(db, deployment, criticality, active):
         if old is not None:
             if old[0] == opened:
                 continue
-            remove.append((deployment, advisory))
+            if opened is None:
+                remove.append((deployment, advisory))
             weight_delta(risk[old[1]], -1, criticality, severity, exploited)
         if opened is not None:
             due = str(int(opened) + delivery_buffer(severity))
@@ -1214,7 +1231,7 @@ def update_after_late_scan(db, deployment, criticality, active):
     db.executemany(
         "DELETE FROM open_exposures WHERE deployment_id = ? AND advisory_id = ?", remove
     )
-    insert_exposures(db, rows)
+    insert_exposures(db, rows, update=True)
     adjust_risk(db, risk)
 
 
