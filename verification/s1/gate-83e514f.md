@@ -41,7 +41,7 @@ Default mean score is 49.5. A simple 90-to-180-day projection is 119–122 s per
 
 ## Quality
 
-From the tier-2 clone, Ruff 0.11.13 reported `7 files already formatted` and `All checks passed!` for `ruff format --check .` and `ruff check .`. Mypy 1.16.1 reported `Success: no issues found in 7 source files` for `mypy --check-untyped-defs .`.
+The Stage 1 quality baseline is Ruff 0.15.7 and mypy 1.19.1, the tool versions confirmed by Lead. Independently rerunning in the exact tier-2 clone gave `7 files already formatted` and `All checks passed!` for `ruff format --check .` and `ruff check .`, and `Success: no issues found in 7 source files` for `mypy --check-untyped-defs .`. The exploratory rerun with Ruff 0.11.13 and mypy 1.16.1 also passed those commands.
 
 The first tier-2 wrapper exited nonzero on its lint step with Ruff 0.17.8. That version's defaults reported three `BLE001` findings and one `I001` finding. Its format check passed, as did its `E4,E7,E9,F` check and the separate mypy 2.5.0 check. Stage 1 establishes the quality baseline. The executable versions and the complete expanded lint result are recorded so later stages can use the same rule set. [Tier 2 log](/srv/df/c/band-work/scratch/examiner/s1-tier2-83e514f.log)
 
