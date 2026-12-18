@@ -626,7 +626,9 @@ def _add_spare_groups(choices, inventory, pairs, slots):
         target = pair.catalog.newest_clear
         if key in selected or pair.open_mask or target is None or target < pair.first:
             continue
-        pick = _Choice(key, target, pair.criticality)
+        # Spare capacity is more valuable before a long maintenance gap.
+        benefit = pair.criticality * min(_WEEK, pair.next_window)
+        pick = _Choice(key, target, benefit)
         if pick.group() not in paid:
             groups[pick.group()].append(pick)
     for group in _ranked_groups(groups)[:spare]:

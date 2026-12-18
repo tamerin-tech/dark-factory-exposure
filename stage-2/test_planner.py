@@ -270,6 +270,21 @@ class PlannerTest(unittest.TestCase):
             [upgrade("repair", "2.0", ecosystem="heron")],
         )
 
+    def test_spare_capacity_favors_the_longer_maintenance_gap(self):
+        scenario = {
+            "day": 0,
+            "slots": 1,
+            "deployments": [
+                deployment("a", "1.0.0", windows=(0, 1), criticality=2),
+                deployment("b", "1.0.0", windows=(0,)),
+            ],
+            "releases": [release("1.0.0"), release("2.0.0")],
+            "advisories": [],
+            "exposures": [],
+        }
+        self.assertEqual(planner.choose_upgrades(**scenario), [upgrade("b", "2.0.0")])
+        self.assertEqual(planner.choose_upgrades(**scenario, policy="baseline"), [])
+
     def test_paid_group_can_preserve_an_existing_exposure(self):
         advisories = [
             advisory("fix", [(None, "2")], 90, ecosystem="heron"),
