@@ -386,6 +386,16 @@ class CoreTest(unittest.TestCase):
                 "risk": 900,
             },
         )
+        past = self.expect(200, "ops", f"/summary?as_of={day + 7}")
+        self.assertEqual((past["risk"], past["overdue"]), (180, 0))
+        row = self.expect(200, "ops", f"/exposures?as_of={day}")["exposures"][0]
+        self.assertEqual((row["opened_day"], row["fix_by"]), (day, day + 7))
+        self.assertEqual(
+            self.expect(200, "ops", f"/deployments/d:a?as_of={day}")["deployment"][
+                "last_scan_day"
+            ],
+            day,
+        )
 
     def test_export_cache_tracks_mutations_and_completed_refusals(self):
         initial = self.expect(200, None, "/_test/export")

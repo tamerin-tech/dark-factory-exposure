@@ -950,18 +950,25 @@ def reconcile_exposures(db, deployment, changed, removed, day):
         delta[0] += sign
         delta[1] += sign * exploited
         delta[2] += sign * criticality * severity * (1 + 9 * exploited)
-    insert_exposures(db, opened)
     if closed:
-        placeholders = ",".join("?" for _ in closed)
-        selector = f"WHERE deployment_id = ? AND advisory_id IN ({placeholders})"
+        selector = "WHERE deployment_id = ?"
+        close_parameters = [deployment_id]
+        total = db.execute(
+            f"SELECT COUNT(*) FROM open_exposures {selector}", close_parameters
+        ).fetchone()[0]
+        if total != len(closed):
+            placeholders = ",".join("?" for _ in closed)
+            selector += f" AND advisory_id IN ({placeholders})"
+            close_parameters.extend(closed)
         db.execute(
             f"""
             INSERT INTO closed_exposures (deployment_id, advisory_id, opened_day, fix_by, closed_day)
             SELECT deployment_id, advisory_id, opened_day, fix_by, ? FROM open_exposures {selector}
         """,
-            (day_text, deployment_id, *closed),
+            (day_text, *close_parameters),
         )
-        db.execute(f"DELETE FROM open_exposures {selector}", (deployment_id, *closed))
+        db.execute(f"DELETE FROM open_exposures {selector}", close_parameters)
+    insert_exposures(db, opened)
     adjust_risk(db, deltas)
     historical.adjust_open_days(db, open_day_deltas)
 
