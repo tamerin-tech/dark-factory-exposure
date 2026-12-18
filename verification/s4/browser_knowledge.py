@@ -90,11 +90,13 @@ def knowledge_flow(browser, url, events, folder, width, height, *, dark=False):
         query_history(page, 18, 17)
         error = page.get_by_text(
             re.compile(
-                r"(?:known|knowledge).*(?:day|least|as of|between|must)|(?:invalid|unavailable).*(?:day|history)",
+                r"(?:known|knowledge).*(?:must|least|after|between|invalid|unavailable)"
+                r"|(?:invalid|unavailable).*(?:known|knowledge|day|history)",
                 re.I,
             )
         )
         expect(error.first).to_be_visible(timeout=prior.WAIT_MS)
+        verify_view(page, events, 18, 18)
         query_history(page, 18, 26)
         verify_view(page, events, 18, 26)
 
