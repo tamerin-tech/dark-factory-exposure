@@ -1,10 +1,12 @@
 """Black-box Stage 2 API, grouped-plan and cross-version transfer checks."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 import json
 from pathlib import Path
 import sys
+from threading import Barrier
 from time import monotonic
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "s1"))
@@ -672,7 +674,7 @@ def grouped_baseline(http, *, check_baseline=False):
         s1.named(latest, frozen_rows, "no plan changes what a deployment runs")
 
 
-def raw(http, method, path, who, body=s1.MISSING, *, key=None):
+def raw(http, method, path, who, body=s1.MISSING, *, key=None, with_timing=False):
     """Return exact response bytes without printing stored bodies or auth values."""
     headers = {}
     if who is not None:
@@ -694,7 +696,7 @@ def raw(http, method, path, who, body=s1.MISSING, *, key=None):
         connection.close()
     elapsed = monotonic() - start
     s1.require(elapsed <= limit, f"{path} raw response took {elapsed:.3f}s")
-    return status, payload
+    return (status, payload, elapsed) if with_timing else (status, payload)
 
 
 def migrate(stage1, stage2):
@@ -792,12 +794,55 @@ def migrate(stage1, stage2):
     s1.read_summary(stage2, 2, 1, 0, 1, 2700)
 
 
-def max_grouped_concurrency(http):
+def raw_plan_race(http, body, key):
+    start = Barrier(50)
+
+    def send(_index):
+        start.wait(timeout=5)
+        return raw(http, "POST", s1.PLAN, "ops", body, key=key, with_timing=True)
+
+    with ThreadPoolExecutor(max_workers=50) as workers:
+        results = list(workers.map(send, range(50)))
+    expected = results[0][:2]
+    s1.equal(expected[0], 201, "50-way identical plan status")
+    for result in results:
+        s1.require(
+            result[:2] == expected,
+            "identical plan did not replay original response bytes",
+        )
+    return expected, max(response[2] for response in results)
+
+
+def exact_grouped_plan(http):
+    body = {"day": 176, "slots": 1000}
+    original, elapsed = raw_plan_race(http, body, "exact-grouped-max")
+    first = json.loads(original[1])
+    upgrades = first["plan"]["upgrades"]
+    s1.equal(
+        len(upgrades),
+        9000,
+        "joint maximum plan expands all covered deployment/package pairs",
+    )
+    s1.equal(
+        len({pair(upgrade) for upgrade in upgrades}),
+        9000,
+        "joint maximum contains no duplicate pair",
+    )
+    s1.equal(costs(upgrades), 30, "joint maximum plan pays one slot per shared target")
+    print(
+        f"PASS 180,000 exposures and 9,000 grouped upgrades; 50-way peak {elapsed:.3f}s",
+        flush=True,
+    )
+    return body, original
+
+
+def max_grouped_concurrency(http, *, restart=None, baseline=None):
     http.reset(s1.reset_body(deployments=300, teams=20))
     active_count = 30
     catalogue = {}
     for index in range(100):
-        eco = ECOSYSTEMS[index % len(ECOSYSTEMS)]
+        choices = ("crane", "heron", "wren") if index < active_count else ECOSYSTEMS
+        eco = choices[index % len(choices)]
         package = f"p{index:03d}"
         versions = [
             f"1.0.{offset}" if eco in ("wren", "plain") else f"1.{offset}"
@@ -807,6 +852,12 @@ def max_grouped_concurrency(http):
         for version in versions:
             publish(http, eco, version, package)
     selected = list(catalogue)[:active_count]
+    current = [
+        installed(package, catalogue[(eco, package)][0], eco)
+        for eco, package in selected
+    ]
+    for index in range(1, 301):
+        scan(http, f"D{index}", current)
     for index in range(600):
         eco, package = selected[index % active_count]
         disclose(
@@ -819,19 +870,27 @@ def max_grouped_concurrency(http):
                 package=package,
             ),
         )
-    current = [
-        installed(package, catalogue[(eco, package)][0], eco)
-        for eco, package in selected
-    ]
-    for index in range(1, 301):
-        scan(http, f"D{index}", current)
     s1.read_summary(http, 0, 180_000, risk=48_600_000)
     for eco in ECOSYSTEMS:
         s1.equal(
             len(exposures(http, ecosystem=eco, limit=500)),
-            500,
+            0 if eco == "plain" else 500,
             "full page in selected ecosystem",
         )
+    if baseline is not None:
+        state = s1.good(
+            http.get(s1.EXPORT, None), 200, "joint maximum baseline fixture export"
+        )
+        baseline(state)
+    max_body, max_response = exact_grouped_plan(http)
+    if restart is not None:
+        restart()
+        s1.require(
+            raw(http, "POST", s1.PLAN, "ops", max_body, key="exact-grouped-max")
+            == max_response,
+            "joint-maximum replay changes bytes after hard restart",
+        )
+        print("PASS joint-maximum byte-exact replay after hard restart", flush=True)
 
     unavailable = selected[0]
     eco, package = unavailable
@@ -839,14 +898,12 @@ def max_grouped_concurrency(http):
     yank(http, eco, last, last, package=package, day=177)
     freeze(http, "ops", "D1", 177, 179, 177)
     body = {"day": 177, "slots": 1000}
-    results = s1.race(http, [(body, "shared-capacity") for _ in range(50)])
-    first = s1.good(results[0], 201, "grouped full-volume 50-way duplicates")
-    same = results[0].answer()
-    for result in results:
-        s1.require(
-            result.answer() == same,
-            "grouped capacity duplicate did not replay original body",
-        )
+    original, elapsed = raw_plan_race(http, body, "shared-capacity")
+    first = json.loads(original[1])
+    print(
+        f"PASS frozen and yanked grouped duplicate burst; peak {elapsed:.3f}s",
+        flush=True,
+    )
     upgrades = first["plan"]["upgrades"]
     available = {}
     closers = set()
@@ -907,6 +964,11 @@ def max_grouped_concurrency(http):
     state = s1.good(http.get(s1.EXPORT, None), 200, "full mixed-state export")
     s1.good(http.request("POST", s1.IMPORT, body=state), 204, "full mixed-state import")
     s1.read_summary(http, 179, 180_000, overdue=180_000, risk=243_000_000)
+    s1.require(
+        raw(http, "POST", s1.PLAN, "ops", max_body, key="exact-grouped-max")
+        == max_response,
+        "joint-maximum replay changes bytes after native import",
+    )
 
 
 GROUPS = (

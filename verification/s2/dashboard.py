@@ -440,7 +440,8 @@ def check_sample(command, cwd):
     )
     s1.require(url_match is not None, "sample output has no dashboard URL")
     candidates = re.findall(
-        r"(?im)^.*(?:token|credential)[ \t]*:[ \t]*([^\s]+)[ \t]*$", output
+        r"(?im)^.*(?:token|credential)(?:[ \t]*[:=][ \t]*|[ \t]+)([^\s]+)[ \t]*$",
+        output,
     )
     s1.require(candidates, "sample output has no labelled ops credential")
     credential = candidates[-1].strip("\"'")
@@ -473,7 +474,18 @@ def check_sample(command, cwd):
             )
             for eco in ECOSYSTEMS:
                 choose(page, eco)
-                expect(rows.first).to_be_visible(timeout=WAIT_MS)
+                page.wait_for_function(
+                    """(ecosystem) => {
+                        const fields = Array.from(document.querySelectorAll(
+                            '[data-testid="exposures"] [data-testid$="-package"]'
+                        ));
+                        return fields.length > 0 && fields.every(
+                            field => field.textContent.startsWith(ecosystem + ' ')
+                        );
+                    }""",
+                    arg=eco,
+                    timeout=WAIT_MS,
+                )
                 packages = rows.locator('[data-testid$="-package"]').all_text_contents()
                 s1.require(
                     packages and all(name.startswith(f"{eco} ") for name in packages),

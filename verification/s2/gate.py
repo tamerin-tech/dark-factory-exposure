@@ -11,6 +11,7 @@ from api import (
     GROUPS,
     YANK,
     disclose,
+    exact_grouped_plan,
     grouped_baseline,
     installed,
     max_grouped_concurrency,
@@ -72,9 +73,44 @@ def run_contract(image, previous, full, screenshots):
     with service(image, "optimized") as (name, port, http):
         prior = s1.FULL if full else s1.SMOKE
         errors += s1.run_groups(http, prior)
-        groups = (*GROUPS, max_grouped_concurrency) if full else GROUPS
-        errors += s1.run_groups(http, groups)
+        errors += s1.run_groups(http, GROUPS)
         if full:
+
+            def restart_at_capacity():
+                docker("kill", "--signal", "KILL", name)
+                result = docker(
+                    "inspect", "--format", "{{.State.ExitCode}}", name
+                ).stdout.strip()
+                s1.equal(result, "137", "full-volume hard-kill exit")
+                started = monotonic()
+                docker("start", name)
+                up = startup(name, started, port=port)
+                http.hostname, http.port = up.hostname, up.port
+
+            def baseline_at_capacity(snapshot):
+                with service(image, "baseline") as (baseline_name, _, target):
+                    s1.good(
+                        target.request("POST", s1.IMPORT, body=snapshot),
+                        204,
+                        "full-volume import for baseline",
+                    )
+                    exact_grouped_plan(target)
+                    check_logs(baseline_name)
+
+            try:
+                max_grouped_concurrency(
+                    http, restart=restart_at_capacity, baseline=baseline_at_capacity
+                )
+                print(
+                    "PASS full-volume grouped validation, races, import and restart",
+                    flush=True,
+                )
+            except Exception as error:
+                print(
+                    s1.redacted(f"FAIL full-volume grouped validation: {error}"),
+                    flush=True,
+                )
+                errors += 1
             try:
                 restart_proof(name, port, http)
             except Exception as error:
@@ -186,6 +222,7 @@ def main():
     score.add_argument("--seed", type=int, action="append", required=True)
     sample = commands.add_parser("sample")
     sample.add_argument("--cwd", type=Path, required=True)
+    sample.add_argument("--container")
     sample.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.mode == "score":
@@ -199,6 +236,8 @@ def main():
         if not command:
             parser.error("sample mode requires the documented command")
         check_sample(command, args.cwd)
+        if args.container:
+            check_logs(args.container)
         return 0
     return run_contract(
         args.image, args.stage1_image, args.mode == "full", args.screenshots
