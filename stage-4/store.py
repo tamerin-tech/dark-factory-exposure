@@ -98,8 +98,8 @@ CREATE TABLE IF NOT EXISTS advisories (
 ) STRICT;
 CREATE INDEX IF NOT EXISTS advisories_by_package ON advisories (ecosystem, package);
 CREATE TABLE IF NOT EXISTS open_exposures (
-    deployment_id TEXT NOT NULL REFERENCES deployments,
-    advisory_id TEXT NOT NULL REFERENCES advisories,
+    deployment_id TEXT NOT NULL,
+    advisory_id TEXT NOT NULL,
     opened_day TEXT NOT NULL,
     fix_by TEXT NOT NULL,
     ecosystem TEXT NOT NULL CHECK (ecosystem IN ('plain', 'wren', 'heron', 'crane')),
@@ -601,6 +601,16 @@ def validated_snapshot(body):
         )
     ):
         invalid("The import document contains invalid knowledge boundaries.")
+    # Exposure rows are derived from known deployments and advisories during normal writes.
+    # Check those references explicitly for imported rows before opening a write transaction.
+    deployments = {row[0] for row in state["deployments"]}
+    advisories = {row[0] for row in state["advisories"]}
+    for table in ("open_exposures", "exposure_periods"):
+        if any(
+            row[0] not in deployments or row[1] not in advisories
+            for row in state[table]
+        ):
+            invalid("The import document contains an unknown exposure reference.")
     return state
 
 
@@ -1116,9 +1126,10 @@ def scan(db, body, deployment):
         (deployment_id, json_text(body), accepted),
     )
     if day < current_day(db):
-        for (ecosystem, package), version in versions.items():
-            known_installation(db, ecosystem, package, version)
-        day, packages = repair_late_scan(db, deployment, day, accepted, versions)
+        identities = installation_identities(db, versions)
+        day, packages = repair_late_scan(
+            db, deployment, day, accepted, versions, identities
+        )
     else:
         changed, removed = replace_inventory(db, deployment_id, versions)
         reconcile_exposures(db, deployment, changed, removed, day, accepted)
@@ -1134,23 +1145,28 @@ def scan(db, body, deployment):
     }
 
 
-def known_installation(db, ecosystem, package, version):
-    identity = canonical_version(ecosystem, version)
-    if (
-        db.execute(
-            "SELECT 1 FROM releases WHERE ecosystem = ? AND package = ? AND version_identity = ?",
-            (ecosystem, package, identity),
+def installation_identities(db, versions):
+    identities = {
+        key: canonical_version(key[0], version) for key, version in versions.items()
+    }
+    if identities:
+        placeholders = ",".join(["(?, ?, ?)"] * len(identities))
+        releases = ((*key, identity) for key, identity in identities.items())
+        missing = db.execute(
+            f"""WITH installed (ecosystem, package, version_identity) AS (VALUES {placeholders})
+                SELECT 1 FROM installed LEFT JOIN releases USING (ecosystem, package, version_identity)
+                WHERE releases.version_identity IS NULL LIMIT 1""",
+            tuple(chain.from_iterable(releases)),
         ).fetchone()
-        is None
-    ):
-        conflict(
-            "unknown_release",
-            "The scan refers to a package version that has not been released.",
-        )
-    return identity
+        if missing is not None:
+            conflict(
+                "unknown_release",
+                "The scan refers to a package version that has not been released.",
+            )
+    return identities
 
 
-def replace_inventory(db, deployment_id, new_versions):
+def replace_inventory(db, deployment_id, new_versions, identities=None):
     old_versions = {
         (ecosystem, package): version
         for ecosystem, package, version in db.execute(
@@ -1164,24 +1180,28 @@ def replace_inventory(db, deployment_id, new_versions):
         if old_versions.get(name) != version
     }
     removed = old_versions.keys() - new_versions.keys()
-    installations = []
-    for (ecosystem, package), version in changed.items():
-        identity = known_installation(db, ecosystem, package, version)
-        installations.append((deployment_id, ecosystem, package, identity, version))
+    if identities is None:
+        identities = installation_identities(db, changed)
     db.executemany(
         "DELETE FROM running WHERE deployment_id = ? AND ecosystem = ? AND package = ?",
         [(deployment_id, *key) for key in removed],
     )
-    db.executemany(
-        """INSERT INTO running VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT (deployment_id, ecosystem, package) DO UPDATE SET
-                version_identity = excluded.version_identity, version = excluded.version""",
-        installations,
-    )
+    if changed:
+        placeholders = ",".join(["(?, ?, ?, ?, ?)"] * len(changed))
+        installations = (
+            (deployment_id, *key, identities[key], version)
+            for key, version in changed.items()
+        )
+        db.execute(
+            f"""INSERT INTO running VALUES {placeholders}
+                ON CONFLICT (deployment_id, ecosystem, package) DO UPDATE SET
+                    version_identity = excluded.version_identity, version = excluded.version""",
+            tuple(chain.from_iterable(installations)),
+        )
     return changed, removed
 
 
-def repair_late_scan(db, deployment, day, accepted, versions):
+def repair_late_scan(db, deployment, day, accepted, versions, identities):
     deployment_id = deployment["deployment_id"]
     previous = {
         (row["ecosystem"], row["package"]): row["version"]
@@ -1202,7 +1222,7 @@ def repair_late_scan(db, deployment, day, accepted, versions):
             update_after_late_scan(db, deployment_id, deployment["criticality"], active)
     latest = day_or_none(deployment["last_scan_day"])
     if latest is None or day >= latest:
-        replace_inventory(db, deployment_id, versions)
+        replace_inventory(db, deployment_id, versions, identities)
         latest = day
     return latest, deployment_packages(db, deployment_id)
 

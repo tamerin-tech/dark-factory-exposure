@@ -31,8 +31,8 @@ CREATE TABLE IF NOT EXISTS advisory_revisions (
     PRIMARY KEY (advisory_id, sequence)
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS exposure_periods (
-    deployment_id TEXT NOT NULL REFERENCES deployments,
-    advisory_id TEXT NOT NULL REFERENCES advisories,
+    deployment_id TEXT NOT NULL,
+    advisory_id TEXT NOT NULL,
     ecosystem TEXT NOT NULL,
     opened_day TEXT NOT NULL,
     closed_day TEXT,
