@@ -1128,6 +1128,7 @@ def plan(db, body, _resource, policy):
         deployment_response(row, package_lists[row["deployment_id"]])
         for row in db.execute("SELECT * FROM deployments ORDER BY deployment_id")
     ]
+    decode_requirements = cache(json.loads)
     releases = [
         {
             "ecosystem": ecosystem,
@@ -1135,7 +1136,7 @@ def plan(db, body, _resource, policy):
             "version": version,
             "day": int(released),
             "yanked_day": day_or_none(yanked),
-            "requires": json.loads(requires) if requires != "[]" else [],
+            "requires": decode_requirements(requires),
         }
         for ecosystem, package, version, released, yanked, requires in db.execute(
             "SELECT ecosystem, package, version, day, yanked_day, requires FROM releases ORDER BY ecosystem, package, version"
@@ -1193,11 +1194,20 @@ def planner_exposures(db, day, package_lists, advisories):
             (row["ecosystem"], row["package"]): row["version"] for row in packages
         }
         cursor.execute(
-            """SELECT json_group_array(json_array(advisory_id, opened_day, fix_by))
+            """SELECT group_concat(advisory_id), group_concat(opened_day), group_concat(fix_by)
                FROM open_exposures WHERE deployment_id = ?""",
             (deployment_id,),
         )
-        for advisory_id, opened_day, fix_by in json.loads(cursor.fetchone()[0]):
+        advisory_ids, opened_days, due_days = cursor.fetchone()
+        if advisory_ids is None:
+            continue
+        # IDs and decimal days contain no commas and the three columns are non-null.
+        for advisory_id, opened_day, fix_by in zip(
+            advisory_ids.split(","),
+            opened_days.split(","),
+            due_days.split(","),
+            strict=True,
+        ):
             package_key, exploited = advisory_facts[advisory_id]
             due = parse_day(fix_by)
             rows.append(
