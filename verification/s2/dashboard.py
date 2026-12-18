@@ -474,8 +474,17 @@ def check_sample(command, cwd):
             )
             for eco in ECOSYSTEMS:
                 choose(page, eco)
-                expect(rows.first.locator('[data-testid$="-package"]')).to_have_text(
-                    re.compile(rf"^{eco} "), timeout=WAIT_MS
+                page.wait_for_function(
+                    """(ecosystem) => {
+                        const fields = Array.from(document.querySelectorAll(
+                            '[data-testid="exposures"] [data-testid$="-package"]'
+                        ));
+                        return fields.length > 0 && fields.every(
+                            field => field.textContent.startsWith(ecosystem + ' ')
+                        );
+                    }""",
+                    arg=eco,
+                    timeout=WAIT_MS,
                 )
                 packages = rows.locator('[data-testid$="-package"]').all_text_contents()
                 s1.require(
