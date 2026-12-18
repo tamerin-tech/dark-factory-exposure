@@ -205,7 +205,7 @@ TABLES = {
     "knowledge_boundaries": 2,
     "late_scans": 3,
     "advisory_revisions": 5,
-    "exposure_periods": 7,
+    "exposure_periods": 8,
     "acceptances": 5,
 }
 STATE_FORMAT = "exposure-stage-4-v1"
@@ -612,12 +612,21 @@ def migrate_timeline(state, source):
         for row in state["advisories"]
     ]
     state["exposure_periods"] = [
-        (deployment, advisory, ecosystem_by_advisory[advisory], opened, closed, 0, None)
+        (
+            deployment,
+            advisory,
+            ecosystem_by_advisory[advisory],
+            opened,
+            closed,
+            0,
+            None,
+            None,
+        )
         for _, deployment, advisory, opened, _, closed in state.pop("closed_exposures")
         if opened != closed
     ]
     state["exposure_periods"].extend(
-        (deployment, advisory, ecosystem, opened, None, 0, None)
+        (deployment, advisory, ecosystem, opened, None, 0, None, None)
         for deployment, advisory, opened, _, ecosystem in state["open_exposures"]
     )
     state["history"] = [(*row, 0) for row in state["history"]]

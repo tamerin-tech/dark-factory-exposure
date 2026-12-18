@@ -3,6 +3,7 @@
 import json
 from collections import defaultdict
 from heapq import merge
+from itertools import chain
 
 from validation import affected, invalid, package_ecosystem
 
@@ -37,14 +38,11 @@ CREATE TABLE IF NOT EXISTS exposure_periods (
     closed_day TEXT,
     seen_from INTEGER NOT NULL,
     seen_until INTEGER,
+    close_seen_from INTEGER,
     PRIMARY KEY (deployment_id, advisory_id, seen_from, opened_day)
 ) STRICT, WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS active_periods ON exposure_periods (deployment_id, advisory_id)
-    WHERE closed_day IS NULL AND seen_until IS NULL;
 CREATE INDEX IF NOT EXISTS active_periods_by_advisory ON exposure_periods (advisory_id)
     WHERE closed_day IS NULL AND seen_until IS NULL;
-CREATE INDEX IF NOT EXISTS exposure_periods_by_ecosystem
-    ON exposure_periods (ecosystem, deployment_id, advisory_id);
 CREATE TABLE IF NOT EXISTS acceptances (
     sequence INTEGER PRIMARY KEY,
     deployment_id TEXT NOT NULL REFERENCES deployments,
@@ -119,13 +117,16 @@ def write_revision(db, advisory, day, ranges, severity):
 
 
 def start_periods(db, rows, accepted):
-    db.executemany(
-        "INSERT INTO exposure_periods VALUES (?, ?, ?, ?, NULL, ?, NULL)",
-        (
+    if rows:
+        placeholders = ",".join(["(?, ?, ?, ?, NULL, ?, NULL, NULL)"] * len(rows))
+        additions = (
             (deployment, advisory, ecosystem, opened, accepted)
             for deployment, advisory, opened, _, ecosystem in rows
-        ),
-    )
+        )
+        db.execute(
+            f"INSERT INTO exposure_periods VALUES {placeholders}",
+            tuple(chain.from_iterable(additions)),
+        )
 
 
 def end_periods(db, selector, parameters, day):
@@ -139,6 +140,7 @@ def end_periods(db, selector, parameters, day):
 def period_conditions(alias):
     return f"""(length({alias}.opened_day), {alias}.opened_day) <= (length(:day), :day)
         AND ({alias}.closed_day IS NULL
+             OR {alias}.close_seen_from > :knowledge
              OR (length({alias}.closed_day), {alias}.closed_day) > (length(:day), :day))
         AND {alias}.seen_from <= :knowledge
         AND ({alias}.seen_until IS NULL OR {alias}.seen_until > :knowledge)"""
@@ -286,6 +288,7 @@ def replace_periods(db, deployment, day, transitions, accepted):
             existing[advisory][opened, closed] = recorded
     new_rows: list[tuple[str, str, str, str, str | None, int]] = []
     superseded_rows: list[tuple[int, str, str, int, str]] = []
+    closed_rows: list[tuple[str, int, str, str, int, str]] = []
     for advisory, ecosystem, package, severity, exploited in candidates:
         previous = existing[advisory]
         opened = next(
@@ -312,8 +315,14 @@ def replace_periods(db, deployment, day, transitions, accepted):
             exploited,
         )
         for interval in intervals:
+            start, end = interval
             if interval in previous:
                 del previous[interval]
+            elif end is not None and (start, None) in previous:
+                recorded = previous.pop((start, None))
+                closed_rows.append(
+                    (end, accepted, deployment, advisory, recorded, start)
+                )
             else:
                 new_rows.append((deployment, advisory, ecosystem, *interval, accepted))
         superseded_rows.extend(
@@ -321,7 +330,13 @@ def replace_periods(db, deployment, day, transitions, accepted):
             for (opened, _), recorded in previous.items()
         )
     db.executemany(
-        "INSERT INTO exposure_periods VALUES (?, ?, ?, ?, ?, ?, NULL)", new_rows
+        "INSERT INTO exposure_periods VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)", new_rows
+    )
+    # An existing open interval can gain a closing day while remaining open in earlier knowledge.
+    db.executemany(
+        """UPDATE exposure_periods SET closed_day = ?, close_seen_from = ?
+           WHERE deployment_id = ? AND advisory_id = ? AND seen_from = ? AND opened_day = ?""",
+        closed_rows,
     )
     db.executemany(
         """UPDATE exposure_periods SET seen_until = ?
