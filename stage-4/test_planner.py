@@ -569,6 +569,20 @@ def inventory_row(name, packages, ecosystem="plain"):
 
 
 class DependencyPlannerTest(unittest.TestCase):
+    def test_rank_cache_shares_matches_after_a_distinct_accepted_exposure(self):
+        deployments = [deployment(dep, "1.0.0") for dep in ("a", "b", "c")]
+        advisories = [advisory(name, [(None, "2.0.0")]) for name in ("a1", "a2")]
+        exposures = [
+            exposure(dep, name) for dep in ("a", "b", "c") for name in ("a1", "a2")
+        ]
+        exposures[0]["accepted_until"] = 0
+        pairs, _, _ = planner._pairs(
+            0, deployments, [release("2.0.0")], advisories, exposures, (), False
+        )
+        ranks = planner._ranked_exposures(0, pairs)
+        self.assertEqual(ranks["a", "plain", "libz"], [(-70, "a2")])
+        self.assertIs(ranks["b", "plain", "libz"], ranks["c", "plain", "libz"])
+
     def test_acceptance_excludes_a_repair_root_and_allows_required_support(self):
         lib = exposure("d", "lib")
         accepted = {**exposure("d", "helper", package="helper"), "accepted_until": 7}
