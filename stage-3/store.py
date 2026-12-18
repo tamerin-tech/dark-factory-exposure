@@ -419,6 +419,7 @@ class Store:
             UnicodeError,
             ValueError,
             TypeError,
+            KeyError,
             RecursionError,
             zlib.error,
         ):
@@ -474,7 +475,9 @@ def validated_snapshot(body):
         state["releases"] = [(*row, "[]") for row in state["releases"]]
         floor = state["clock"][0][1] if source == STAGE_2_FORMAT else "0"
         state["history_bounds"] = [(1, floor)]
-        state["risk_history"] = []
+        state["risk_history"] = (
+            historical.legacy_risk_history(state) if source == LEGACY_FORMAT else []
+        )
     if (
         len(state["history_bounds"]) != 1
         or state["history_bounds"][0][0] != 1
@@ -978,11 +981,6 @@ def exposure_page(db, deployment_id, team_id, limit, after, ecosystem, as_of=Non
         )
         params["after_deployment"], params["after_advisory"] = after
     if ecosystem is not None:
-        conditions.append(
-            "a.ecosystem = :ecosystem"
-            if historical_view
-            else "e.ecosystem = :ecosystem"
-        )
         params["ecosystem"] = ecosystem
     if historical_view:
         entries = historical.exposure_rows(db, conditions, params)
@@ -1000,6 +998,8 @@ def exposure_page(db, deployment_id, team_id, limit, after, ecosystem, as_of=Non
             for entry in entries[:limit]
         ]
     else:
+        if ecosystem is not None:
+            conditions.append("e.ecosystem = :ecosystem")
         where = "WHERE " + " AND ".join(conditions) if conditions else ""
         entries = db.execute(
             f"{EXPOSURE_QUERY} {where} ORDER BY e.deployment_id, e.advisory_id LIMIT :count",

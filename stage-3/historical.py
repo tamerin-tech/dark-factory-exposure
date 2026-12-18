@@ -1,8 +1,10 @@
 """Read deployment and exposure history at the end of a requested day."""
 
 import json
+from collections import defaultdict
+from dataclasses import dataclass, field
 
-from validation import invalid, package_ecosystem
+from validation import invalid, json_text, package_ecosystem
 
 SCHEMA = """
 CREATE INDEX IF NOT EXISTS history_by_deployment_day ON history (
@@ -10,6 +12,10 @@ CREATE INDEX IF NOT EXISTS history_by_deployment_day ON history (
 );
 CREATE INDEX IF NOT EXISTS closed_by_deployment_advisory
     ON closed_exposures (deployment_id, advisory_id);
+CREATE INDEX IF NOT EXISTS open_by_opened_day
+    ON open_exposures (length(opened_day), opened_day);
+CREATE INDEX IF NOT EXISTS closed_by_closed_day
+    ON closed_exposures (length(closed_day), closed_day);
 CREATE TABLE IF NOT EXISTS history_bounds (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     floor TEXT NOT NULL
@@ -64,39 +70,60 @@ def deployment_at_day(db, deployment, day):
     deployment_id = deployment["deployment_id"]
     last_scan_day, packages = latest_scan(db, deployment_id, day)
     result = {**dict(deployment), "last_scan_day": last_scan_day}
-    for field in ("criticality", "windows"):
+    for attribute in ("criticality", "windows"):
         value = db.execute(
             f"SELECT h.request -> :field {LATEST_REQUEST}",
             {
                 "deployment": deployment_id,
                 "operation": "change",
-                "field": f"$.{field}",
+                "field": f"$.{attribute}",
                 "day": day,
             },
         ).fetchone()
-        result[field] = (
-            deployment[f"initial_{field}"]
+        result[attribute] = (
+            deployment[f"initial_{attribute}"]
             if value is None
             else int(value[0])
-            if field == "criticality"
+            if attribute == "criticality"
             else value[0]
         )
     return result, packages
 
 
 def exposure_rows(db, conditions, parameters):
+    if saved_risk_buckets(db, parameters["day"]) is None:
+        return []
     select = f"""SELECT e.deployment_id, e.advisory_id, a.ecosystem, a.package,
                          e.opened_day, e.fix_by, ({EXPLOITED_AT_DAY}) AS exploited"""
-    where = " AND ".join((OPEN_AT_DAY, *conditions))
+    queries = []
+    requested = int(parameters["day"])
+    earliest_open = db.execute(
+        "SELECT opened_day FROM open_exposures ORDER BY length(opened_day), opened_day LIMIT 1"
+    ).fetchone()
+    latest_close = db.execute(
+        "SELECT closed_day FROM closed_exposures ORDER BY length(closed_day) DESC, closed_day DESC LIMIT 1"
+    ).fetchone()
+    tables = []
+    if earliest_open is not None and int(earliest_open[0]) <= requested:
+        tables.append("open_exposures")
+    if latest_close is not None and int(latest_close[0]) > requested:
+        tables.append("closed_exposures")
+    for table in tables:
+        filters = [OPEN_AT_DAY, *conditions]
+        if "ecosystem" in parameters:
+            alias = "a" if table == "closed_exposures" else "e"
+            filters.append(f"{alias}.ecosystem = :ecosystem")
+        if table == "closed_exposures":
+            filters.append(CLOSED_AFTER_DAY)
+        queries.append(
+            f"{select} FROM {table} AS e CROSS JOIN advisories AS a USING (advisory_id) "
+            f"WHERE {' AND '.join(filters)}"
+        )
+    if not queries:
+        return []
     return db.execute(
-        f"""
-        {select} FROM open_exposures AS e JOIN advisories AS a USING (advisory_id)
-        WHERE {where}
-        UNION ALL
-        {select} FROM closed_exposures AS e JOIN advisories AS a USING (advisory_id)
-        WHERE {where} AND {CLOSED_AFTER_DAY}
-        ORDER BY deployment_id, advisory_id LIMIT :count
-        """,
+        " UNION ALL ".join(queries)
+        + " ORDER BY deployment_id, advisory_id LIMIT :count",
         parameters,
     ).fetchall()
 
@@ -110,42 +137,103 @@ def archive_risk(db, day):
     )
 
 
-def risk_buckets(db, day):
+def saved_risk_buckets(db, day):
     saved = db.execute(
         """SELECT buckets FROM risk_history
            WHERE (length(day), day) <= (length(:day), :day)
            ORDER BY length(day) DESC, day DESC LIMIT 1""",
         {"day": day},
     ).fetchone()
-    if saved is not None:
-        return json.loads(saved[0])
+    return None if saved is None or saved[0] == "[]" else saved[0]
 
-    # Stage 1 transfers contain the event history and exposure intervals, but no daily buckets.
-    return db.execute(
-        f"""
-        WITH criticalities AS MATERIALIZED (
-            SELECT d.deployment_id,
-                   COALESCE((SELECT h.request ->> '$.criticality'
-                             FROM history AS h
-                             WHERE h.deployment_id = d.deployment_id AND h.operation = 'change'
-                               AND (length(h.request -> '$.day'), (h.request -> '$.day')) <= (length(:day), :day)
-                               AND (h.request -> '$.criticality') IS NOT NULL
-                             ORDER BY length(h.request -> '$.day') DESC, (h.request -> '$.day') DESC, h.sequence DESC
-                             LIMIT 1), d.initial_criticality) AS criticality
-            FROM deployments AS d
-        ), exposure_intervals AS (
-            SELECT e.deployment_id, e.advisory_id, e.fix_by FROM open_exposures AS e WHERE {OPEN_AT_DAY}
-            UNION ALL
-            SELECT e.deployment_id, e.advisory_id, e.fix_by FROM closed_exposures AS e
-            WHERE {OPEN_AT_DAY} AND {CLOSED_AFTER_DAY}
+
+def risk_buckets(db, day):
+    saved = saved_risk_buckets(db, day)
+    return [] if saved is None else json.loads(saved)
+
+
+Exposure = tuple[str, str, str]
+
+
+@dataclass
+class DailyRiskEvents:
+    opened: list[Exposure] = field(default_factory=list)
+    closed: list[Exposure] = field(default_factory=list)
+    criticalities: dict[str, int] = field(default_factory=dict)
+    exploited: list[str] = field(default_factory=list)
+
+
+def legacy_risk_history(state):
+    """Rebuild Stage 1 end-of-day risk buckets from completed exposure intervals."""
+    current = int(state["clock"][0][1])
+    events: defaultdict[int, DailyRiskEvents] = defaultdict(DailyRiskEvents)
+    for deployment, advisory, opened, due, _ in state["open_exposures"]:
+        events[int(opened)].opened.append((deployment, advisory, due))
+    for _, deployment, advisory, opened, due, closed in state["closed_exposures"]:
+        if opened != closed:
+            events[int(opened)].opened.append((deployment, advisory, due))
+            events[int(closed)].closed.append((deployment, advisory, due))
+    severity = {}
+    for advisory, _, _, _, score, _, _, exploited in state["advisories"]:
+        severity[advisory] = score
+        if exploited is not None:
+            events[int(exploited)].exploited.append(advisory)
+    for _, deployment, operation, request in sorted(state["history"]):
+        if operation == "change":
+            change = json.loads(request)
+            if "criticality" in change:
+                events[change["day"]].criticalities[deployment] = change["criticality"]
+
+    criticality = {row[0]: row[5] for row in state["deployments"]}
+    by_deployment: defaultdict[str, dict[str, str]] = defaultdict(dict)
+    by_advisory: defaultdict[str, dict[str, str]] = defaultdict(dict)
+    flagged: set[str] = set()
+    buckets: defaultdict[str, list[int]] = defaultdict(lambda: [0, 0, 0])
+    history = []
+
+    def track(exposures, sign):
+        for deployment, advisory, due in exposures:
+            exploited = advisory in flagged
+            bucket = buckets[due]
+            bucket[0] += sign
+            bucket[1] += sign * exploited
+            bucket[2] += (
+                sign
+                * criticality[deployment]
+                * severity[advisory]
+                * (10 if exploited else 1)
+            )
+            if sign > 0:
+                by_deployment[deployment][advisory] = due
+                by_advisory[advisory][deployment] = due
+            else:
+                del by_deployment[deployment][advisory]
+                del by_advisory[advisory][deployment]
+
+    for day, changes in sorted(events.items()):
+        if day >= current:
+            break
+        track(changes.closed, -1)
+        track(changes.opened, 1)
+        for deployment, value in changes.criticalities.items():
+            delta = value - criticality[deployment]
+            if delta:
+                for advisory, due in by_deployment[deployment].items():
+                    buckets[due][2] += (
+                        delta * severity[advisory] * (10 if advisory in flagged else 1)
+                    )
+                criticality[deployment] = value
+        for advisory in changes.exploited:
+            flagged.add(advisory)
+            for deployment, due in by_advisory[advisory].items():
+                buckets[due][1] += 1
+                buckets[due][2] += 9 * severity[advisory] * criticality[deployment]
+        history.append(
+            (
+                str(day),
+                json_text(
+                    [(due, *counts) for due, counts in buckets.items() if counts[0]]
+                ),
+            )
         )
-        SELECT fix_by, COUNT(*), SUM(exploited), SUM(criticality * severity * (1 + 9 * exploited))
-        FROM (
-            SELECT e.fix_by, c.criticality, a.severity, ({EXPLOITED_AT_DAY}) AS exploited
-            FROM exposure_intervals AS e JOIN advisories AS a USING (advisory_id)
-            JOIN criticalities AS c USING (deployment_id)
-        )
-        GROUP BY fix_by
-        """,
-        {"day": day},
-    ).fetchall()
+    return history

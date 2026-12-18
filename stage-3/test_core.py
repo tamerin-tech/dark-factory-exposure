@@ -624,7 +624,7 @@ class CoreTest(unittest.TestCase):
                     90,
                     1,
                     "1",
-                    None,
+                    "6",
                 ]
             ],
             open_exposures=[["d:a", "A", "2", "9"]],
@@ -640,7 +640,8 @@ class CoreTest(unittest.TestCase):
                         }
                     ),
                 ],
-                [2, "d:a", "change", json_text({"day": 9, "criticality": 2})],
+                [2, "d:a", "change", json_text({"day": 4, "criticality": 4})],
+                [3, "d:a", "change", json_text({"day": 9, "criticality": 2})],
             ],
             plans=[["7", 1, json_text(upgrades)]],
             responses=[
@@ -688,6 +689,8 @@ class CoreTest(unittest.TestCase):
         )
         self.assertEqual(self.expect(200, "ops", "/summary")["day"], 9)
         self.assertEqual(self.expect(200, "ops", "/summary?as_of=3")["risk"], 180)
+        self.assertEqual(self.expect(200, "ops", "/summary?as_of=5")["risk"], 360)
+        self.assertEqual(self.expect(200, "ops", "/summary?as_of=6")["risk"], 3600)
         self.assertEqual(
             self.expect(200, "north", "/exposures?as_of=3")["exposures"][0]["via"],
             ["library"],
