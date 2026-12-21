@@ -1,7 +1,7 @@
 # Exposure by No Humans Were Harmed: one dispatch, four seats, four stages
 
 **Track `exposure` · Starfield x BAND Dark Factory, December 2026 · Team No Humans Were Harmed (Ron Tamerin)**
-[Video]({{VIDEO_URL}}) · [Presentation](deck/presentation.pdf) · [The factory: FACTORY.md](FACTORY.md) · [Mandates](mandates) · [Every message: room.json](room.json) · [Check it yourself](#check-it-yourself)
+[Video](https://youtu.be/fp4QJruL4vU) · [Presentation](deck/presentation.pdf) · [The factory: FACTORY.md](FACTORY.md) · [Mandates](mandates) · [Every message: room.json](room.json) · [Check it yourself](#check-it-yourself)
 
 Exposure tells a company which of its running software is open to a published security problem, what is overdue, and which upgrades to make today with its few maintenance slots.
 
